@@ -410,6 +410,7 @@ __WriteSystem(
 #define GIC_BARRIER() ((void)0)
 #define GIC_RELAX() ((void)0)
 #include "../../kernel/arch/aarch64/interrupts/gic/gicv3.c"
+#include "../../kernel/arch/aarch64/interrupts/gic/gicv3-redistributor.c"
 #include "../../kernel/arch/aarch64/interrupts/gic/lpi/lpi.c"
 #include "../../kernel/arch/aarch64/cpu/poll.c"
 
@@ -437,7 +438,7 @@ __Reset(void)
     g_ctlr = ICC_CTLR_RSS | ICC_CTLR_EOIMODE;
     g_features = 1ULL << 24;
     g_current = 0;
-    g_needsRangeSelector = 0;
+    g_gicV3NeedsRangeSelector = 0;
 
     // The LPI tables and the free set live until shutdown in the kernel, so
     // put gicv3-lpi.c back to its boot state by hand.

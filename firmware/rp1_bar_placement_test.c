@@ -54,6 +54,10 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #include "../../services/deviced/firmware/boards/rp1.c"
 #include "../../services/deviced/bus/pci/bars.c"
 #include "../../services/deviced/bus/pci/bar-assignment.c"
+#include "../../services/deviced/bus/pci/bar-placement.c"
+#include "../../services/deviced/bus/pci/bridge-windows.c"
+#include "../../services/deviced/bus/pci/firmware-setup.c"
+#include "pci_kept_out_stub.inc"
 #include "../../services/deviced/bus/pci/config.c"
 #include "../../librt/libds/list.c"
 
@@ -72,6 +76,16 @@ static int __TestSleep(const struct timespec*, struct timespec*);
 #define ROOT_PORT 0
 #define RP1       1
 static uint32_t g_config[2][64];
+
+#define PCI_AML_CONFIG g_config
+#include "pci_aml_model.inc"
+
+static uint8_t*
+__AmlCommand(
+    _In_ unsigned int index)
+{
+    return index <= RP1 ? (uint8_t*)&g_config[index][PCI_COMMAND_OFFSET / 4] : NULL;
+}
 
 // The root port forwards bus addresses 0 to 0xffffffff, the range that
 // __BcmBridgeWindow programs from the non-prefetchable window of the tree
@@ -125,6 +139,7 @@ __ConfigRead(
     _In_ size_t       width)
 {
     (void)host;
+    __AmlAccess();
     CHECK(bus <= RP1 && slot == 0 && function == 0 && reg + width <= sizeof(g_config[0]));
     return (g_config[bus][reg / 4] >> ((reg & 3) * 8)) & (width == 2 ? 0xffff : UINT32_MAX);
 }
@@ -140,6 +155,8 @@ __ConfigWrite(
     _In_ size_t       width)
 {
     (void)host;
+    __AmlAccess();
+    __AmlCheckWrite();
     CHECK(bus <= RP1 && slot == 0 && function == 0 && reg + width <= sizeof(g_config[0]));
     if (width == 2) {
         uint32_t shift = (reg & 3) * 8;
@@ -307,6 +324,7 @@ __TestResetBars(
 
     __BuildHost(&model, tree);
     CHECK(PciAssignHostBars(&model.Root) == OS_EOK);
+    __AmlCheckEnd();
 
     CHECK(model.Rp1.Resources.Bars[1].State == PciBarAssigned);
     CHECK(model.Rp1.Resources.Bars[1].BusAddress == 0);
@@ -324,6 +342,7 @@ __TestResetBars(
 
     // A second pass finds nothing to do, and leaves BAR1 at bus address 0.
     CHECK(PciAssignHostBars(&model.Root) == OS_EOK);
+    __AmlCheckEnd();
     CHECK(model.Rp1.Resources.Bars[1].BusAddress == 0 && g_config[RP1][bar1] == 0);
     printf("RP1 BARs after reset: BAR1 at bus 0x0, BAR2 at 0x%llx, BAR0 at 0x%llx, %u children\n",
         (unsigned long long)model.Rp1.Resources.Bars[2].BusAddress,
@@ -360,6 +379,7 @@ __TestMaskBars(
     }
 
     CHECK(PciAssignHostBars(&model.Root) == OS_EOK);
+    __AmlCheckEnd();
 
     CHECK(model.Rp1.Resources.Bars[1].State == PciBarAssigned);
     CHECK(model.Rp1.Resources.Bars[1].BusAddress == 0);
@@ -411,6 +431,7 @@ __TestKeptBar(
     PciDescribeBar(&model.Host, PciAddressMemory32, 0, 0x800000, RP1_BAR2_SIZE, &model.Rp1.Resources.Bars[2]);
     CHECK(model.Rp1.Resources.Bars[2].State == PciBarAssigned);
     CHECK(PciAssignHostBars(&model.Root) == OS_EOK);
+    __AmlCheckEnd();
     CHECK(model.Rp1.Resources.Bars[1].BusAddress == 0);
     CHECK(model.Rp1.Resources.Bars[2].BusAddress == 0x800000);
     CHECK(model.Rp1.Resources.Bars[0].BusAddress == RP1_BAR1_SIZE);

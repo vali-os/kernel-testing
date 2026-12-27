@@ -32,6 +32,14 @@
  *   - A graphics context holds the last image it drew into, after the window
  *     is gone too, until it is made current again or destroyed.
  *   - Without a graphics driver a job is lost, and no image can be made.
+ * - The software screen is made only when the build has a software driver and no
+ *   graphics driver was found before (pipe_loader_vali_probe_sw). A window must
+ *   have no image loader there, as drisw.c would ask that one for the buffers.
+ *   The driver draws into one buffer of its own, which it keeps over the swaps,
+ *   and sends no job. driSwapBuffers gives the loader the whole buffer with
+ *   putImage, with the length of its rows as the width, as
+ *   dri_sw_displaytarget_display does. Without a current context, or before a
+ *   buffer exists, it does nothing.
  * - Every draw checks that the display does not use the image. A violation
  *   is counted in WrongDraws.
  * - Each image has pixels, which gl_standin.c draws and reads.
@@ -44,6 +52,8 @@
 #include <os/types/grants.h>
 #include <stdbool.h>
 #include <stdint.h>
+
+#include "mesa_interface.h"
 
 /**
  * Pixels: Width times Height words 0x00RRGGBB, the top row of the screen
@@ -61,7 +71,9 @@ enum DriFrontendFault {
     DriFrontendFaultImport,
     DriFrontendFaultRenderPoint,
     /** The next flush sends its job, but the graphics service never gets it. */
-    DriFrontendFaultSubmitLost
+    DriFrontendFaultSubmitLost,
+    /** The software driver has no buffer, so the next swap copies nothing. */
+    DriFrontendFaultNoFrame
 };
 
 extern enum DriFrontendFault g_driFrontendFault;
@@ -81,6 +93,12 @@ DriFrontendImports(void);
  */
 uint32_t
 DriFrontendBackImage(void);
+
+/** @brief The software loader of the current window, to call it as other parts of the driver do. */
+const __DRIswrastLoaderExtension*
+DriFrontendSoftwareLoader(
+    _Out_ struct dri_drawable** drawableOut,
+    _Out_ void**                privateOut);
 
 /** @brief Checks that no screen, context, drawable or image is left. */
 void

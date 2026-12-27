@@ -26,6 +26,7 @@ GENERIC_SIZE_SOURCE = arm64_modules.source('board-generic', 'device-pool.c')
 MEMORY_DEVICE_POOL = arm64_modules.source('memory', 'device-pool.c')
 MEMORY_BOOT = arm64_modules.source('memory', 'boot-memory.c')
 RPI_BOARD = arm64_modules.source('board-rpi', 'board.c')
+RPI_BOARD_INTERRUPTS = arm64_modules.source('board-rpi-interrupts', 'interrupts.c')
 DT_DEVICE_POOL = arm64_modules.source('firmware-devicetree', 'device-pool.c')
 
 
@@ -254,10 +255,11 @@ def run(args):
         print(f'DT pool: {len(fixtures)} fixtures, the bundled Pi 4 (184 MiB), Pi 5 and CM5 (24 MiB) boards, '
               'the 1 GB, 4 GB and 8 GB Pi 4 trees, the step back to 48 MiB, the last case without a pool and '
               'the Pi 4 tree with the V3D enabled passed', flush=True)
-        # The board setup prints the report of the pool size.
-        board_sources = ['testing/arm64-kernel/rpi_board_test.c', RPI_BOARD]
+        # The board setup prints the report of the pool size and forwards GicId.
+        board_sources = ['testing/arm64-kernel/rpi_board_test.c', RPI_BOARD, RPI_BOARD_INTERRUPTS]
         board_flags = flags + ['-U__amd64__', '-D__aarch64__', '-D__OSCONFIG_DEVICETREE_SUPPORT',
-                               '-I', str((ROOT / RPI_BOARD).parent)]
+                               '-I', str((ROOT / RPI_BOARD).parent),
+                               '-I', str((ROOT / RPI_BOARD_INTERRUPTS).parent)]
         # This program has no allocations to guard.
         board_flags.remove('-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc')
         board_setup = out / 'rpi-board'
@@ -383,18 +385,30 @@ def run(args):
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
                 print('Rejected mutation:', name, flush=True)
             board_mutations = [
-                ('rpi-board-no-report', '    RpiDevicePoolReport();\n', ''),
-                ('rpi-board-early-report',
+                ('rpi-board-no-report', RPI_BOARD, '    RpiDevicePoolReport();\n', ''),
+                ('rpi-board-early-report', RPI_BOARD,
                  '    RpiInitializeConsole(&description.Platform);\n',
                  '    RpiDevicePoolReport();\n    RpiInitializeConsole(&description.Platform);\n'),
+                ('rpi-board-platform-not-published', RPI_BOARD,
+                 '    g_arm64Platform = description.Platform;\n', ''),
+                ('rpi-board-mip-wrong-gic-id', RPI_BOARD_INTERRUPTS,
+                 'Arm64MipInitialize(tree, gicId, interruptCount);',
+                 'Arm64MipInitialize(tree, 0, interruptCount);'),
+                ('rpi-board-msi-wrong-gic-id', RPI_BOARD_INTERRUPTS,
+                 'Arm64Bcm2711MsiInitialize(tree, gicId, interruptCount);',
+                 'Arm64Bcm2711MsiInitialize(tree, 0, interruptCount);'),
+                ('rpi-board-l2-wrong-gic-id', RPI_BOARD_INTERRUPTS,
+                 'Arm64BrcmL2Initialize(tree, gicId, interruptCount);',
+                 'Arm64BrcmL2Initialize(tree, 0, interruptCount);'),
             ]
-            for name, before, after in board_mutations:
-                content = (ROOT / RPI_BOARD).read_text()
+            for name, source, before, after in board_mutations:
+                content = (ROOT / source).read_text()
                 assert content.count(before) == 1, name
                 mutant = out / (name + '.c')
                 mutant.write_text(content.replace(before, after))
+                selected = [str(mutant) if path == source else str(ROOT / path) for path in board_sources]
                 target = out / name
-                subprocess.run(board_flags + [str(ROOT / board_sources[0]), str(mutant), '-o', str(target)], check=True)
+                subprocess.run(board_flags + selected + ['-o', str(target)], check=True)
                 result = subprocess.run([str(target)], env=environment, capture_output=True, timeout=10)
                 assert result.returncode == -signal.SIGABRT and b'Assertion' in result.stderr, (name, result.stderr)
                 print('Rejected mutation:', name, flush=True)

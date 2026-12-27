@@ -88,8 +88,8 @@ mutations = [
      "    status = PciDeviceEnableAcs(device);\n",
      "    status = OS_EOK;\n"),
     ("translated-bridge-bus-master-cleared", "scan",
-     "    if (device->IsBridge) {\n        return;\n    }\n\n    settings = PciRead16(",
-     "    settings = PciRead16("),
+     "    if (device->IsBridge) {\n        return;\n    }\n\n    PciCriticalSectionEnter();\n",
+     "    PciCriticalSectionEnter();\n"),
     ("translated-bus-master-kept", "scan",
      "settings & (uint16_t)~PCI_COMMAND_BUSMASTER",
      "settings"),
@@ -99,6 +99,33 @@ mutations = [
     ("fixed-host-deferred", "scan",
      "    if (device->Host->Resources.Policy != PciHostWindowsAssignable) {\n        return 0;\n    }\n",
      ""),
+    ("filled-host-not-deferred", "scan",
+     "    if (device->Host->Resources.Policy == PciHostWindowsKeepAndFill) {\n        return 1;\n    }\n",
+     ""),
+    ("rom-left-on", "scan",
+     "    if (device->Host->AcpiRootId != 0) {\n        __PciDisableRom(device);", "    if (0) {\n        __PciDisableRom(device);"),
+    ("rom-on-every-host", "scan",
+     "    if (device->Host->AcpiRootId != 0) {\n        __PciDisableRom(device);", "    if (1) {\n        __PciDisableRom(device);"),
+    ("rom-offset-of-a-device", "scan", "offset = PCI_BRIDGE_ROM_OFFSET;", "offset = PCI_ROM_OFFSET;"),
+    ("rom-offset-of-a-bridge", "scan", "offset = PCI_ROM_OFFSET;", "offset = PCI_BRIDGE_ROM_OFFSET;"),
+    ("rom-header-not-masked", "scan", "switch (device->Header->HeaderType & PCI_HEADER_TYPE_MASK) {",
+     "switch (device->Header->HeaderType) {"),
+    ("rom-of-cardbus", "scan", "            // The other header types have no such register.\n            return;",
+     "            offset = PCI_ROM_OFFSET;\n            break;"),
+    ("rom-that-is-off-written", "scan", "value == PCI_BAR_READ_FAILED || !(value & PCI_ROM_ENABLE)", "value == PCI_BAR_READ_FAILED"),
+    ("rom-that-does-not-answer-written", "scan", "value == PCI_BAR_READ_FAILED || !(value & PCI_ROM_ENABLE)",
+     "!(value & PCI_ROM_ENABLE)"),
+    ("rom-address-cleared", "scan", "offset, value & ~PCI_ROM_ENABLE);", "offset, 0);"),
+    ("rom-without-section", "scan",
+     "    PciCriticalSectionEnter();\n    value = PciRead32(host, device->Bus, device->Slot, device->Function, offset);",
+     "    value = PciRead32(host, device->Bus, device->Slot, device->Function, offset);",
+     "        PciCriticalSectionLeave();\n        return;\n    }\n    PciWrite32(host, device->Bus, device->Slot, device->Function, offset, value",
+     "        return;\n    }\n    PciWrite32(host, device->Bus, device->Slot, device->Function, offset, value",
+     "    PciCriticalSectionLeave();\n\n    if (readback & PCI_ROM_ENABLE) {", "    if (readback & PCI_ROM_ENABLE) {"),
+    ("rom-off-keeps-section", "scan",
+     "        PciCriticalSectionLeave();\n        return;\n    }\n    PciWrite32(host, device->Bus, device->Slot, device->Function, offset, value",
+     "        return;\n    }\n    PciWrite32(host, device->Bus, device->Slot, device->Function, offset, value"),
+    ("rom-not-read-back", "scan", "    if (readback & PCI_ROM_ENABLE) {", "    if (0) {"),
     ("deferred-status-cleared", "scan",
      "        device->AttachmentStatus = OS_EBUSY;\n    } else if",
      "        device->AttachmentStatus = OS_EOK;\n    } else if"),
@@ -108,6 +135,34 @@ mutations = [
     ("link-checked-on-no-host", "scan",
      "if (bridge->Host->DownLinkRead == PciHostDownLinkUnknown && !__PciLinkIsUp(bridge)) {",
      "if (0) {"),
+    ("class-not-passed-on", "scan",
+     "    resources.Base.Class = device->Header->Class;\n",
+     ""),
+    ("acs-without-section", "scan",
+     "    PciCriticalSectionEnter();\n    status = PciDeviceEnableAcs(device);\n    PciCriticalSectionLeave();\n",
+     "    status = PciDeviceEnableAcs(device);\n"),
+    ("bus-mastering-section-after-read", "scan",
+     "    PciCriticalSectionEnter();\n    settings = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);\n",
+     "    settings = PciRead16(host, device->Bus, device->Slot, device->Function, PCI_COMMAND_OFFSET);\n    PciCriticalSectionEnter();\n"),
+    ("intx-section-after-read", "scan",
+     "        PciCriticalSectionEnter();\n        pciSettings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);\n",
+     "        pciSettings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);\n        PciCriticalSectionEnter();\n"),
+    ("handled-function-section-after-read", "scan",
+     "        PciCriticalSectionEnter();\n        settings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);\n",
+     "        settings = PciRead16(device->Host, bus, slot, function, PCI_COMMAND_OFFSET);\n        PciCriticalSectionEnter();\n"),
+    ("bus-numbers-without-section", "scan",
+     "    PciCriticalSectionEnter();\n    numbers = PciRead32(",
+     "    numbers = PciRead32(",
+     "        PciCriticalSectionLeave();\n        WARNING(\"__PciWriteBusNumbers: bus numbers",
+     "        WARNING(\"__PciWriteBusNumbers: bus numbers",
+     "    PciCriticalSectionLeave();\n    if ((readback",
+     "    if ((readback"),
+    ("unreadable-command-keeps-section", "scan",
+     "        PciCriticalSectionLeave();\n        WARNING(\"__PciPrepareTranslatedFunction: command",
+     "        WARNING(\"__PciPrepareTranslatedFunction: command"),
+    ("unreadable-bus-numbers-keep-section", "scan",
+     "        PciCriticalSectionLeave();\n        WARNING(\"__PciWriteBusNumbers: bus numbers",
+     "        WARNING(\"__PciWriteBusNumbers: bus numbers"),
     # The value after -1 is 0, so a zeroed host reads as all ones.
     ("zeroed-host-reads-ones", "host",
      "PciHostDownLinkUnknown = 0,",
@@ -115,17 +170,19 @@ mutations = [
 ]
 
 names = []
-for name, kind, before, after in mutations:
+for name, kind, *changes in mutations:
     source = sources[kind]
-    if source.count(before) != 1:
-        raise SystemExit(f"mutation anchor count {source.count(before)} != 1 for {name}")
+    for before, after in zip(changes[::2], changes[1::2]):
+        if source.count(before) != 1:
+            raise SystemExit(f"mutation anchor count {source.count(before)} != 1 for {name}")
+        source = source.replace(before, after)
     if kind == "host":
         # A header is swapped through the include path, so it keeps its name.
         path = output / f"{name}-{kind}/bus/pci/host.h"
         path.parent.mkdir(parents=True)
     else:
         path = output / f"{name}-{kind}.c"
-    path.write_text(source.replace(before, after))
+    path.write_text(source)
     names.append(f"{name}:{kind}")
 
 (output / "mutations.txt").write_text("\n".join(names) + "\n")

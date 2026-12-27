@@ -177,7 +177,9 @@ __TestMappingPublicationFailure(
         assert(result.Mapping.Handle == 0 && result.Mapping.InlineSegment.Address == 0);
     }
     mapping = fixture.Context->Mappings;
-    assert(mapping != NULL && mapping->Lifetime.Abandoned && mapping->AddressMapping != NULL);
+    assert(mapping != NULL &&
+           mapping->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned &&
+           mapping->AddressMapping != NULL);
     assert(g_addressReleaseCalls == releases && g_buffer->Access.Faults == 1);
     if (kind == __SetupMappingBounce) {
         assert(mapping->Stream.Bounce.BounceMapping != 0 && !__PoolAllFree());
@@ -368,7 +370,8 @@ __TestMappingInstallationAt(
 
     if (point == __InstallSucceed) {
         assert(status == OS_EOK && result.Mapping.Handle != 0xdead);
-        assert(mapping->State == SHMDeviceMappingReady && !mapping->Lifetime.Abandoned);
+        assert(mapping->State == SHMDeviceMappingReady &&
+               mapping->Lifetime.HandleState != SHMDeviceMappingHandleAbandoned);
         assert(ScResourceRelease(result.Mapping.Handle) == OS_EOK);
         if (kind == __SetupMappingAllocation) {
             assert(SHMDetach(&result.Buffer) == OS_EOK);
@@ -381,7 +384,8 @@ __TestMappingInstallationAt(
     assert(status == (point == __InstallFailBeforeTransition ? OS_ENOENT :
         point == __InstallFailAfterTransition ? OS_ENOTSUPPORTED : OS_ECANCELLED));
     assert(result.Mapping.Handle == 0xdead && result.Buffer.ID == 0xbeef);
-    assert(mapping->State == SHMDeviceMappingPreparing && mapping->Lifetime.Abandoned);
+    assert(mapping->State == SHMDeviceMappingPreparing &&
+           mapping->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned);
     assert(fixture.Context->Binding->Group->Access.State != DMARecoveryLive);
     assert(g_buffer->Access.Faults == 1 && g_addressReleaseCalls == releases);
     if (kind == __SetupMappingBounce) {

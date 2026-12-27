@@ -4,7 +4,7 @@
 // reservation, the kernel's default handler and DeviceInterruptAcknowledge.
 //
 // The test line is g_testResolveIndex. g_lineOpen models the one bit that
-// both InterruptConfigure and the line hooks change for it: the enable bit of
+// SetEnabled, Mask and Unmask of its controller change for it: the enable bit of
 // a GIC SPI, or the mask bit of an I/O APIC redirection entry. The test runs
 // on one thread. A dispatch that runs on another CPU is modelled by setting
 // the hold state to Running, and MemorySpaceSyncProcessPending, which the
@@ -26,19 +26,23 @@ static irqstatus_t  g_sharerAnswer = IRQSTATUS_NOT_HANDLED;
 static unsigned int g_oneShotCalls;
 static unsigned int g_sharerCalls;
 
-oserr_t
-InterruptLineCheckOneShot(
+static oserr_t
+__TestLineCheckOneShot(
+    _In_ void*                                context,
     _In_ const InterruptControllerResource_t* resource)
 {
-    CHECK(resource->Controller != NULL && resource->Controller->Type == SystemInterruptControllerLine);
+    __CheckLineCall(context, resource);
     g_oneShotChecks++;
     return g_oneShotCheck;
 }
 
-void
-InterruptLineMask(
+static void
+__TestLineMask(
+    _In_ void*                                context,
     _In_ const InterruptControllerResource_t* resource)
 {
+    __CheckLineCall(context, resource);
+
     // Dispatch masks only once it has the hold as Running.
     CHECK(resource->TableIndex == g_testResolveIndex);
     CHECK(LOWORD(atomic_load(&__TableEntry(g_testResolveIndex)->HoldState)) == __HoldRunning);
@@ -46,10 +50,13 @@ InterruptLineMask(
     g_lineOpen = 0;
 }
 
-void
-InterruptLineUnmask(
+static void
+__TestLineUnmask(
+    _In_ void*                                context,
     _In_ const InterruptControllerResource_t* resource)
 {
+    __CheckLineCall(context, resource);
+
     // A line is only unmasked after a mask, and never while the slot is held:
     // a hold ends with the slot idle first, so a delivery that comes at once
     // finds it idle.
@@ -205,9 +212,9 @@ __TestOneShotReservation(void)
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_KERNEL, &first) == OS_ENOTSUPPORTED);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_SOFT, &first) == OS_ENOTSUPPORTED);
     g_messageVectors = 2;
-    CHECK(InterruptReserveMessage(g_testMessageDomain, 0, INTERRUPT_ONESHOT, &first, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(g_testMessageDomain, 0, INTERRUPT_ONESHOT, &first, &message) == OS_ENOTSUPPORTED);
     g_messageVectors = 0;
-    CHECK(__CheckOneShotLine(&cascadeLine, INTERRUPT_ONESHOT) == OS_ENOTSUPPORTED);
+    CHECK(InterruptCheckOneShotLine(&cascadeLine, INTERRUPT_ONESHOT) == OS_ENOTSUPPORTED);
     CHECK(g_oneShotChecks == checks);
     __CheckEmpty();
 
@@ -298,19 +305,24 @@ __TestOneShotDispatch(void)
     CHECK(ScInterruptEnable(handle) == OS_EOK);
     CHECK(g_syncCalls == 1 && g_lineOpen && g_lineUnmasks == 4 && __HoldState() == __HOLD_IDLE);
 
-    // Another process can't acknowledge the line.
+    // Another process can't acknowledge the line, also while the group is busy.
+    // The group refuses it, so InterruptEndHold is not asked. It would answer
+    // OS_ENOENT.
     __Deliver();
     g_currentSpace = 3;
     CHECK(ScInterruptEnable(handle) == OS_EPERMISSIONS);
+    __FindGroup(handle)->Updating = 1;
+    CHECK(ScInterruptEnable(handle) == OS_EPERMISSIONS);
+    __FindGroup(handle)->Updating = 0;
     CHECK(InterruptEndHold(vector) == OS_ENOENT);
     g_currentSpace = 2;
-    CHECK(!g_lineOpen && LOWORD(__HoldState()) == __HoldHeld);
+    CHECK(!g_lineOpen && g_lineUnmasks == 4 && __HoldState() == __HOLD_STATE(__HoldHeld, vector));
     CHECK(ScInterruptEnable(handle) == OS_EOK && g_lineOpen);
 
     // An enable of a disabled one-shot group keeps its old meaning. A
     // delivery that was on its way when the line was switched off runs no
     // handler and leaves the line off.
-    CHECK(InterruptGroupSetEnabled(handle, 0) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, handle, 0) == OS_EOK);
     CHECK(!g_lineOpen && __HoldState() == __HOLD_IDLE);
     enables = g_oneShotCalls;
     __Deliver();
@@ -468,13 +480,13 @@ __TestOneShotDefaultHandler(void)
 
     // Refused: no one-shot flag, no exclusive flag, a kernel reservation.
     CHECK(InterruptReserve(&descriptor, INTERRUPT_EXCLUSIVE, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(g_eventReferences == 1);
     __CheckEmpty();
@@ -482,18 +494,18 @@ __TestOneShotDefaultHandler(void)
     // Refused: no event, an I/O or a memory resource.
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE, &id) == OS_EOK);
     resources.HandleResource = UUID_INVALID;
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     resources.HandleResource = g_eventHandle;
     resources.IoResources[1] = &io;
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     resources.IoResources[1] = NULL;
     resources.MemoryResources[2].Length = 64;
-    CHECK(InterruptBind(id, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EINVALPARAMS);
     resources.MemoryResources[2].Length = 0;
     CHECK(g_eventReferences == 1);
 
     // Accepted: no code window is mapped, the event is referenced.
-    CHECK(InterruptBind(id, &resources) == OS_EOK);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EOK);
     CHECK(g_cloneCalls == clones && g_liveMappings == 0 && g_eventReferences == 2);
     CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor)->HandlerKind == InterruptHandlerDefault);
 
@@ -529,7 +541,7 @@ __TestOneShotDefaultHandler(void)
     CHECK(InterruptUnbind(id) == OS_EOK);
     CHECK(g_eventReferences == 1 && g_liveMappings == 0);
     CHECK(atomic_load(&__TableEntry(g_testIndex)->Descriptor)->HandlerKind == InterruptHandlerDriver);
-    CHECK(InterruptBind(id, &resources) == OS_EOK && g_eventReferences == 2);
+    CHECK(InterruptBind(id, &resources, NULL) == OS_EOK && g_eventReferences == 2);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(g_eventReferences == 1 && g_liveMappings == 0 && g_cloneCalls == clones);
     __CheckEmpty();
@@ -718,12 +730,12 @@ __TestActiveLineEnable(void)
     // runs. __TestGroups does the same with four vectors.
     g_messageVectors = 1;
     CHECK(InterruptGroupCreate(&message, 1, &result) == OS_EOK && result.Count == 1);
-    CHECK(InterruptGroupBind(result.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 0, &resources) == OS_EOK);
     g_dispatchOnConfigure = 1;
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
     g_dispatchOnConfigure = 0;
-    CHECK(InterruptGroupSetEnabled(result.Handle, 0) == OS_EOK);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 0) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     g_messageVectors = 0;
     __CheckEmpty();
     g_identityClone = 0;

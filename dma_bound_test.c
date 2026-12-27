@@ -22,7 +22,9 @@
 #define SHM_TEST_REAL_HANDLES
 #include "shm_device_support.inc"
 
-#include "../kernel/memory/shm/device/private.h"
+#include "../kernel/memory/dma_shm/private.h"
+#include "../kernel/memory/dma_shm/regions.h"
+#include "../kernel/memory/shm/record_internal.h"
 #include <stdarg.h>
 
 extern _Thread_local atomic_int g_rangeWaitError;
@@ -50,6 +52,29 @@ void TestDmaError(const char* format, ...)
     snprintf(g_boundErrorHistory + used, sizeof(g_boundErrorHistory) - used, "%s\n", g_lastBoundError);
 }
 
+// With DMA_WARNING_LOG_TEST the kernel warnings land here, so tests can check what
+// was reported and how often. Without it the history stays empty. Like errors, it
+// starts over when full, and tests clear it before the calls they check.
+static char g_boundWarningHistory[16384];
+#ifdef DMA_WARNING_LOG_TEST
+void TestDmaWarning(const char* format, ...)
+{
+    char    message[512];
+    va_list arguments;
+    size_t  used = strlen(g_boundWarningHistory);
+    int     length;
+
+    va_start(arguments, format);
+    length = vsnprintf(message, sizeof(message), format, arguments);
+    va_end(arguments);
+    assert(length >= 0 && (size_t)length < sizeof(message));
+    if (used + (size_t)length + 2 > sizeof(g_boundWarningHistory)) {
+        used = 0;
+    }
+    snprintf(g_boundWarningHistory + used, sizeof(g_boundWarningHistory) - used, "%s\n", message);
+}
+#endif
+
 oserr_t CapabilityVerify(Capabilities_t capability)
 { (void)capability; return OS_EOK; }
 oserr_t MemorySpaceCopyFromUser(void* to, const void* from, size_t size)
@@ -75,11 +100,18 @@ oserr_t MemorySpaceCopyToUser(void* to, const void* from, size_t size)
 #define DMA_API_SOURCE "../kernel/api/dma.c"
 #endif
 #include DMA_API_SOURCE
+#ifndef SHM_RECORD_SOURCE
+#define SHM_RECORD_SOURCE "../kernel/memory/shm/record.c"
+#endif
+#include SHM_RECORD_SOURCE
 #ifndef SHM_API_SOURCE
 #define SHM_API_SOURCE "../kernel/api/shm.c"
 #endif
 #include SHM_API_SOURCE
-#include "../kernel/api/dma_attachment.c"
+#ifndef DMA_ATTACHMENT_API_SOURCE
+#define DMA_ATTACHMENT_API_SOURCE "../kernel/api/dma_attachment.c"
+#endif
+#include DMA_ATTACHMENT_API_SOURCE
 
 static void
 __DeleteTestBuffer(void* resource)
@@ -160,11 +192,18 @@ __TestNativeBoundStop(MSContextSecurity_t* service, MSContextSecurity_t* driver)
     __CreateBuffer(pages, 1, 0, 0x1000, SHM_COMMIT);
     __RegisterTestBuffer();
     buffer = g_buffer->ID;
-    assert(SHMDeviceMap(NULL, context, buffer, 0, 256, DMAFromDevice,
-        SHMDeviceMappingStreamingDirect, NULL, &mapping) == OS_EINVALPARAMS);
-    assert(mapping == NULL && context->Mappings == NULL);
-    assert(SHMDeviceContextBeginOperation(&contextRecord, context, SHMDeviceOperationSubmit, &operation) == OS_EOK);
-    assert(SHMDeviceMap(operation, context, buffer, 0, 256, DMAFromDevice, SHMDeviceMappingStreamingDirect, NULL, &mapping) == OS_EOK);
+    {
+        SHMDeviceMapRequest_t mapRequest = {
+            .Offset = 0,
+            .Length = 256,
+            .Direction = DMAFromDevice,
+            .Kind = SHMDeviceMappingStreamingDirect
+        };
+        assert(SHMDeviceMap(NULL, context, buffer, &mapRequest, &mapping) == OS_EINVALPARAMS);
+        assert(mapping == NULL && context->Mappings == NULL);
+        assert(SHMDeviceContextBeginOperation(&contextRecord, context, SHMDeviceOperationSubmit, &operation) == OS_EOK);
+        assert(SHMDeviceMap(operation, context, buffer, &mapRequest, &mapping) == OS_EOK);
+    }
     // A construction token may inspect or roll back its new mapping, but it
     // cannot authorize a transfer on the mapping's separately serialized record.
     assert(SHMDeviceSyncForDevice(operation, mapping, 64, 64, NULL) == OS_EINVALPARAMS);
@@ -300,13 +339,63 @@ oserr_t __wrap_DMAAddressMappingRelease(struct DMAAddressMapping** mapping)
     return g_failAddressRelease ? OS_EUNKNOWN : __real_DMAAddressMappingRelease(mapping);
 }
 
-oserr_t __real_SHMDeviceContextRevoke(SHMDeviceContext_t* context);
-oserr_t __wrap_SHMDeviceContextRevoke(SHMDeviceContext_t* context)
+static const DMABindingContextOps_t* g_realContextOps;
+
+static oserr_t __WrapContextAcquire(void* context)
 {
-    oserr_t status = __real_SHMDeviceContextRevoke(context);
+    return g_realContextOps->Acquire(context);
+}
+
+static void __WrapContextRelease(void* context)
+{
+    g_realContextOps->Release(context);
+}
+
+static oserr_t __WrapContextRevoke(void* context)
+{
+    oserr_t status = g_realContextOps->Revoke(context);
 
     __RunHook(&g_afterRevokeHook);
     return status;
+}
+
+static oserr_t __WrapContextCompleteStop(void* context)
+{
+    return g_realContextOps->CompleteStop(context);
+}
+
+static const DMABindingContextOps_t g_wrappedContextOps = {
+    .Acquire      = __WrapContextAcquire,
+    .Release      = __WrapContextRelease,
+    .Revoke       = __WrapContextRevoke,
+    .CompleteStop = __WrapContextCompleteStop
+};
+
+oserr_t __real_DMABindingAttachContext(
+    uuid_t                            bindingID,
+    const OSDmaBoundOpenParameters_t* parameters,
+    void*                             context,
+    const DMABindingContextOps_t*     contextOps,
+    DMABinding_t**                    bindingOut,
+    DMABindingContextConfig_t*        configurationOut);
+
+oserr_t __wrap_DMABindingAttachContext(
+    uuid_t                            bindingID,
+    const OSDmaBoundOpenParameters_t* parameters,
+    void*                             context,
+    const DMABindingContextOps_t*     contextOps,
+    DMABinding_t**                    bindingOut,
+    DMABindingContextConfig_t*        configurationOut)
+{
+    g_realContextOps = contextOps;
+    return __real_DMABindingAttachContext(
+        bindingID,
+        parameters,
+        context,
+        &g_wrappedContextOps,
+        bindingOut,
+        configurationOut
+    );
 }
 
 static __BoundFixture_t
@@ -475,7 +564,7 @@ __TestBoundCopyAndRetry(MSContextSecurity_t* service, MSContextSecurity_t* drive
     g_copyFixture = &fixture;
     g_boundCopyHook = __StopDuringCopy;
     assert(ScDmaGetSegments(result.Handle, NULL, 0, &count) == OS_ECANCELLED);
-    assert(mapping->Access.Cancelled && SHMAccessGetPhase(&mapping->Access) == SHMAccessQuarantined);
+    assert(mapping->Access.Lifecycle == SHMAccessCancelled && SHMAccessGetPhase(&mapping->Access) == SHMAccessQuarantined);
     assert(ScResourceRelease(result.Handle) == OS_EBUSY);
     g_current = service;
     g_failCopy = 1;
@@ -487,8 +576,15 @@ __TestBoundCopyAndRetry(MSContextSecurity_t* service, MSContextSecurity_t* drive
     wrong = ticket;
     wrong.Epoch++;
     assert(ScDmaAttachmentCompleteStop(fixture.ManagerHandle, &wrong) == OS_ECANCELLED);
+    assert(strstr(g_lastBoundError, "ScDmaAttachmentCompleteStop: DMAManagerCompleteStop") != NULL);
+    // The cancel pass cannot reference the mapping, so the stop is refused with
+    // the error of that pass. Unlike a busy stop, this is logged as a warning.
     atomic_store(&mapping->Lifetime.References, UINT_MAX);
+    g_boundWarningHistory[0] = '\0';
     assert(ScDmaAttachmentCompleteStop(fixture.ManagerHandle, &ticket) == OS_EOVERFLOW);
+#ifdef DMA_WARNING_LOG_TEST
+    assert(strstr(g_boundWarningHistory, "DMAManagerCompleteStop: stop completion for group") != NULL);
+#endif
     assert(__FindTestAttachment(fixture.Manager, fixture.Attachment.Value)->RecoveryGroup->Access.State == DMARecoveryBlocked);
     atomic_store(&mapping->Lifetime.References, 1);
     g_cacheCallCount = 0;
@@ -597,7 +693,8 @@ __TestMapCopyClosure(MSContextSecurity_t* service, MSContextSecurity_t* driver)
     g_boundCopyHook = __StopDuringCopy;
     assert(ScDmaMapShm(fixture.ContextHandle, g_buffer->ID, &parameters, &result) == OS_ECANCELLED);
     __Drain();
-    assert(fixture.Context->Mappings != NULL && fixture.Context->Mappings->Lifetime.Abandoned);
+    assert(fixture.Context->Mappings != NULL &&
+           fixture.Context->Mappings->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned);
     assert(g_buffer->Access.Faults == 1 && fixture.Context->Binding->Group->Access.Operations == 0);
     __FinishBoundFixture(&fixture);
 }
@@ -687,7 +784,7 @@ __RunBoundWait(void* argument)
 {
     __BoundWait_t* wait = argument;
     SHMDeviceOperation_t* operation = NULL;
-    struct SHMAccessWait accessWait = { .Blocking = true };
+    struct SHMAccessWait accessWait = { .Mode = SHMWaitUntilAvailable };
 
     assert(SHMDeviceMappingBeginOperation(wait->Record, wait->Record->Object,
         SHMDeviceOperationSubmit, &operation) == OS_EOK);
@@ -756,7 +853,7 @@ __DisposeClosedFixture(__BoundFixture_t* fixture, SHMDeviceContext_t* context)
     __Drain();
     attachment = fixture->Manager->Registry.Attachments.head->value;
     assert(attachment->Binding.Current == NULL && g_buffer == NULL);
-    if (attachment->Event.Queued) {
+    if (attachment->Event.QueueState == DMAAttachmentEventQueued) {
         list_remove(&fixture->Manager->PendingEvents, &attachment->Event.Link);
     }
     list_remove(&fixture->Manager->Registry.Attachments, &attachment->Link);
@@ -793,7 +890,7 @@ __TestManagerLoss(MSContextSecurity_t* service, MSContextSecurity_t* driver, boo
         g_failAddressRelease = false;
     }
     assert(DestroyHandle(fixture.ManagerHandle) == OS_EOK);
-    assert(group->Access.ManagerClosed);
+    assert(group->Access.ManagerState == DMARecoveryManagerClosed);
     assert(group->Access.State == (confirmed ? DMARecoveryStopConfirmed : DMARecoveryBlocked));
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_ECANCELLED);
     assert(DMAManagerPrepareCreate(&other, &unused) == OS_EBUSY && other == NULL);
@@ -893,7 +990,7 @@ __TestCancellationRetryOnManagerLoss(MSContextSecurity_t* service, MSContextSecu
         sched_yield();
     }
     assert(DestroyHandleInContext(service, fixture.ManagerHandle) == OS_EOK);
-    assert(group->Access.ManagerClosed && group->Stop.Phase == DMARecoveryStopIdle);
+    assert(group->Access.ManagerState == DMARecoveryManagerClosed && group->Stop.Phase == DMARecoveryStopIdle);
     assert(group->Stop.CancellationError == OS_EOK);
     assert(SHMAccessGetPhase(&mapping->Access) == SHMAccessQuarantined);
     assert(pthread_join(releaseThread, NULL) == 0 && release.Status == OS_EOK);
@@ -978,7 +1075,7 @@ __TestMapConstructionClosure(MSContextSecurity_t* service, MSContextSecurity_t* 
         assert(g_constructionHook == NULL && g_beforeLinkHook == NULL && g_afterLinkHook == NULL);
         assert(fixture.Context->Binding->Group->Access.Operations == 0);
         assert(g_buffer->Access.Waiting == 0 && g_buffer->Access.Faults == 1);
-        assert(fixture.Context->Mappings->Lifetime.Abandoned);
+        assert(fixture.Context->Mappings->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned);
         __FinishBoundFixture(&fixture);
     }
 }

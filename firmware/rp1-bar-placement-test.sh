@@ -38,8 +38,8 @@ fi
 mutations=(
     "bus address 0 skipped"
     "bus/pci/bar-assignment.c"
-    "        address = range.Base;"
-    "        address = range.Base ? range.Base : bar->Size;"
+    "    address = range.Base;"
+    "    address = range.Base ? range.Base : bar->Size;"
     "BARs placed in number order"
     "bus/pci/bar-assignment.c"
     "        if (largest == PCI_BAR_COUNT || device->Resources.Bars[i].Size > device->Resources.Bars[largest].Size) {"
@@ -63,7 +63,8 @@ for ((i = 0; i < ${#mutations[@]}; i += 4)); do
     rm -rf "$mutant"
     mkdir -p "$mutant/services" "$mutant/testing/firmware"
     cp -r "$root/services/deviced" "$mutant/services/"
-    cp "$root/testing/firmware/rp1_bar_placement_test.c" "$mutant/testing/firmware/"
+    cp "$root/testing/firmware/rp1_bar_placement_test.c" "$root/testing/firmware/pci_aml_model.inc" \
+        "$root/testing/firmware/pci_kept_out_stub.inc" "$mutant/testing/firmware/"
     MUTANT_FILE="$mutant/services/deviced/${mutations[i + 1]}" BEFORE="${mutations[i + 2]}" AFTER="${mutations[i + 3]}" \
         python3 -c '
 import os

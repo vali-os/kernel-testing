@@ -27,6 +27,10 @@
  * - Lost answers of the display, events that are lost or fit no frame, a
  *   display or graphics driver that ends or hangs, drawing without a back
  *   buffer, and eglTerminate in the middle of it all.
+ * - The software mode: the start without a graphics driver, frames that the driver
+ *   copies into the images of a display that cannot wait on rendering, swaps
+ *   without a frame, refused and lost frames, and the end.
+ * - The start of the surfaceless platform, as far as the choice of its driver.
  */
 
 #include <assert.h>
@@ -39,6 +43,7 @@
 
 #include "dri_frontend.h"
 #include "machine.h"
+#include "mesa_interface.h"
 #include "private.h"
 
 #define __WINDOW ((EGLNativeWindowType)1)
@@ -259,6 +264,114 @@ __TestInitialize(void)
     MachineStop();
 }
 
+/** An error that EGL reported to the application (EGL_KHR_debug). */
+struct __Report {
+    EGLenum Error;
+    char    Text[128];
+};
+
+static struct __Report g_reports[8];
+static uint32_t        g_reportCount;
+
+static void EGLAPIENTRY
+__OnReport(
+    EGLenum     error,
+    const char* command,
+    EGLint      type,
+    EGLLabelKHR thread,
+    EGLLabelKHR object,
+    const char* message)
+{
+    (void)command;
+    (void)type;
+    (void)thread;
+    (void)object;
+    assert(g_reportCount < 8U);
+    g_reports[g_reportCount].Error = error;
+    snprintf(&g_reports[g_reportCount++].Text[0], sizeof(g_reports[0].Text), "%s", message);
+}
+
+/**
+ * Checks a failed eglInitialize. eglGetError always gives EGL_NOT_INITIALIZED, as EGL sets it
+ * after its last try. The error of each try only reaches the debug callback, so it is read
+ * there. Each one must be EGL_NOT_INITIALIZED too. first and last are the texts of the first
+ * and the third try. The second one is for Zink and always has the same text.
+ */
+static void
+__InitializeFails(
+    _In_ EGLDisplay  display,
+    _In_ const char* first,
+    _In_ const char* last)
+{
+    const char*                      expected[] = { first, "the Vali platform has no Zink driver", last };
+    PFNEGLDEBUGMESSAGECONTROLKHRPROC control =
+        (PFNEGLDEBUGMESSAGECONTROLKHRPROC)eglGetProcAddress("eglDebugMessageControlKHR");
+    uint32_t                         i;
+
+    assert(control != NULL && control(__OnReport, NULL) == EGL_SUCCESS);
+    g_reportCount = 0;
+    assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    assert(control(NULL, NULL) == EGL_SUCCESS);
+
+    // The three tries, and the one of EGL itself.
+    assert(g_reportCount == 4U);
+    for (i = 0; i < 3U; i++) {
+        assert(g_reports[i].Error == EGL_NOT_INITIALIZED);
+        assert(strcmp(&g_reports[i].Text[0], expected[i]) == 0);
+    }
+}
+
+/** How often a text is in the warnings that EGL logged. */
+static uint32_t
+__CountWarning(
+    _In_ const char* text)
+{
+    const char* at = &g_machine.EglWarning[0];
+    uint32_t    count = 0;
+
+    while ((at = strstr(at, text)) != NULL) {
+        at += strlen(text);
+        count++;
+    }
+    return count;
+}
+
+#define __NO_SCREEN  "failed to create the screen"
+#define __NO_DISPLAY "failed to open the display"
+#define __NO_WAIT    "the display cannot wait on rendering"
+
+/** The errors of the tries of a start that fails, on a Mesa build without a software driver. */
+static void
+__TestInitializeErrors(void)
+{
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+
+    MachineStart("egl-errors");
+    g_machine.Graphics = OS_ENOENT;
+    __InitializeFails(display, __NO_SCREEN, __NO_SCREEN);
+    assert(g_machine.ScreenCreates == 1 && g_machine.SoftwareCreates == 1);
+    assert(__CountWarning("vali: failed to create the V3D screen") == 1);
+    assert(__CountWarning("vali: failed to create the software screen") == 1);
+
+    g_machine.Graphics = OS_EOK;
+    g_machine.DisplayDriver = OS_ENOENT;
+    __InitializeFails(display, __NO_DISPLAY, __NO_SCREEN);
+    assert(__CountWarning("vali: failed to open the display") == 1);
+
+    g_machine.DisplayDriver = OS_EOK;
+    g_machine.Fixture.Service->Info.Features = DISPLAY_FEATURE_UPDATE_ROWS;
+    __InitializeFails(display, __NO_WAIT, __NO_SCREEN);
+    assert(g_machine.Client == NULL);
+    DriFrontendCheckReleased();
+
+    // Another native display than the default one.
+    display = eglGetDisplay((EGLNativeDisplayType)(uintptr_t)1);
+    assert(display != EGL_NO_DISPLAY);
+    __InitializeFails(display, "the native display must be EGL_DEFAULT_DISPLAY",
+                      "the native display must be EGL_DEFAULT_DISPLAY");
+    MachineStop();
+}
+
 /** A failed start leaves nothing behind, and is not tried with other renderers. */
 static void
 __TestInitializeFails(void)
@@ -267,6 +380,8 @@ __TestInitializeFails(void)
     struct __Application other;
     struct DisplayTestPeer       peer;
     struct ctt_displaysessionref session;
+    char                 line[64];
+    uint32_t             warnings;
 
     // No graphics driver.
     MachineStart("egl-no-graphics");
@@ -297,10 +412,20 @@ __TestInitializeFails(void)
     assert(eglTerminate(other.Display));
     MachineStop();
 
-    // A display module that cannot wait on rendering.
+    // A display module that cannot wait on rendering. The display client opens it, and
+    // the platform refuses it with one line that names the device, because the V3D
+    // driver draws. The session is closed again, so the console gets the screen back.
+    // The try with the software driver logs its own lines and opens no display.
     MachineStart("egl-no-wait");
-    g_machine.Fixture.Service->Info.Features = 0;
+    g_machine.Fixture.Service->Info.Features = DISPLAY_FEATURE_UPDATE_ROWS;
+    warnings = g_machine.EglWarnings;
+    snprintf(&line[0], sizeof(line), "display device %u cannot wait on rendering",
+             g_machine.Fixture.Service->Info.DeviceId);
     assert(!eglInitialize(display, NULL, NULL) && eglGetError() == EGL_NOT_INITIALIZED);
+    assert(g_machine.EglWarnings > warnings && __CountWarning(&line[0]) == 1);
+    assert(g_machine.ScreenCreates == 1 && g_machine.Fixture.Handles.Count == 1);
+    assert(g_machine.Client == NULL && g_machine.Fixture.Backend.CreateCalls == 0);
+    DriFrontendCheckReleased();
     MachineStop();
 }
 
@@ -1404,6 +1529,33 @@ __TestRenderSourceLost(void)
     __End(&application);
 }
 
+/** The reasons of a window that is lost because of the graphics driver. */
+static void
+__TestGraphicsReasons(void)
+{
+    struct __Application application;
+    uint32_t             i;
+
+    __StartFrames(&application, "egl-reason-jobs");
+    for (i = 0; i < 2U; i++) {
+        __Draw();
+        g_driFrontendFault = DriFrontendFaultSubmitLost;
+        __SwapFails(&application, i == 0 ? EGL_BAD_SURFACE : EGL_BAD_NATIVE_WINDOW);
+    }
+    assert(__CountWarning("the window is lost: the graphics driver takes no jobs") == 1);
+    __EndLost(&application);
+    __StartAgain(&application);
+
+    __Draw();
+    for (i = 0; i < g_machine.Fixture.Backend.SourceCount; i++) {
+        g_machine.Fixture.Backend.Sources[i].Progress.SessionGeneration = 0;
+    }
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    assert(__CountWarning("the window is lost: the display lost the graphics session") == 1);
+    __EndLost(&application);
+    MachineStop();
+}
+
 /** eglSwapInterval takes every value and keeps 1. */
 static void
 __TestSwapInterval(void)
@@ -1580,10 +1732,579 @@ __TestContextHoldsBuffer(void)
     MachineStop();
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// The software mode.
+
+// A small mode whose rows end before the next one begins: 400 bytes of 448.
+#define __SOFT_WIDTH  100U
+#define __SOFT_HEIGHT 20U
+#define __SOFT_STRIDE 112U
+
+/** The pixel of a frame. Every row, every column and every frame differ. */
+static uint32_t
+__SoftPixel(
+    _In_ uint32_t frame,
+    _In_ uint32_t x,
+    _In_ uint32_t y)
+{
+    return ((frame & 0xFFU) << 16) | ((y & 0xFFU) << 8) | (x & 0xFFU);
+}
+
+/** Draws a frame with the software driver. */
+static void
+__SoftDraw(
+    _In_ uint32_t frame)
+{
+    struct DriFrontendTarget* target = DriFrontendDraw();
+    uint32_t                  x;
+    uint32_t                  y;
+
+    assert(target != NULL && target->Width == __SOFT_WIDTH && target->Height == __SOFT_HEIGHT);
+    for (y = 0; y < target->Height; y++) {
+        for (x = 0; x < target->Width; x++) {
+            target->Pixels[y * target->Width + x] = __SoftPixel(frame, x, y);
+        }
+    }
+}
+
+/**
+ * The newest picture that the display got holds a frame in its first columns and rows, and
+ * nothing was written past them.
+ */
+static void
+__ExpectFrame(
+    _In_ uint32_t frame,
+    _In_ uint32_t width,
+    _In_ uint32_t height)
+{
+    const uint32_t* pixels = MachinePixels(__NewestShown());
+    uint32_t        x;
+    uint32_t        y;
+
+    assert(pixels != NULL);
+    for (y = 0; y < __SOFT_HEIGHT; y++) {
+        for (x = 0; x < __SOFT_STRIDE; x++) {
+            uint32_t pixel = pixels[y * __SOFT_STRIDE + x];
+            bool     copied = x < width && y < height;
+
+            // An image holds the pattern of new memory, or black after a first picture.
+            if (copied ? pixel != __SoftPixel(frame, x, y) : pixel != 0xCCCCCCCCU && pixel != 0) {
+                fprintf(stderr, "frame %u, pixel %u,%u is 0x%08x\n", frame, x, y, pixel);
+                abort();
+            }
+        }
+    }
+}
+
+/** A machine without a graphics driver, with a display as fb-display. */
+static void
+__SoftMachine(
+    _In_ const char* suite)
+{
+    MachineStartCopying(suite);
+    MachineChangeMode(__SOFT_WIDTH, __SOFT_HEIGHT, 60000);
+    g_machine.Graphics = OS_ENOENT;
+    g_machine.Software = MachineSoftwareBuilt;
+}
+
+static void
+__SoftStart(
+    _Out_ struct __Application* application,
+    _In_  const char*           suite)
+{
+    __SoftMachine(suite);
+    __Initialize(application);
+    __CreateContext(application);
+    __CreateWindow(application);
+}
+
+/** Frames from first on. Each one must reach the display. */
+static void
+__SoftFrames(
+    _In_ const struct __Application* application,
+    _In_ uint32_t                    first,
+    _In_ uint32_t                    count)
+{
+    uint32_t i;
+
+    for (i = first; i < first + count; i++) {
+        __SoftDraw(i);
+        __Swap(application);
+        __ExpectFrame(i, __SOFT_WIDTH, __SOFT_HEIGHT);
+    }
+    assert(g_machine.WrongDraws == 0);
+}
+
+/**
+ * Without a graphics driver, eglInitialize looks for one once and then makes the software
+ * screen. The configurations are those of the V3D mode.
+ */
+static void
+__TestSoftInitialize(void)
+{
+    struct __Application application;
+    EGLint               count = 0;
+
+    __SoftMachine("egl-soft-start");
+    __Initialize(&application);
+    assert(g_machine.ScreenCreates == 1 && g_machine.SoftwareCreates == 1);
+    assert(g_machine.Fixture.Handles.Count == 1);
+    assert(eglGetConfigs(application.Display, NULL, 0, &count) && count == 2);
+    assert(strstr(eglQueryString(application.Display, EGL_EXTENSIONS), "EGL_CHROMIUM_sync_control") != NULL);
+    assert(DisplayTestBackendNewest(&g_machine.Fixture.Backend, 0) == NULL);
+    assert(eglTerminate(application.Display));
+    MachineStop();
+
+    // Without a display driver the software start fails too, and leaves nothing behind.
+    __SoftMachine("egl-soft-no-display");
+    g_machine.DisplayDriver = OS_ENOENT;
+    __InitializeFails(eglGetDisplay(EGL_DEFAULT_DISPLAY), __NO_SCREEN, __NO_DISPLAY);
+    assert(g_machine.ScreenCreates == 1 && g_machine.SoftwareCreates == 1);
+    DriFrontendCheckReleased();
+    MachineStop();
+}
+
+/** A graphics driver that was found is never replaced by the software driver. */
+static void
+__TestSoftNextToGraphics(void)
+{
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+
+    // It gives no screen.
+    __SoftMachine("egl-soft-next-1");
+    g_machine.Graphics = OS_EUNKNOWN;
+    __InitializeFails(display, __NO_SCREEN, __NO_SCREEN);
+    assert(g_machine.Fixture.Handles.Count == 0);
+    DriFrontendCheckReleased();
+    MachineStop();
+
+    // The display cannot wait for it. The software driver could draw there.
+    __SoftMachine("egl-soft-next-2");
+    g_machine.Graphics = OS_EOK;
+    __InitializeFails(display, __NO_WAIT, __NO_SCREEN);
+    assert(g_machine.Fixture.Handles.Count == 1 && g_machine.Client == NULL);
+    DriFrontendCheckReleased();
+    MachineStop();
+}
+
+/**
+ * The order of a frame: the wait for the picture before, the copy, the plain present, and the
+ * next buffer. Nothing of it is for a graphics driver. The first picture is black.
+ */
+static void
+__TestSoftFrame(void)
+{
+    struct __Application application;
+
+    __SoftMachine("egl-soft-frame");
+    __Initialize(&application);
+    __CreateContext(&application);
+    MachineTraceClear();
+    __CreateWindow(&application);
+    __ExpectTrace("CApC");
+    assert(g_machine.FirstPictureBlack == 1);
+
+    __SoftDraw(1);
+    MachineTraceClear();
+    __Swap(&application);
+    __ExpectTrace("WBnpCv");
+    __ExpectFrame(1, __SOFT_WIDTH, __SOFT_HEIGHT);
+
+    __SoftDraw(2);
+    MachineTraceClear();
+    __Swap(&application);
+    __ExpectTrace("WBnppv");
+    __ExpectFrame(2, __SOFT_WIDTH, __SOFT_HEIGHT);
+
+    assert(g_machine.Fixture.Backend.AttachCalls == 0 && g_machine.Accepted == 0);
+    assert(DriFrontendImports() == 0);
+    __End(&application);
+}
+
+/** 100 frames: one for each refresh, with three buffers. No copy goes into a shown image. */
+static void
+__TestSoftPacing(void)
+{
+    struct __Application application;
+    struct __SyncValues  before;
+    struct __SyncValues  after;
+    uint64_t             refreshes;
+    uint32_t             i;
+
+    __SoftStart(&application, "egl-soft-pacing");
+    __SoftFrames(&application, 1, 3);
+    for (i = 4; i < 104; i++) {
+        refreshes = g_machine.Refreshes;
+        before = __ReadSync(&application);
+        __SoftFrames(&application, i, 1);
+        after = __ReadSync(&application);
+        assert(after.Sequence == before.Sequence + 1 && after.Frames == before.Frames + 1);
+        assert(g_machine.Refreshes == refreshes + 1);
+    }
+    assert(g_machine.Fixture.Backend.CreateCalls == 3 && g_machine.Fixture.Backend.PresentCalls == 103);
+    __End(&application);
+}
+
+/**
+ * The driver names more or less than the window has. The copy is cut to the window, and reads
+ * nothing that the call did not name (ASan).
+ */
+static void
+__TestSoftSizes(void)
+{
+    static const struct {
+        int32_t RowPixels, Rows;
+    } sizes[] = { { 28, 0 }, { 0, 4 }, { 60, 9 }, { -30, 0 }, { 0, -5 }, { -1, -1 }, { 5, -3 } };
+    struct __Application application;
+    uint32_t             i;
+
+    for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        __SoftStart(&application, "egl-soft-sizes");
+        g_machine.RowPixels = sizes[i].RowPixels;
+        g_machine.Rows = sizes[i].Rows;
+        __SoftDraw(i);
+        __Swap(&application);
+        __ExpectFrame(i, (uint32_t)((int32_t)__SOFT_WIDTH + (sizes[i].RowPixels < 0 ? sizes[i].RowPixels : 0)),
+                      (uint32_t)((int32_t)__SOFT_HEIGHT + (sizes[i].Rows < 0 ? sizes[i].Rows : 0)));
+        __End(&application);
+    }
+}
+
+/**
+ * The calls of the loader that a swap does not make: a part of the window (putImage2), a part
+ * that lies outside of it, and a read of the front buffer, which is black.
+ */
+static void
+__TestSoftLoader(void)
+{
+    enum { __PARTS = 7 };
+    static const struct {
+        int X, Y, Width, Height, CopiedWidth, CopiedHeight;
+    } parts[__PARTS] = {
+        { 10, 5, 8, 3, 8, 3 }, { 96, 18, 8, 5, 4, 2 }, { 0, 0, 8, 1, 8, 1 },
+        { 100, 0, 8, 1, 0, 0 }, { 0, 20, 8, 1, 0, 0 }, { -1, 2, 8, 1, 0, 0 }, { 4, -1, 8, 2, 0, 0 }
+    };
+    // Rows of 11 pixels, of which a part has at most 8.
+    static uint32_t                   data[5U * 11U];
+    static uint32_t                   expected[__SOFT_STRIDE * __SOFT_HEIGHT];
+    struct __Application              application;
+    const __DRIswrastLoaderExtension* loader;
+    struct dri_drawable*              drawable;
+    void*                             context;
+    const uint32_t*                   pixels;
+    uint32_t                          front[9];
+    int                               sizes[4];
+    uint32_t                          i;
+    int                               x;
+    int                               y;
+
+    __SoftStart(&application, "egl-soft-loader");
+    loader = DriFrontendSoftwareLoader(&drawable, &context);
+    // drisw.c calls getImage2 from version 3 on, and may use shared memory from version 4 on.
+    assert(loader->base.version == 2 && loader->putImage2 != NULL);
+    loader->getDrawableInfo(drawable, &sizes[0], &sizes[1], &sizes[2], &sizes[3], context);
+    assert(sizes[0] == 0 && sizes[1] == 0 && sizes[2] == (int)__SOFT_WIDTH && sizes[3] == (int)__SOFT_HEIGHT);
+
+    // The back buffer is the second image that was made.
+    pixels = MachinePixels(&g_machine.Fixture.Backend.Storages[1]);
+    memset(expected, 0xCC, sizeof(expected));
+    for (i = 0; i < sizeof(data) / sizeof(data[0]); i++) {
+        data[i] = 0x00100000U + i;
+    }
+    for (i = 0; i < __PARTS; i++) {
+        loader->putImage2(drawable, __DRI_SWRAST_IMAGE_OP_SWAP, parts[i].X, parts[i].Y, parts[i].Width,
+                          parts[i].Height, 11 * 4, (char*)&data[0], context);
+        for (y = 0; y < parts[i].CopiedHeight; y++) {
+            for (x = 0; x < parts[i].CopiedWidth; x++) {
+                expected[(uint32_t)(parts[i].Y + y) * __SOFT_STRIDE + (uint32_t)(parts[i].X + x)] =
+                    data[y * 11 + x];
+            }
+        }
+        assert(memcmp(pixels, expected, sizeof(expected)) == 0);
+    }
+
+    memset(front, 0xAB, sizeof(front));
+    loader->getImage(drawable, 3, 2, 4, 2, (char*)&front[0], context);
+    for (i = 0; i < 8U; i++) {
+        assert(front[i] == 0);
+    }
+    assert(front[8] == 0xABABABABU);
+    __End(&application);
+}
+
+/** The driver copies nothing: the swap fails, and no old picture is shown. */
+static void
+__TestSoftNoFrame(void)
+{
+    struct __Application application;
+    uint32_t             presents;
+
+    __SoftStart(&application, "egl-soft-no-frame");
+    __SoftFrames(&application, 1, 3);
+    __SoftDraw(4);
+    presents = g_machine.Fixture.Backend.PresentCalls;
+    g_driFrontendFault = DriFrontendFaultNoFrame;
+    MachineTraceClear();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(__Count(MachineTraceSoftwareSwap) == 1 && __Count(MachineTracePlainPresent) == 0);
+    assert(g_machine.Fixture.Backend.PresentCalls == presents);
+    __Swap(&application);
+    __ExpectFrame(4, __SOFT_WIDTH, __SOFT_HEIGHT);
+    __SoftFrames(&application, 5, 3);
+    __End(&application);
+}
+
+/** A present that the display refuses fails the swap. The next one shows the same frame. */
+static void
+__TestSoftPresentFails(void)
+{
+    static const oserr_t answers[] = { OS_EUNKNOWN, OS_EBUSY, OS_ENOTSUPPORTED, OS_EINVALPARAMS };
+    struct __Application application;
+    uint32_t             warnings;
+    uint32_t             i;
+
+    __SoftStart(&application, "egl-soft-refused");
+    __SoftFrames(&application, 1, 3);
+    warnings = g_machine.EglWarnings;
+    for (i = 0; i < sizeof(answers) / sizeof(answers[0]); i++) {
+        __SoftDraw(10U + i);
+        g_machine.Fixture.Backend.FailPresent = answers[i];
+        __SwapFails(&application, EGL_BAD_SURFACE);
+        // Without another drawing.
+        __Swap(&application);
+        __ExpectFrame(10U + i, __SOFT_WIDTH, __SOFT_HEIGHT);
+    }
+    assert(g_machine.EglWarnings == warnings && g_machine.Fixture.Backend.CreateCalls <= 4);
+    __SoftFrames(&application, 20, 3);
+    __End(&application);
+}
+
+/**
+ * The display takes a frame and does not answer in time. The image is not written again until
+ * its events came. The next frame meets OS_EBUSY, waits, and is shown.
+ */
+static void
+__TestSoftLostAnswer(void)
+{
+    struct __Application             application;
+    const struct DisplayTestStorage* lost;
+    uint32_t                         presents;
+
+    __SoftStart(&application, "egl-soft-lost");
+    __SoftFrames(&application, 1, 3);
+    __SoftDraw(4);
+    presents = g_machine.Fixture.Backend.PresentCalls;
+    g_machine.HangAt = MachineTracePlainPresent;
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    MachineSetDriver(MachineDisplayDriverRuns);
+    DisplayMesaPumpServer(100);
+    assert(g_machine.Fixture.Backend.PresentCalls == presents + 1);
+    lost = __NewestShown();
+
+    __SoftDraw(5);
+    MachineTraceClear();
+    __Swap(&application);
+    assert(__Count(MachineTracePlainPresent) == 2 && __Count(MachineTraceSoftwareSwap) == 1);
+    assert(__NewestShown() != lost);
+    __ExpectFrame(5, __SOFT_WIDTH, __SOFT_HEIGHT);
+    __SoftFrames(&application, 6, 20);
+    __End(&application);
+}
+
+/**
+ * The display releases no buffer, so the window has none for the next frame. The driver keeps
+ * that frame. It is shown once a buffer is free, and the swap before fails as in the V3D mode.
+ */
+static void
+__TestSoftNoBackBuffer(void)
+{
+    struct __Application              application;
+    const __DRIswrastLoaderExtension* loader;
+    struct dri_drawable*              drawable;
+    void*                             context;
+    uint32_t                          pixel = 0x00FFFFFFU;
+    uint32_t                          i;
+
+    __SoftStart(&application, "egl-soft-no-back");
+    g_machine.Releases = MachineReleasesHeld;
+    __SoftFrames(&application, 1, 2);
+    __SoftDraw(3);
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    __ExpectFrame(3, __SOFT_WIDTH, __SOFT_HEIGHT);
+    assert(g_machine.Fixture.Backend.CreateCalls == 4 && g_machine.Fixture.Backend.PresentCalls == 3);
+
+    // Now every image is with the display. A copy has no place to go.
+    loader = DriFrontendSoftwareLoader(&drawable, &context);
+    loader->putImage(drawable, __DRI_SWRAST_IMAGE_OP_SWAP, 0, 0, 1, 1, (char*)&pixel, context);
+    assert(g_machine.Fixture.Backend.StorageCount == 4);
+    for (i = 0; i < 4U; i++) {
+        assert(MachinePixels(&g_machine.Fixture.Backend.Storages[i])[0] != pixel);
+    }
+    __SoftDraw(4);
+    MachineTraceClear();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(__Count(MachineTraceSoftwareSwap) == 0 && __Count(MachineTraceSpare) == 0);
+
+    MachineSendReleases();
+    __Swap(&application);
+    __ExpectFrame(4, __SOFT_WIDTH, __SOFT_HEIGHT);
+    assert(g_machine.Fixture.Backend.CreateCalls == 4);
+    __SoftFrames(&application, 5, 5);
+    __End(&application);
+}
+
+/** The scaler stops: the swap fails at its deadline, before anything is copied. */
+static void
+__TestSoftDeadline(void)
+{
+    struct __Application application;
+    uint64_t             start;
+
+    __SoftStart(&application, "egl-soft-deadline");
+    __SoftFrames(&application, 1, 3);
+    g_machine.Scaler = MachineScalerStopped;
+    __SoftDraw(4);
+    MachineTraceClear();
+    start = MachineNow();
+    __SwapFails(&application, EGL_BAD_SURFACE);
+    assert(MachineNow() - start >= __DEADLINE_MIN_NS && MachineNow() - start <= __DEADLINE_MAX_NS);
+    assert(__Count(MachineTraceSoftwareSwap) == 0 && __Count(MachineTracePlainPresent) == 0);
+    g_machine.Scaler = MachineScalerRuns;
+    __Swap(&application);
+    __ExpectFrame(4, __SOFT_WIDTH, __SOFT_HEIGHT);
+    __SoftFrames(&application, 5, 5);
+    __End(&application);
+}
+
+/** A window that is made again, on the same EGL display and after a new start. */
+static void
+__TestSoftWindowAgain(void)
+{
+    struct __Application application;
+
+    __SoftStart(&application, "egl-soft-again");
+    __SoftFrames(&application, 1, 5);
+    __DestroyWindow(&application);
+    assert(MachineLiveImages() == 1);
+    g_machine.FirstPictureBlack = 0;
+    __CreateWindow(&application);
+    assert(g_machine.FirstPictureBlack == 1);
+    __SoftFrames(&application, 6, 5);
+    __DestroyWindow(&application);
+    assert(eglDestroyContext(application.Display, application.Context));
+    assert(eglTerminate(application.Display));
+
+    __Initialize(&application);
+    __CreateContext(&application);
+    __CreateWindow(&application);
+    __SoftFrames(&application, 11, 5);
+    // Each start looks for a graphics driver once.
+    assert(g_machine.ScreenCreates == 2 && g_machine.SoftwareCreates == 2);
+    __End(&application);
+}
+
+/** Lost windows. The reasons say nothing about a graphics driver, which there is none of. */
+static void
+__TestSoftLost(void)
+{
+    struct __Application application;
+    uint32_t             warnings;
+    uint32_t             i;
+
+    // The output does not show the window any more. One such answer can be made good.
+    __SoftStart(&application, "egl-soft-output");
+    __SoftFrames(&application, 1, 3);
+    __SoftDraw(4);
+    warnings = g_machine.EglWarnings;
+    for (i = 0; i < 2U; i++) {
+        assert(g_machine.EglWarnings == warnings);
+        g_machine.Fixture.Backend.FailPresent = OS_EINVALPARAMS;
+        __SwapFails(&application, i == 0 ? EGL_BAD_SURFACE : EGL_BAD_NATIVE_WINDOW);
+    }
+    __ExpectLost(&application, warnings);
+    assert(__CountWarning("the window is lost: the output no longer shows the window") == 1);
+    assert(__CountWarning("graphics") == 0);
+    __EndLost(&application);
+    MachineStop();
+
+    // The display driver ends.
+    __SoftStart(&application, "egl-soft-gone");
+    __SoftFrames(&application, 1, 3);
+    MachineRefresh(2);
+    DisplayMesaPumpServer(0);
+    __SoftDraw(4);
+    __Swap(&application);
+    MachineRefresh(2);
+    __SoftDraw(5);
+    MachineSetDriver(MachineDisplayDriverGone);
+    warnings = g_machine.EglWarnings;
+    __SwapFails(&application, EGL_BAD_NATIVE_WINDOW);
+    __ExpectLost(&application, warnings);
+    assert(__CountWarning("the window is lost: the display driver is gone") == 1);
+    __EndLost(&application);
+    MachineStop();
+}
+
+/** A display that could wait on rendering gets the plain present too. */
+static void
+__TestSoftOnWaitingDisplay(void)
+{
+    struct __Application application;
+
+    MachineStart("egl-soft-waiting");
+    MachineChangeMode(__SOFT_WIDTH, __SOFT_HEIGHT, 60000);
+    g_machine.Graphics = OS_ENOENT;
+    g_machine.Software = MachineSoftwareBuilt;
+    __Initialize(&application);
+    assert(vali_display_can_wait_on_rendering(g_machine.Client));
+    __CreateContext(&application);
+    __CreateWindow(&application);
+    MachineTraceClear();
+    __SoftFrames(&application, 1, 10);
+    assert(__Count(MachineTracePlainPresent) == 10 && __Count(MachineTracePresent) == 0);
+    assert(g_machine.Fixture.Backend.AttachCalls == 0 && g_machine.Fixture.Backend.HeldCalls == 0);
+    __End(&application);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The surfaceless platform.
+
+/**
+ * eglInitialize of the surfaceless platform looks for a graphics driver once, and takes the
+ * software driver only when there is none.
+ */
+static void
+__TestSurfaceless(void)
+{
+    static const struct {
+        oserr_t  Graphics;
+        uint32_t SoftwareCreates;
+        bool     Starts;
+    } machines[] = { { OS_EOK, 0, true }, { OS_ENOENT, 1, true }, { OS_EUNKNOWN, 1, false } };
+    EGLDisplay display;
+    uint32_t   i;
+
+    display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
+    assert(display != EGL_NO_DISPLAY);
+    for (i = 0; i < sizeof(machines) / sizeof(machines[0]); i++) {
+        MachineStart("egl-surfaceless");
+        g_machine.Graphics = machines[i].Graphics;
+        g_machine.Software = MachineSoftwareBuilt;
+        assert(eglInitialize(display, NULL, NULL) == (machines[i].Starts ? EGL_TRUE : EGL_FALSE));
+        assert(g_machine.ScreenCreates == 1 && g_machine.SoftwareCreates == machines[i].SoftwareCreates);
+        assert(g_machine.Fixture.Handles.Count == 0);
+        if (machines[i].Starts) {
+            assert(eglTerminate(display));
+        }
+        MachineStop();
+    }
+}
+
 int
 main(void)
 {
     __TestInitialize();
+    __TestInitializeErrors();
     __TestInitializeFails();
     __TestNativeWindow();
     __TestFirstPicture();
@@ -1619,12 +2340,28 @@ main(void)
     __TestDisplayDriverHangs();
     __TestGraphicsDriverEnds();
     __TestRenderSourceLost();
+    __TestGraphicsReasons();
     __TestSwapInterval();
     __TestDestroyWindow();
     __TestTerminate();
     __TestTerminateUnshown();
     __TestTerminateCurrent();
     __TestContextHoldsBuffer();
+    __TestSoftInitialize();
+    __TestSoftNextToGraphics();
+    __TestSoftFrame();
+    __TestSoftPacing();
+    __TestSoftSizes();
+    __TestSoftLoader();
+    __TestSoftNoFrame();
+    __TestSoftPresentFails();
+    __TestSoftLostAnswer();
+    __TestSoftNoBackBuffer();
+    __TestSoftDeadline();
+    __TestSoftWindowAgain();
+    __TestSoftLost();
+    __TestSoftOnWaitingDisplay();
+    __TestSurfaceless();
     printf("egl-window-platform: all tests passed\n");
     return 0;
 }

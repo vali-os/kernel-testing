@@ -21,6 +21,9 @@
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
 #include <arch/acpi.h>
+#if !defined(__aarch64__)
+#include <arch/x86/apic.h>
+#endif
 #include <machine.h>
 #include <log.h>
 #include <assert.h>
@@ -195,17 +198,18 @@ CpuCoreRegister(
     g_registeredCores++;
 }
 
+#if !defined(TEST_ARM64_HOOK)
 oserr_t
-CreateInterruptController(
+ApicRegisterIoApic(
     _In_ uuid_t    id,
-    _In_ int       lineBase,
-    _In_ int       count,
+    _In_ uint32_t  gsiBase,
     _In_ uintptr_t address)
 {
-    assert(id == 2 && lineBase == 0 && count == 24 && address == 0xfec00000);
+    assert(id == 2 && gsiBase == 0 && address == 0xfec00000);
     g_registeredControllers++;
     return OS_EOK;
 }
+#endif
 
 oserr_t
 CreateInterruptOverrides(

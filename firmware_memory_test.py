@@ -8,7 +8,8 @@ firmware_memory_test.c runs FirmwareMemoryMap and FirmwareMemoryUnmap
 and with the real x86 one and its saved memory map
 (kernel/arch/x86/components/memory-map.c), against fake page tables, fake
 memory maps and a fake memory space. The x86 build also runs as a 32-bit
-program for i386. deviceio_mapping_test.c runs the RAM check of
+program for i386. The same builds check FirmwareMemoryQuery, which lists the
+memory map. deviceio_mapping_test.c runs the RAM check of
 RegisterSystemDeviceIo (kernel/deviceio.c) with a fake classifier, and once
 more with the real x86 classifier and q35 memory maps. deviceio_registry_test.c
 runs the registry of kernel/deviceio.c with the real list of libds: a
@@ -86,6 +87,63 @@ for directory in ['kernel/include', 'boot/include', 'librt/libc/include', 'librt
 # Each mutation puts a plausible mistake into one source and must make the
 # test of the named build fail: (build, source, text, replacement, reason).
 MUTATIONS = [
+    # FirmwareMemoryQuery.
+    ('firmware-arm64', FIRMWARE, '    if (userRange == NULL || userEntry == NULL) {', '    if (userRange == NULL) {',
+     'a missing entry pointer is not refused'),
+    ('firmware-arm64', FIRMWARE, 'CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n    // The range is copied',
+     'OS_EOK;\n    if (status != OS_EOK) {\n        return status;\n    }\n\n    // The range is copied',
+     'a caller without the capability gets the memory map'),
+    ('firmware-x86', FIRMWARE, '    if (range.Length == 0 || range.Length - 1 > UINT64_MAX - range.Base) {',
+     '    if (range.Length - 1 > UINT64_MAX - range.Base) {', 'an empty range is searched'),
+    ('firmware-x86', FIRMWARE, '    if (range.Length == 0 || range.Length - 1 > UINT64_MAX - range.Base) {',
+     '    if (range.Length == 0) {', 'a wrapping range is searched'),
+    ('firmware-x86', FIRMWARE, '    if (range.Length == 0 || range.Length - 1 > UINT64_MAX - range.Base) {',
+     '    if (range.Length == 0 || range.Length > UINT64_MAX - range.Base) {', 'a range up to the last address is refused'),
+    ('firmware-x86', FIRMWARE, 'ArchFirmwareFindMemoryEntry(range.Base, range.Base + range.Length - 1, &entry);',
+     'ArchFirmwareFindMemoryEntry(userRange->Base, userRange->Base + userRange->Length - 1, &entry);',
+     'the range of the caller is read again after the check'),
+    ('firmware-x86', FIRMWARE, 'range.Length == 0 || range.Length - 1 > UINT64_MAX - range.Base',
+     'userRange->Length == 0 || userRange->Length - 1 > UINT64_MAX - userRange->Base',
+     'the range of the caller is checked in place of the copy'),
+    ('firmware-x86', FIRMWARE, '    result.Base = entry.Base;', '    userEntry->Base = result.Base = entry.Base;',
+     'the entry is written to the caller without the checked copy'),
+    ('firmware-x86', FIRMWARE, 'range.Base + range.Length - 1, &entry);', 'range.Base + range.Length, &entry);',
+     'one byte too many is searched'),
+    ('firmware-x86', FIRMWARE, '    result.Length = entry.Last - entry.Base + 1;', '    result.Length = entry.Last - entry.Base;',
+     'the entry is one byte short'),
+    ('firmware-x86', FIRMWARE, '            return OSFIRMWAREMEMORYENTRY_RESERVED;', '            return OSFIRMWAREMEMORYENTRY_RAM;',
+     'Reserved is reported as RAM'),
+    ('firmware-x86', FIRMWARE, '            return OSFIRMWAREMEMORYENTRY_FIRMWARE;', '            return OSFIRMWAREMEMORYENTRY_RESERVED;',
+     'ACPI is reported as Reserved'),
+    ('firmware-x86', FIRMWARE, '            return OSFIRMWAREMEMORYENTRY_RAM;', '            return OSFIRMWAREMEMORYENTRY_RESERVED;',
+     'an unknown type is reported as Reserved'),
+    ('firmware-x86', FIRMWARE, '    return MemorySpaceCopyToUser(userEntry, &result, sizeof(OSFirmwareMemoryEntry_t));',
+     '    (void)MemorySpaceCopyToUser(userEntry, &result, sizeof(OSFirmwareMemoryEntry_t));\n    return OS_EOK;',
+     'a failed copy of the entry is not reported'),
+    ('firmware-x86', X86_CLASSIFIER, '    if (g_savedMapState == __MemoryMapNotSaved) {\n        return OS_ENOTSUPPORTED;\n    }\n',
+     '', 'x86: a missing map reads as incomplete'),
+    ('firmware-x86', X86_CLASSIFIER, '    if (g_savedMapState != __MemoryMapSaved) {\n        return OS_EINCOMPLETE;\n    }\n',
+     '', 'x86: an incomplete map is answered from'),
+    ('firmware-x86', X86_CLASSIFIER, '    if (g_savedMapState != __MemoryMapSaved) {\n        return OS_EINCOMPLETE;',
+     '    if (g_savedMapState == __MemoryMapPartial) {\n        return OS_EINCOMPLETE;', 'x86: dropped Reserved entries are not reported'),
+    ('firmware-x86', X86_CLASSIFIER, '    if (g_savedMapState != __MemoryMapSaved) {\n        return OS_EINCOMPLETE;',
+     '    if (g_savedMapState == __MemoryMapReservedMissing) {\n        return OS_EINCOMPLETE;', 'x86: dropped RAM entries are not reported'),
+    ('firmware-x86', X86_CLASSIFIER, '        if (found == NULL || entryBase < foundBase) {', '        if (found == NULL) {',
+     'x86: the first entry of the table is taken for the lowest'),
+    ('firmware-x86', X86_CLASSIFIER, '        if (entryLast < base || entryBase > last) {', '        if (entryLast <= base || entryBase > last) {',
+     'x86: an entry that ends at the start of the range is missed'),
+    ('firmware-x86', X86_CLASSIFIER, '        if (entryLast < base || entryBase > last) {', '        if (entryLast < base || entryBase >= last) {',
+     'x86: an entry that starts at the end of the range is missed'),
+    ('firmware-x86', X86_CLASSIFIER, '        entryBase = entryBase < base ? base : entryBase;\n', '', 'x86: the start is not cut'),
+    ('firmware-x86', X86_CLASSIFIER, '        entryLast = entryLast > last ? last : entryLast;\n', '', 'x86: the end is not cut'),
+    ('firmware-arm64', ARM64_CLASSIFIER, '        if (status == OS_ENOENT) {\n            return OS_ENOTSUPPORTED;\n        }\n', '',
+     'arm64: a missing map reads as a range without entries'),
+    ('firmware-arm64', ARM64_CLASSIFIER, 'last == UINT64_MAX ? last : last + 1;', 'last + 1;', 'arm64: the end wraps to 0'),
+    ('firmware-arm64', ARM64_CLASSIFIER, 'last == UINT64_MAX ? last : last + 1;', 'last;', 'arm64: the last byte is not searched'),
+    ('firmware-arm64', ARM64_CLASSIFIER, '            entryOut->Last = range.End - 1;', '            entryOut->Last = range.End;',
+     'arm64: the entry is one byte too long'),
+    ('firmware-arm64', ARM64_CLASSIFIER, '        if (range.Listing == Arm64BootMemoryVisibilityMemoryMap) {', '        if (1) {',
+     'arm64: a gap is reported as an entry'),
     # FirmwareSleepValuesSet.
     ('firmware-sleep', FIRMWARE, 'CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n#ifdef __OSCONFIG_ACPI_SUPPORT\n    // Only S5',
      'CapabilityVerify(CAPABILITY_FIRMWARE_ACCESS);\n    if (0) {\n        return status;\n    }\n\n#ifdef __OSCONFIG_ACPI_SUPPORT\n    // Only S5',
@@ -249,8 +307,8 @@ MUTATIONS = [
     # The overflow behaviour.
     ('firmware-x86', X86_CLASSIFIER, '            droppedRam++;\n', '', 'a RAM entry that does not fit is ignored'),
     ('firmware-x86', X86_CLASSIFIER, '            droppedReserved++;\n', '', 'a Reserved entry that does not fit is not logged'),
-    ('firmware-x86', X86_CLASSIFIER, '    g_savedMapState = droppedRam != 0 ? __MemoryMapPartial : __MemoryMapSaved;',
-     '    g_savedMapState = __MemoryMapSaved;', 'a partial map is trusted'),
+    ('firmware-x86', X86_CLASSIFIER, '        g_savedMapState = __MemoryMapPartial;',
+     '        g_savedMapState = __MemoryMapSaved;', 'a partial map is trusted'),
     ('firmware-x86', X86_CLASSIFIER, '        ERROR("X86MemoryMapSave: %u entries that are not Reserved did not fit',
      '        TRACE("X86MemoryMapSave: %u entries that are not Reserved did not fit', 'a partial map is not logged'),
     ('firmware-x86', X86_CLASSIFIER, '        WARNING("X86MemoryMapSave: %u Reserved entries did not fit',

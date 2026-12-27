@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / "testing"))
 import arm64_modules
 BACKEND = Path("kernel/arch/aarch64/iommu/bcm2712")
 IOMMU = Path("kernel/memory/dma/iommu")
+IOMMU_BACKEND = IOMMU / "backend"
 TESTS = Path("testing/bcm2712-iommu")
 # The stock Compute Module 5 tree. Its hvs node is disabled, and iommu2 has two
 # enabled users (hevc_dec and pisp_be).
@@ -206,10 +207,11 @@ def generate_cm5_fixtures(output):
 
 def prepare(output):
     paths = list((ROOT / BACKEND).glob("*.[ch]")) + list((ROOT / TESTS).glob("*.[ch]"))
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
-                                               "mapping.c", "page-table.c",
-                                               "unit-base.c", "unit.c")]
-    paths += [ROOT / ("kernel/memory/dma/" + name) for name in ("private.h", "iova.h")]
+    paths += [ROOT / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c",
+                                                       "mapping.c", "page-table.c",
+                                                       "unit-base.c")]
+    paths += [ROOT / IOMMU / name for name in ("unit.c", "unit_internal.h")]
+    paths += [ROOT / ("kernel/memory/dma/space/" + name) for name in ("private.h", "iova.h")]
     for source in paths:
         target = output / source.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -241,14 +243,16 @@ def host_run(output, mutation=None):
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / BACKEND).glob("*.c")) + list((output / TESTS).glob("*.c"))
-    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c", "unit.c")]
+    sources += [output / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c", "mapping.c",
+                                                           "page-table.c", "unit-base.c")]
+    sources += [output / IOMMU / "unit.c"]
     sources += [ROOT / path for path in (
         "kernel/components/memory.c", "kernel/utils/memory_stack.c",
         "kernel/firmware/devicetree/tree.c", "kernel/firmware/devicetree/resources.c",
         "librt/libfdt/parser.c", "librt/libfdt/dma.c",
-        "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
-        "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c")]
+        "kernel/memory/dma/space/address.c", "kernel/memory/dma/space/direct.c",
+        "kernel/memory/dma/space/translated.c", "kernel/memory/dma/space/iova.c",
+        "librt/libds/rbtree.c", "librt/libds/list.c")]
     binary = output / "backend-test"
     subprocess.run(flags + [str(path) for path in sources] +
                    ["-Wl,--wrap=SystemMemoryReleaseAllocation", "-o", str(binary)], check=True)

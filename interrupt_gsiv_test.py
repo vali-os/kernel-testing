@@ -5,12 +5,16 @@
 The hook turns an ACPI interrupt (a GSIV and the trigger, polarity and sharing
 of its descriptor) into a kernel line (docs/acpi-device-bus-design.md, D18).
 AArch64 keeps the GSIV as the GIC ID, refuses IDs that are no SPI or have no
-table slot, and refuses active low. x86 applies the MADT interrupt source
-overrides and accepts active low.
+table slot, and refuses active low. x86 takes the line from the MADT interrupt
+source overrides. With an I/O APIC it accepts every trigger and polarity. With the
+PIC it refuses level, active high and edge, active low. The x86 build also runs
+ArchInterruptResolve, which must give an overridden IRQ the same line, apply the
+trigger and polarity of the override, and mark the line as described.
 
 It also builds interrupt_fixed_line_test.c with the x86
 InterruptValidateFixedLine (kernel/arch/x86/interrupts/api.c): every line
-with a physical vector may be a fixed device line.
+with a physical vector may be a fixed device line. The mutations of the bounds are
+made in the header with X86InterruptLineToTableIndex, which the hook asks.
 
 Set CC to the compiler (clang by default)."""
 import argparse
@@ -28,6 +32,11 @@ HOOKS = {
     'arm64': ('GSIV_TEST_ARM64', arm64_modules.source('interrupts', 'interrupt-gsiv.c')),
     'x86': ('GSIV_TEST_X86', 'kernel/arch/x86/interrupts/gsiv.c'),
 }
+# ArchInterruptResolve of x86, which reserves the line. The x86 build includes it.
+X86_API = 'kernel/arch/x86/interrupts/api.c'
+# The refusal of the triggers that the PIC does not have.
+PIC_CHECK = ('    if (GetApicInterruptMode() == InterruptMode_PIC && triggerFlags != 0 && '
+             'triggerFlags != __TRIGGER_FLAGS) {')
 
 # Each mutation breaks one rule of a hook and must make its test fail:
 # (hook, text, replacement, reason).
@@ -43,31 +52,64 @@ MUTATIONS = [
     ('arm64', '        return OS_ENOTSUPPORTED;', '        return OS_EINVALPARAMS;',
      'active low answered as a bad line'),
     ('arm64', '    *lineOut = (int)gsiv;', '    *lineOut = (int)gsiv - 32;', 'the line is counted from the first SPI'),
-    ('arm64', '    *acpiFlagsOut = acpiFlags;', '    *acpiFlagsOut = acpiFlags & ~INTERRUPT_ACPICONFORM_SHAREABLE;',
-     'sharing is lost'),
-    ('x86', '        if (entry->SourceLine == (int)gsiv) {', '        if (0) {', 'overrides are not applied'),
-    ('x86', '            *lineOut = entry->DestinationLine;', '            *lineOut = (int)gsiv;',
-     'the pin of an override is not used'),
-    ('x86', '(entry->OverrideFlags & __OVERRIDE_FLAGS)', '0', 'the flags of an override are not used'),
-    ('x86', '(acpiFlags & ~__OVERRIDE_FLAGS)', '(acpiFlags & ~__OVERRIDE_FLAGS & ~INTERRUPT_ACPICONFORM_SHAREABLE)',
+    ('x86', '        if (g_interruptOverrides[i].SourceLine == sourceLine) {', '        if (0) {',
+     'overrides are not applied'),
+    ('x86', '        *lineOut = entry->DestinationLine;', '        *lineOut = (int)gsiv;',
+     'the hook does not give the line that ArchInterruptResolve reserves'),
+    ('x86', '    *lineInOut = entry->DestinationLine;\n', '',
+     'ArchInterruptResolve does not reserve the line that the hook gives'),
+    ('x86', '*acpiConformInOut = (*acpiConformInOut & ~__TRIGGER_FLAGS) | (entry->OverrideFlags & __TRIGGER_FLAGS);',
+     '*acpiConformInOut = (*acpiConformInOut & ~__TRIGGER_FLAGS);', 'the flags of an override are not used'),
+    ('x86', '*acpiConformInOut = (*acpiConformInOut & ~__TRIGGER_FLAGS)',
+     '*acpiConformInOut = (*acpiConformInOut & ~__TRIGGER_FLAGS & ~INTERRUPT_ACPICONFORM_SHAREABLE)',
      'sharing of the descriptor is lost'),
+    ('x86', '    *acpiConformInOut |= INTERRUPT_ACPICONFORM_PRESENT;\n', '', 'an override does not count as a description'),
     ('x86', '    if (gsiv > INT_MAX) {', '    if (0) {', 'a GSIV above INT_MAX becomes a negative line'),
-    ('x86', '    for (int i = 0; i < GetMachine()->NumberOfOverrides; i++) {',
-     '    for (int i = 0; i < GetMachine()->NumberOfOverrides - 2; i++) {', 'the last overrides are not read'),
-    ('x86', '    *acpiFlagsOut = acpiFlags;\n    return OS_EOK;', '    *acpiFlagsOut = acpiFlags & ~INTERRUPT_ACPICONFORM_POLARITY;\n'
-     '    return OS_EOK;', 'active low is dropped'),
+    ('x86', '    for (int i = 0; i < g_interruptOverrideCount; i++) {\n        if (g_interruptOverrides[i].SourceLine == sourceLine) {',
+     '    for (int i = 0; i < g_interruptOverrideCount - 2; i++) {\n        if (g_interruptOverrides[i].SourceLine == sourceLine) {',
+     'the last overrides are not read'),
+    ('x86', PIC_CHECK, '    if (triggerFlags & INTERRUPT_ACPICONFORM_POLARITY) {', 'active low is refused'),
+    ('x86', PIC_CHECK, '    if (triggerFlags != 0 && triggerFlags != __TRIGGER_FLAGS) {', 'the I/O APIC has the limits of the PIC'),
+    ('x86', PIC_CHECK, '    if (0 && triggerFlags != 0) {', 'the PIC takes every trigger and polarity'),
+    ('x86', PIC_CHECK, PIC_CHECK.replace('triggerFlags != 0 && ', ''), 'edge, active high refused by the PIC'),
+    ('x86', PIC_CHECK, PIC_CHECK.replace(' && triggerFlags != __TRIGGER_FLAGS', ''), 'level, active low refused by the PIC'),
+    ('x86', PIC_CHECK, PIC_CHECK.replace('triggerFlags != 0', 'triggerFlags != INTERRUPT_ACPICONFORM_POLARITY && triggerFlags != 0'),
+     'edge, active low accepted by the PIC'),
+    ('x86', '        WARNING("ArchInterruptResolveGsiv: GSIV %u with flags 0x%x is %s, which the PIC can\'t do",\n'
+     '                gsiv, acpiFlags,\n'
+     '                (acpiFlags & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? "level, active high" : "edge, active low");\n', '',
+     'the refusal of the PIC is not logged'),
+    ('x86-api', '        X86InterruptApplyOverride(&deviceInterrupt->Line, &deviceInterrupt->AcpiConform);\n', '',
+     'ArchInterruptResolve does not apply the override'),
+    ('x86-api', '            int vectors[INTERRUPT_MAXVECTORS];\n', '            int vectors[INTERRUPT_MAXVECTORS - 1];\n',
+     'no room for a full list of candidates'),
+    ('x86-api', 'InterruptGetLeastLoaded(vectors, count);\n\n            // Adjust',
+     'InterruptGetLeastLoaded(vectors, INTERRUPT_MAXVECTORS);\n\n            // Adjust', 'entries without a candidate offered'),
+    ('x86-api', '            for (i = 0; i < INTERRUPT_MAXVECTORS; i++) {', '            for (i = 0; i < INTERRUPT_MAXVECTORS - 1; i++) {',
+     'the last candidate not offered'),
+    ('x86-api', '                if (deviceInterrupt->Vectors[i] == INTERRUPT_NONE) {\n                    break;\n                }\n', '',
+     'entries after the end of the list offered'),
+    ('x86-api', '                if (index != INTERRUPT_NONE) {\n', '                if (1) {\n',
+     'a candidate without a table index ends the list'),
+    ('x86-api', '        if (index == INTERRUPT_NONE) {\n            return OS_EINVALPARAMS;\n', '        if (0) {\n            return OS_EINVALPARAMS;\n',
+     'a line without a table index reserved'),
 ]
 
 FIXED_LINE = 'kernel/arch/x86/interrupts/api.c'
+LINE_HEADER = 'kernel/include/arch/x86/interrupts.h'
+LINE_BOUNDS = '    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {'
+# (file, text, replacement, reason).
 FIXED_LINE_MUTATIONS = [
-    ('    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {',
-     '    if (line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {', 'negative lines accepted'),
-    ('    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {',
-     '    if (line < 0 || line > INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {',
+    (LINE_HEADER, LINE_BOUNDS, '    if (line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {', 'negative lines accepted'),
+    (LINE_HEADER, LINE_BOUNDS, '    if (line < 0 || line > INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {',
      'a line without a physical vector accepted'),
-    ('    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {',
-     '    if (line < 0 || line >= NUM_ISA_INTERRUPTS) {', 'only ISA IRQs accepted'),
-    ('    return OS_EOK;\n}\n\noserr_t\nInterruptConfigure(', '    return OS_ENOTSUPPORTED;\n}\n\noserr_t\nInterruptConfigure(',
+    (LINE_HEADER, LINE_BOUNDS, '    if (line < 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE - 1) {',
+     'the last line with a physical vector refused'),
+    (LINE_HEADER, LINE_BOUNDS, '    if (line <= 0 || line >= INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE) {', 'line 0 refused'),
+    (LINE_HEADER, LINE_BOUNDS, '    if (line < 0 || line >= 16) {', 'only ISA IRQs accepted'),
+    (LINE_HEADER, '    return INTERRUPT_PHYSICAL_BASE + line;', '    return line;', 'the table index is the bare line'),
+    (FIXED_LINE, '    if (X86InterruptLineToTableIndex(line) == INTERRUPT_NONE) {', '    if (0) {', 'every line accepted'),
+    (FIXED_LINE, '    return OS_EOK;\n}\n\nvoid\nArchInterruptAcknowledge(', '    return OS_ENOTSUPPORTED;\n}\n\nvoid\nArchInterruptAcknowledge(',
      'every fixed line refused'),
 ]
 
@@ -75,7 +117,7 @@ FIXED_LINE_MUTATIONS = [
 def flags():
     result = [os.environ.get('CC', 'clang'), '-std=c11', '-fms-extensions', '-DKERNELAPI=', '-DKERNELABI=',
               '-D__time64_t=int64_t', '-Wall', '-Werror', '-Wno-macro-redefined', '-Wno-unused-function',
-              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
+              '-fuse-ld=lld', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     for include in ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
                     'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include',
                     'librt/libfdt/include'):
@@ -84,23 +126,34 @@ def flags():
     return result
 
 
-def build_fixed_line(output, source):
+def build_fixed_line(output, source, include=None):
     """Builds interrupt_fixed_line_test.c with an x86 api.c. The linker drops
-    the functions of api.c the test does not call."""
+    the functions of api.c the test does not call. Headers in include are found
+    before those of the kernel."""
     binary = output / 'fixed-line-x86'
-    command = flags() + ['-D__amd64__', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+    command = flags()
+    if include is not None:
+        command[1:1] = ['-I', str(include)]
+    command += ['-D__amd64__', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                         '-I', str(ROOT / 'kernel/arch/x86/interrupts/apic/include'),
+                         '-I', str(ROOT / 'kernel/arch/x86/interrupts/pic/include'),
                          '-I', str((ROOT / FIXED_LINE).parent), '-DFIXED_LINE_SOURCE="' + source.as_posix() + '"',
                          str(ROOT / 'testing/interrupt_fixed_line_test.c'), '-o', str(binary)]
     subprocess.run(command, check=True)
     return subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
 
 
-def build_and_run(output, hook, source):
+def build_and_run(output, hook, source, api_source=ROOT / X86_API):
     define, _ = HOOKS[hook]
     binary = output / ('gsiv-' + hook)
-    command = flags() + ['-D' + define, '-I', str((ROOT / HOOKS[hook][1]).parent),
+    command = flags() + ['-D' + define, '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                         '-I', str((ROOT / HOOKS[hook][1]).parent),
                          '-DGSIV_SOURCE="' + source.as_posix() + '"', str(ROOT / 'testing/interrupt_gsiv_test.c'),
                          '-o', str(binary)]
+    if hook == 'x86':
+        command += ['-D__amd64__', '-I', str(ROOT / 'kernel/arch/x86/interrupts/apic/include'),
+                    '-I', str(ROOT / 'kernel/arch/x86/interrupts/pic/include'),
+                    '-DAPI_SOURCE="' + api_source.as_posix() + '"']
     subprocess.run(command, check=True)
     return subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
 
@@ -122,27 +175,36 @@ def main():
         print(result.stdout.strip(), flush=True)
         if not args.mutation_check:
             return
-        for before, after, reason in FIXED_LINE_MUTATIONS:
-            original = (ROOT / FIXED_LINE).read_text()
+        for path, before, after, reason in FIXED_LINE_MUTATIONS:
+            original = (ROOT / path).read_text()
             assert original.count(before) == 1, reason
-            mutant = output / 'mutant-api.c'
+            include = output / 'mutant-include'
+            mutant = include / 'arch/x86/interrupts.h' if path == LINE_HEADER else output / 'mutant-api.c'
+            mutant.parent.mkdir(parents=True, exist_ok=True)
             mutant.write_text(original.replace(before, after, 1))
             try:
-                result = build_fixed_line(output, mutant)
+                if path == LINE_HEADER:
+                    result = build_fixed_line(output, ROOT / FIXED_LINE, include)
+                else:
+                    result = build_fixed_line(output, mutant)
             except subprocess.CalledProcessError:
                 raise SystemExit('mutation does not build: ' + reason)
             if result.returncode == 0:
                 raise SystemExit('mutation not caught: ' + reason)
             print('Rejected mutation:', reason, flush=True)
         for hook, before, after, reason in MUTATIONS:
-            original = (ROOT / HOOKS[hook][1]).read_text()
+            path = X86_API if hook == 'x86-api' else HOOKS[hook][1]
+            original = (ROOT / path).read_text()
             assert original.count(before) == 1, reason
             # The hook's own folder is on the include path, so the includes
             # of the copy still resolve.
-            mutant = output / ('mutant-' + Path(HOOKS[hook][1]).name)
+            mutant = output / ('mutant-' + Path(path).name)
             mutant.write_text(original.replace(before, after, 1))
             try:
-                result = build_and_run(output, hook, mutant)
+                if hook == 'x86-api':
+                    result = build_and_run(output, 'x86', ROOT / HOOKS['x86'][1], mutant)
+                else:
+                    result = build_and_run(output, hook, mutant)
             except subprocess.CalledProcessError:
                 raise SystemExit('mutation does not build: ' + reason)
             if result.returncode == 0:

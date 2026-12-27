@@ -1,4 +1,5 @@
 // Exercise the production CPU syscalls and handle lifecycle together.
+#include "../kernel/memory/shm/record.c"
 #include "../kernel/api/shm.c"
 #undef __MODULE
 #include "../kernel/api/handles.c"
@@ -106,15 +107,33 @@ SHMAccessEnd(
 }
 
 oserr_t
+SHMAccessEndCpu(
+    _In_ struct SHMAccess* access)
+{
+    if (access->Phase != SHMAccessActive || access->Holder != SHMAccessHolderCpu) {
+        return OS_EINVALPARAMS;
+    }
+    SHMAccessEnd(access);
+    return OS_EOK;
+}
+
+size_t
+SHMAccessGetLength(
+    _In_ const struct SHMAccess* access)
+{
+    return access->Length;
+}
+
+oserr_t
 SHMAccessBegin(
     _In_ struct SHMAccess*           access,
     _In_ size_t                      offset,
     _In_ size_t                      length,
     _In_ enum SHMAccessHolder        holder,
-    _In_ bool                        write,
+    _In_ enum SHMAccessMode          mode,
     _In_ const struct SHMAccessWait* wait)
 {
-    (void)write;
+    (void)mode;
     assert(offset == 0 && length == 64 && holder == SHMAccessHolderCpu);
     if (g_closeDuringBegin) {
         assert(ScResourceRelease(g_cpuHandle) == OS_EBUSY);
@@ -125,7 +144,7 @@ SHMAccessBegin(
     access->Holder = holder;
     access->Phase = g_beginForks ? SHMAccessWaiting : SHMAccessActive;
     if (g_beginForks) {
-        assert(wait->Async != NULL && wait->Blocking);
+        assert(wait->Async != NULL && wait->Mode == SHMWaitUntilAvailable);
         return OS_EFORKED;
     }
     return OS_EOK;

@@ -1,7 +1,7 @@
 # GLES window test
 
 This program checks the window platform of Mesa on Vali on a Raspberry Pi
-board. It opens a window on display output 0 with EGL, draws moving frames
+board, and with Mesa's software renderer on QEMU. It opens a window on display output 0 with EGL, draws moving frames
 with GLES 2 and shows them with `eglSwapBuffers`. It is W8 of
 [the window design](../../../docs/mesa-egl-window-design.md). It prints its
 results on the serial console.
@@ -103,7 +103,7 @@ names the first step that failed. The release runs after a failed step too.
   At 60 Hz these are 600 and 300 frames, at 30 Hz 300 and 150.
   Each line holds ten frames: their numbers, the sequence numbers of the
   display, and the time of each one in milliseconds, from the display's own
-  clock.
+  clock. With the software renderer the step draws 60 frames in each round, see below.
 
 - `new-window` destroys the window and makes it again, with the same context. The
   first 8 frames of the new window are checked as in `check-frames`, and one
@@ -136,8 +136,22 @@ see no new frame, one, or two. The test fails when
 
 When a swap saw two frames, their line gives each of them half of the time.
 
+With Mesa's software renderer the mean time has no upper limit, see the next section.
+
 A frame that took more than one and a half refreshes is counted as late. Late frames alone do not
 fail the test, because other programs also use the processor during boot.
+
+## With the software renderer
+
+The `renderer` step looks for `llvmpipe` in `GL_RENDERER`. A CPU then draws the frames, and how
+long that takes says nothing about the window. So two things differ:
+
+- `timed-frames` draws 60 frames in each round, at every refresh rate.
+- The mean time of a frame has no upper limit. The lower one stays, as it shows that the
+  display sets the pace. A failure reads `a frame took <n> us on average, expected at least <n>
+  us at <rate> mHz`.
+
+Every other step, line and limit is the same. With the V3D nothing changes.
 
 ## What to look for from other programs
 
@@ -167,6 +181,15 @@ python3 testing/sdtransfer_image.py --program gleswindow \
     --runtime-dir build/valisdk/aarch64/bin --output <image>.img
 ```
 
+A run on QEMU's generic AArch64 machine with llvmpipe, which must end with `gles-window: PASS`
+and is described in BUILDING.md:
+
+```sh
+python3 testing/gleswindow_software_boot.py --build build/<generic arm64 build> \
+    --mesa-build build/mesa-aarch64-llvmpipe-s3 --output <new directory> \
+    --firmware <UEFI code image> --firmware-vars <UEFI variables>
+```
+
 A run on QEMU's `raspi4b` machine, which has no V3D and no display:
 
 ```sh
@@ -183,6 +206,7 @@ eglInitialize failed after <n> ms and <n> tries, EGL error 0x3001
 - `testing/egl-window/egl_window_test.py` runs the program on the real EGL
   platform, the real display client and the real display-common, with a
   stand-in for GLES 2, and checks a pass and runs with something wrong. The program's
-  read-only session runs against display-common too, at 60, 50 and 30 Hz.
+  read-only session runs against display-common too, at 60, 50 and 30 Hz. The rules for the
+  software renderer are tested there as well.
 - `testing/gleswindow_test.py` runs the program's GLES code on the host's own
   OpenGL ES library.

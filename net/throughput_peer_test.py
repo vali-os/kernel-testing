@@ -44,8 +44,11 @@ MUTATIONS = (
     ("only the first datagram of a send has its number", "    offsets = [index * size + SEQUENCE_OFFSET for index in range(SEGMENTS)]",
      "    offsets = [SEQUENCE_OFFSET] * SEGMENTS"),
     ("the rate is ignored", "        while interval and current < due:", "        while False:"),
-    ("a request is sent once", "            self.control.sendto(data, self.guest)\n            retry = time.monotonic() + RETRY_INTERVAL",
-     "            if data:\n                self.control.sendto(data, self.guest)\n            data = b''\n            retry = time.monotonic() + RETRY_INTERVAL"),
+    ("a request is sent once", "            self.control.sendto(data, self.guest)\n            retry =",
+     "            if deadline - time.monotonic() > ANSWER_LIMIT - 0.1:\n                self.control.sendto(data, self.guest)\n            retry ="),
+    ("the counting is not stopped", "stops_counting=True)", "stops_counting=False)"),
+    ("the counting is stopped once", "                self.control.sendto(data, self.guest_data)\n",
+     "                self.control.sendto(data, self.guest_data)\n                stops_counting = False\n"),
     ("an answer of another run is taken", "answer[0][0] == kind and answer[0][1] == run", "answer[0][0] == kind"),
     ("any guest is taken", "kind == HELLO and wanted in (None, address[0])", "kind == HELLO"),
     ("any message is a hello", "if kind == HELLO and", "if"),
@@ -105,6 +108,9 @@ class Guest(threading.Thread):
         self.stopping = threading.Event()
         self.seen = {}
         self.ends = []
+        # How often the end of each run came to the data port. The stand-in loses the
+        # first one, and counts until the second.
+        self.stops = {}
         self.sequences = []
         self.sizes = set()
         # Set by a test: answer no probe with an odd number, and answer nothing at all.
@@ -132,7 +138,7 @@ class Guest(threading.Thread):
         if kind == 7:
             if not self.loses_probes or sequence % 2 == 0:
                 self.reply(8, run, sequence)
-        elif self.silent or self.seen[kind, run] == 1:
+        elif self.silent or self.seen[kind, run] == 1 or (kind == 5 and self.stops.get(run, 0) < 2):
             return
         elif kind == 2:
             self.sequences = []
@@ -153,6 +159,9 @@ class Guest(threading.Thread):
                 data = sock.recv(2048)
                 if sock is self.control:
                     self.handle(data)
+                elif data[4] == 5:
+                    run = struct.unpack_from("!I", data, 8)[0]
+                    self.stops[run] = self.stops.get(run, 0) + 1
                 elif data[4] == 4:
                     self.sequences.append(struct.unpack_from("!I", data, 12)[0])
                     self.sizes.add(len(data))
@@ -191,7 +200,9 @@ def receive_test(module, peer, guest):
     check(1500 <= count <= 2600, f"receive: {count} datagrams at 4 Mbit/s")
     check((numbers["gaps"], numbers["late"], numbers["bad"]) == (1, 2, 3), "receive: the counters of the guest")
     check(len(guest.ends) == 1 and guest.ends[0][0] == count, "receive: the guest learns what was sent")
-    check(guest.seen[2, 40] == 2 and guest.seen[5, 40] == 2, "receive: each request is repeated until its answer")
+    # The stand-in reads its control port first, so the end can need a third try.
+    check(guest.seen[2, 40] == 2 and guest.seen[5, 40] in (2, 3), "receive: each request is repeated until its answer")
+    check(guest.stops[40] == guest.seen[5, 40], "receive: every end also goes to the data port")
 
 
 def send_test(module, peer, guest):

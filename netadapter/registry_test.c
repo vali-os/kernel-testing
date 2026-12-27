@@ -6,12 +6,14 @@
 #include "host_timespec.h"
 
 // Counts the clock readings of the registry. The time only moves when a test
-// moves it.
+// moves it. g_clockFails makes a reading fail.
 static unsigned        g_clockReadings;
+static bool            g_clockFails;
 static struct timespec g_clockTime = { .tv_sec = 5000 };
 static int ReadClock(struct timespec* time, int base)
 {
     ++g_clockReadings;
+    if (g_clockFails) return 0;
     *time = g_clockTime;
     return base;
 }
@@ -27,34 +29,15 @@ static oserr_t CreateSession(uuid_t device, uuid_t driver, uint32_t port, const 
 #define NetAdapterCreate CreateSession
 #include "registry.c"
 #undef NetAdapterCreate
-#include "registry-lock.c"
 #include "registry-calls.c"
 #undef timespec_get
 #include "log_capture.h"
 #include "net_shm_mock.h"
 #include <assert.h>
 #include <stdio.h>
-#include <threads.h>
 
-// The registry has a single lock, so back the usched mutex with one host mutex.
-static mtx_t g_hostLock;
-void usched_mtx_init(struct usched_mtx* mutex, int type) { assert(mtx_init(&g_hostLock, mtx_plain) == thrd_success); }
-// Counts how often the lock was taken. The counter is only read when no other
-// thread runs. g_lockIsBusy makes a try fail, as if another job held the lock.
-static unsigned g_locksTaken;
-static bool     g_lockIsBusy;
-void usched_mtx_lock(struct usched_mtx* mutex) { mtx_lock(&g_hostLock); ++g_locksTaken; }
-int usched_mtx_trylock(struct usched_mtx* mutex)
-{
-    if (g_lockIsBusy || mtx_trylock(&g_hostLock) != thrd_success) return -1;
-    ++g_locksTaken;
-    return 0;
-}
-void usched_mtx_unlock(struct usched_mtx* mutex) { mtx_unlock(&g_hostLock); }
-
-// The event set and the wake event that the runtime gives to the registry.
-#define EVENT_SET  900
-#define WAKE_EVENT 901
+// The event set that the runtime gives to the registry.
+#define EVENT_SET 900
 
 // Each client is a number, and is in the event set until it is destroyed.
 #define MAX_CLIENTS 128
@@ -80,17 +63,11 @@ void NetAdapterClientDestroy(int set, gracht_client_t* client)
     ++clientsDestroyed;
 }
 gracht_conn_t gracht_client_iod(gracht_client_t* client) { return (gracht_conn_t)(uintptr_t)client; }
-static unsigned g_wakes;
-int write(int fd, const void* data, unsigned int length)
-{
-    assert(fd == WAKE_EVENT);
-    ++g_wakes;
-    return (int)length;
-}
 
 // The transport is only counted. A test can let a port use up its request budget
 // a number of times, and give each port a number of messages.
 static unsigned g_sendCalls;
+static unsigned g_sendsOfSlot[NET_ADAPTER_LIMIT];
 static unsigned g_budgetsUsed;
 static unsigned g_messagesLeft[NET_ADAPTER_LIMIT];
 static unsigned g_messagesRead[NET_ADAPTER_LIMIT];
@@ -99,6 +76,7 @@ static uint64_t g_messageTime;
 bool NetAdapterTransportSendRequests(struct AdapterEntry* entry, uint64_t now)
 {
     ++g_sendCalls;
+    ++g_sendsOfSlot[entry - g_adapters];
     entry->Now = now;
     if (!g_budgetsUsed) return false;
     --g_budgetsUsed;
@@ -116,19 +94,10 @@ void NetAdapterTransportReadMessage(struct AdapterEntry* entry, uint64_t now)
     uint32_t slot = (uint32_t)(entry - g_adapters);
 
     assert(g_messagesLeft[slot] != 0);
-    // The lock is held here, so it cannot be taken.
-    assert(mtx_trylock(&g_hostLock) != thrd_success);
     --g_messagesLeft[slot];
     ++g_messagesRead[slot];
     g_messageTime = now;
     entry->Now = now;
-}
-
-/* A callback arriving on another thread must wait for the worker's mutex. */
-static int Announce(void* unused)
-{
-    NetworkAdapterRegistryDiscover(20, 200);
-    return 0;
 }
 
 static unsigned g_replayStates;
@@ -242,7 +211,7 @@ static void ReportRemoval(void* context, uuid_t device, uint32_t port, uint64_t 
 // What the worker does with one port at the end of a pass, without the transport.
 static void RunPass(struct AdapterEntry* entry, uint64_t now)
 {
-    (void)__VisitPort((uint32_t)(entry - g_adapters), now, 0);
+    __VisitPort((uint32_t)(entry - g_adapters), now);
 }
 
 // The earliest deadline of all entries as they are now, in milliseconds. The worker
@@ -298,7 +267,7 @@ static void FaultSession(struct AdapterEntry* entry, uint64_t now)
 static struct AdapterEntry* AttachPort(uuid_t device, uuid_t driver, uint64_t now)
 {
     NetworkAdapterRegistryDiscover(device, driver);
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(device, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(device, 0);
     RunPass(entry, now);
     assert(entry->State == ADAPTER_ENTRY_ATTACHED);
     return entry;
@@ -548,10 +517,9 @@ static void TestHeldPacketDelaysTheRemoval(void)
         CheckPass(now + 999, 0, 0);
     }
 
-    // The return of the packet wakes the worker, which then frees the port.
-    g_wakes = 0;
+    // The return of the packet marks the port, and the next pass frees it.
     assert(NetworkAdapterRegistryTxCancel(REMOVED_DEVICE, 0, instance, &building) == OS_EOK);
-    assert(g_wakes == 1 && !g_netShm.Live);
+    assert(!g_netShm.Live);
     CheckPass(200020, 1, 1);
     assert(entry->State == ADAPTER_ENTRY_FREE);
 }
@@ -729,7 +697,7 @@ static void TestListedPortWithoutTheDevice(void)
     OpenSession(entry, 1000);
     entry->Adapter->Info.port_count = 2;
     RunPass(entry, 1000);
-    second = NetworkAdapterRegistryFindPortLocked(84, 1);
+    second = NetworkAdapterRegistryFindPort(84, 1);
     RunPass(second, 1000);
     g_removals = 0;
     AnswerRequest(second, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &noDevice, 1000);
@@ -793,6 +761,28 @@ static void TestReplacementWins(void)
     RemovePort(entry, 3011);
 }
 
+// The sends of a port failed until its session ended. The next session starts as
+// one whose sends work, so its first send is no news.
+static void TestNewSessionForgetsFailedSends(void)
+{
+    struct AdapterEntry* entry = AttachPort(56, 560, 1000);
+
+    assert(entry->SendState == ADAPTER_SEND_WORKING && entry->FailedSends == 0);
+    OpenSession(entry, 1000);
+    entry->SendState = ADAPTER_SEND_FAILING;
+    entry->FailedSends = 5;
+    FaultSession(entry, 1000);
+    assert(entry->SendState == ADAPTER_SEND_WORKING && entry->FailedSends == 0);
+    CheckReattach(entry, 560, 1000, 1000);
+    assert(entry->SendState == ADAPTER_SEND_WORKING && entry->FailedSends == 0);
+
+    // A port that is given up leaves nothing for the next user of its slot.
+    entry->SendState = ADAPTER_SEND_FAILING;
+    entry->FailedSends = 5;
+    RemovePort(entry, 2000);
+    assert(entry->SendState == ADAPTER_SEND_WORKING && entry->FailedSends == 0);
+}
+
 // A session that was asked to end is not opened again.
 static void TestRequestedEndStays(void)
 {
@@ -828,7 +818,7 @@ static void TestRequestedEndStays(void)
     OpenSession(entry, 1000);
     entry->Adapter->Info.port_count = 2;
     RunPass(entry, 1000);
-    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(54, 1);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPort(54, 1);
     RunPass(second, 1000);
     NetAdapterMarkFailed(second->Adapter, OS_ETIMEOUT);
     RunPass(second, 1000);
@@ -939,20 +929,33 @@ static void TestLogLines(void)
 
 #define SECOND 1000000000ULL
 
-// Ends a pass. The time is given in milliseconds, like the deadlines.
+// Moves the clock of the registry. The time is given in milliseconds.
+static void SetClock(uint64_t milliseconds)
+{
+    g_clockTime = (struct timespec){ .tv_sec = milliseconds / 1000, .tv_nsec = milliseconds % 1000 * 1000000 };
+}
+
+// Ends a pass. The time is given in milliseconds, like the deadlines. A visit of a
+// port with a session sends its requests. A visit of any other port clears its mark
+// or gives it a new time.
 static void CheckPass(uint64_t now, unsigned visits, unsigned sends)
 {
-    NetworkAdapterRegistryLockStats_t before = g_lockStats;
+    uint32_t marked = g_changedPorts;
+    uint64_t dueAt[NET_ADAPTER_LIMIT];
+    unsigned visited = 0;
 
-    g_clockTime = (struct timespec){ .tv_sec = now / 1000, .tv_nsec = now % 1000 * 1000000 };
-    g_sendCalls = g_locksTaken = g_clockReadings = 0;
-    NetworkAdapterRegistryEndPass(now * NSEC_PER_MSEC);
-    assert(g_lockStats.WorkerSections == before.WorkerSections + visits && g_sendCalls == sends);
-    // One lock for each port that is visited, and none for the others. Each visit
-    // reads the clock once, at its end.
-    assert(g_locksTaken == visits && g_clockReadings == visits);
-    // The worker is no caller.
-    assert(g_lockStats.Taken == before.Taken && g_lockStats.Contended == before.Contended);
+    memcpy(dueAt, g_dueAt, sizeof(dueAt));
+    memset(g_sendsOfSlot, 0, sizeof(g_sendsOfSlot));
+    SetClock(now);
+    g_sendCalls = g_clockReadings = 0;
+    assert(NetworkAdapterRegistryEndPass(now * NSEC_PER_MSEC) == 0);
+    for (uint32_t i = 0; i < NET_ADAPTER_LIMIT; ++i) {
+        assert(g_sendsOfSlot[i] <= 1);
+        if (g_sendsOfSlot[i] || (marked & ~g_changedPorts & (1U << i)) || dueAt[i] != g_dueAt[i]) ++visited;
+    }
+    assert(visited == visits && g_sendCalls == sends);
+    // The clock is read once after the last visit, and not at all without one.
+    assert(g_clockReadings == (visits ? 1 : 0));
 }
 
 // Only a port that changed or is due costs a visit.
@@ -966,7 +969,7 @@ static void TestPassVisitsChangedPorts(void)
 
     // A new port is attached, and its first requests go out in the same visit.
     NetworkAdapterRegistryDiscover(61, 610);
-    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(61, 0);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPort(61, 0);
     CheckPass(1020, 1, 1);
     assert(second->State == ADAPTER_ENTRY_ATTACHED);
 
@@ -996,16 +999,29 @@ static void TestPassVisitsChangedPorts(void)
     CheckPass(2050, 1, 1);
     NetworkAdapterRegistryRemove(61);
     CheckPass(2050, 0, 0);
-
-    // The wait for a taken lock is not part of the visit, so the clock is read
-    // again once the lock is there.
-    NetworkAdapterRegistryMarkPortLocked(entry);
-    g_clockReadings = 0;
-    g_lockIsBusy = true;
-    NetworkAdapterRegistryEndPass(2060 * NSEC_PER_MSEC);
-    g_lockIsBusy = false;
-    assert(g_clockReadings == 2);
     RemovePort(entry, 2080);
+}
+
+// The end of a pass gives the time that its visits took. Without a visit it is zero
+// and the clock is not read. It is zero as well if the clock cannot be read.
+static void TestEndOfPassIsMeasured(void)
+{
+    struct AdapterEntry* entry = AttachPort(68, 680, 1000);
+
+    entry->Adapter->Control.Pending = false;
+    OpenSession(entry, 1000);
+    CheckPass(1000, 0, 0);
+    SetClock(1007);
+    NetworkAdapterRegistryMarkPort(entry);
+    assert(NetworkAdapterRegistryEndPass(1000 * NSEC_PER_MSEC) == 7 * NSEC_PER_MSEC);
+    g_clockReadings = 0;
+    assert(NetworkAdapterRegistryEndPass(1000 * NSEC_PER_MSEC) == 0 && !g_clockReadings);
+
+    NetworkAdapterRegistryMarkPort(entry);
+    g_clockFails = true;
+    assert(NetworkAdapterRegistryEndPass(1000 * NSEC_PER_MSEC) == 0);
+    g_clockFails = false;
+    RemovePort(entry, 1010);
 }
 
 // A port that nobody marks and that has no deadline is still visited within a
@@ -1024,7 +1040,7 @@ static void TestForgottenMarkIsFound(void)
     CheckPass(2000, 1, 1);
     assert(entry->LastState == NET_ADAPTER_STOPPED);
     // The second starts again with every visit.
-    NetworkAdapterRegistryMarkPortLocked(entry);
+    NetworkAdapterRegistryMarkPort(entry);
     CheckPass(2600, 1, 1);
     CheckPass(3000, 0, 0);
     CheckPass(3600, 1, 1);
@@ -1039,7 +1055,7 @@ static void TestRestOfTheRequestsIsDue(void)
 
     entry->Adapter->Control.Pending = false;
     OpenSession(entry, 1000);
-    NetworkAdapterRegistryMarkPortLocked(entry);
+    NetworkAdapterRegistryMarkPort(entry);
     assert(NetworkAdapterRegistryNextDeadline() == 0);
     g_budgetsUsed = 2;
     CheckPass(1010, 1, 1);
@@ -1052,18 +1068,13 @@ static void TestRestOfTheRequestsIsDue(void)
     RemovePort(entry, 1020);
 }
 
-// Reads one message, like the work source of the worker. It takes the lock once and
-// reads no clock.
+// Reads one message, like the work source of the worker. It reads no clock.
 static bool ReadOneMessage(uint64_t now)
 {
-    g_locksTaken = g_clockReadings = 0;
-    if (!NetworkAdapterRegistryHasMessage()) {
-        assert(!g_locksTaken);
-        return false;
-    }
-    assert(!g_locksTaken);
+    g_clockReadings = 0;
+    if (!NetworkAdapterRegistryHasMessage()) return false;
     NetworkAdapterRegistryRunMessage(now * NSEC_PER_MSEC);
-    assert(g_locksTaken == 1 && !g_clockReadings);
+    assert(!g_clockReadings);
     return true;
 }
 
@@ -1127,7 +1138,7 @@ static void TestNextDeadline(void)
 
     // A new port has work at once, and a failed attach waits for its delay.
     NetworkAdapterRegistryDiscover(62, 620);
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(62, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(62, 0);
     assert(EarliestDeadline(1000) <= 1000);
     failAllocation = true;
     RunPass(entry, 1000);
@@ -1163,9 +1174,9 @@ static void TestNextDeadline(void)
     // Port 0 adds a port while it is visited. The new port is behind it in the
     // table, so the same pass attaches it.
     entry->Adapter->Info.port_count = 2;
-    NetworkAdapterRegistryMarkPortLocked(entry);
+    NetworkAdapterRegistryMarkPort(entry);
     CheckPass(63010, 2, 2);
-    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(62, 1);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPort(62, 1);
     assert(second->State == ADAPTER_ENTRY_ATTACHED);
     second->Adapter->State = NET_ADAPTER_CLOSED;
     NetworkAdapterRegistryRemove(62);
@@ -1181,7 +1192,7 @@ static void TestKeptDeadlines(void)
     assert(NetworkAdapterRegistryNextDeadline() == NET_ADAPTER_DEADLINE_NONE);
 
     NetworkAdapterRegistryDiscover(64, 640);
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(64, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(64, 0);
     assert(NetworkAdapterRegistryNextDeadline() == 0);
     entry->AttachAfter = 7250;
     CheckPass(5000, 1, 0);
@@ -1199,7 +1210,7 @@ static void TestKeptDeadlines(void)
     OpenSession(entry, 7250);
     assert(NetworkAdapterRegistryNextDeadline() == 8250 * NSEC_PER_MSEC);
     NetworkAdapterRegistryDiscover(65, 650);
-    struct AdapterEntry* second = NetworkAdapterRegistryFindPortLocked(65, 0);
+    struct AdapterEntry* second = NetworkAdapterRegistryFindPort(65, 0);
     second->AttachAfter = 7900;
     CheckPass(7260, 1, 0);
     assert(NetworkAdapterRegistryNextDeadline() == 7900 * NSEC_PER_MSEC);
@@ -1216,7 +1227,7 @@ static void TestEventSetFollowsThePorts(void)
 {
     assert(g_setMembers == 0);
     NetworkAdapterRegistryDiscover(65, 650);
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(65, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(65, 0);
     failAllocation = true;
     RunPass(entry, 1000);
     failAllocation = false;
@@ -1241,23 +1252,23 @@ static void TestEventSetFollowsThePorts(void)
     assert(g_setMembers == 0);
 }
 
-// The runtime gives the event set and the wake event once, and both are checked.
+// The runtime gives the event set once, and it is checked.
 static void TestInitialize(void)
 {
     NetworkAdapterRegistryDiscover(1, 1);
-    assert(!NetworkAdapterRegistryIsInitialized() && !g_wakes);
-    assert(NetworkAdapterRegistryInitialize(-1, WAKE_EVENT) == OS_EINVALPARAMS);
-    assert(NetworkAdapterRegistryInitialize(EVENT_SET, -1) == OS_EINVALPARAMS);
+    assert(!NetworkAdapterRegistryIsInitialized() && !g_changedPorts);
+    assert(NetworkAdapterRegistryInitialize(-1) == OS_EINVALPARAMS);
     assert(!NetworkAdapterRegistryIsInitialized());
-    assert(NetworkAdapterRegistryInitialize(EVENT_SET, WAKE_EVENT) == OS_EOK);
-    assert(NetworkAdapterRegistryInitialize(EVENT_SET + 1, WAKE_EVENT + 1) == OS_EEXISTS);
+    assert(NetworkAdapterRegistryInitialize(EVENT_SET) == OS_EOK);
+    assert(NetworkAdapterRegistryInitialize(EVENT_SET + 1) == OS_EEXISTS);
     assert(NetworkAdapterRegistryIsInitialized());
     // No slot has a port, so none is due.
     assert(NetworkAdapterRegistryNextDeadline() == NET_ADAPTER_DEADLINE_NONE);
 }
 
-// Every call that leaves work for the worker marks the port and wakes the worker.
-static void TestCallsMarkAndWake(void)
+// Every call that leaves work for the worker marks the port. The worker makes the
+// calls inside a pass and visits the marked ports after it.
+static void TestCallsMarkThePort(void)
 {
     NetAdapterTxPacket_t tx;
     NetAdapterRxPacket_t rx;
@@ -1265,25 +1276,24 @@ static void TestCallsMarkAndWake(void)
 
     memset(&tx, 0, sizeof(tx));
     memset(&rx, 0, sizeof(rx));
-    #define CHECK_WAKE(call) do { \
-        atomic_store(&g_changedPorts, 0); g_wakes = 0; (void)(call); \
-        assert(g_wakes == 1 && atomic_load(&g_changedPorts) == 1U); } while (0)
-    CHECK_WAKE(NetworkAdapterRegistryDiscover(63, 630));
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(63, 0);
+    #define CHECK_MARK(call) do { \
+        g_changedPorts = 0; (void)(call); assert(g_changedPorts == 1U); } while (0)
+    CHECK_MARK(NetworkAdapterRegistryDiscover(63, 630));
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(63, 0);
     RunPass(entry, 1000);
-    CHECK_WAKE(NetworkAdapterRegistryTxSubmit(63, 0, entry->InstanceId, &tx, 60, 1));
-    CHECK_WAKE(NetworkAdapterRegistryTxCancel(63, 0, entry->InstanceId, &tx));
-    CHECK_WAKE(NetworkAdapterRegistryRxRelease(63, 0, entry->InstanceId, &rx));
-    CHECK_WAKE(NetworkAdapterRegistrySnapshot(63, 0, &snapshot));
-    CHECK_WAKE(NetworkAdapterRegistrySetRunning(63, 0, false));
-    CHECK_WAKE(NetworkAdapterRegistryClose(63, 0));
-    CHECK_WAKE(NetworkAdapterRegistryRemove(63));
-    #undef CHECK_WAKE
+    CHECK_MARK(NetworkAdapterRegistryTxSubmit(63, 0, entry->InstanceId, &tx, 60, 1));
+    CHECK_MARK(NetworkAdapterRegistryTxCancel(63, 0, entry->InstanceId, &tx));
+    CHECK_MARK(NetworkAdapterRegistryRxRelease(63, 0, entry->InstanceId, &rx));
+    CHECK_MARK(NetworkAdapterRegistrySnapshot(63, 0, &snapshot));
+    CHECK_MARK(NetworkAdapterRegistrySetRunning(63, 0, false));
+    CHECK_MARK(NetworkAdapterRegistryClose(63, 0));
+    CHECK_MARK(NetworkAdapterRegistryRemove(63));
+    #undef CHECK_MARK
 
     // A slot of the adapter leaves the driver nothing to do.
-    atomic_store(&g_changedPorts, 0);
+    g_changedPorts = 0;
     (void)NetworkAdapterRegistryTxAcquire(63, 0, entry->InstanceId, &tx);
-    assert(!atomic_load(&g_changedPorts));
+    assert(!g_changedPorts);
     entry->Adapter->State = NET_ADAPTER_CLOSED;
     RunPass(entry, 1000);
     assert(entry->State == ADAPTER_ENTRY_FREE);
@@ -1295,7 +1305,7 @@ int main(void)
     g_hooks.Removed = RecordRemoval;
     NetworkAdapterRegistryDiscover(10, 100);
     NetworkAdapterRegistryDiscover(10, 100);
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(10, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(10, 0);
     assert(entry && !entry->Adapter && entry->PendingDriver == 100);
     NetAdapterSnapshot_t snapshot;
     memset(&snapshot, 0xff, sizeof(snapshot));
@@ -1319,13 +1329,13 @@ int main(void)
     // Port expansion belongs to the old driver's advertised capabilities.
     entry->Adapter->Info.port_count = 3;
     __UpdatePort(entry);
-    struct AdapterEntry* secondary = NetworkAdapterRegistryFindPortLocked(10, 1);
+    struct AdapterEntry* secondary = NetworkAdapterRegistryFindPort(10, 1);
     __AttachPendingPort(secondary, 1000);
-    assert(secondary->Adapter && NetworkAdapterRegistryFindPortLocked(10, 2));
+    assert(secondary->Adapter && NetworkAdapterRegistryFindPort(10, 2));
     NetworkAdapterRegistryDiscover(10, 101);
     assert(entry->State == ADAPTER_ENTRY_CLOSING && entry->PendingDriver == 101);
     assert(secondary->State == ADAPTER_ENTRY_CLOSING && !secondary->PendingDriver);
-    assert(!NetworkAdapterRegistryFindPortLocked(10, 2));
+    assert(!NetworkAdapterRegistryFindPort(10, 2));
     assert(g_removals == 0);
 
     // Neither a second announcement nor the worker may bypass quarantine.
@@ -1381,7 +1391,7 @@ int main(void)
     secondary->Adapter->State = NET_ADAPTER_CLOSED;
     __UpdatePort(secondary);
     __UpdatePort(entry);
-    assert(!NetworkAdapterRegistryFindPortLocked(10, 1));
+    assert(!NetworkAdapterRegistryFindPort(10, 1));
     assert(g_removals == 1);
 
     NetworkAdapterRegistryDiscover(10, 103);
@@ -1390,23 +1400,14 @@ int main(void)
     entry->Adapter->State = NET_ADAPTER_CLOSED;
     __UpdatePort(entry);
     __AttachPendingPort(entry, 3000);
-    assert(!NetworkAdapterRegistryFindPortLocked(10, 0) && clientsCreated == clientsDestroyed);
+    assert(!NetworkAdapterRegistryFindPort(10, 0) && clientsCreated == clientsDestroyed);
     NetworkAdapterRegistryDiscover(11, 110);
     NetworkAdapterRegistryRemove(11);
-    assert(!NetworkAdapterRegistryFindPortLocked(11, 0));
-
-    usched_mtx_lock(&g_lock);
-    thrd_t thread;
-    assert(thrd_create(&thread, Announce, NULL) == thrd_success);
-    assert(!NetworkAdapterRegistryFindPortLocked(20, 0));
-    usched_mtx_unlock(&g_lock);
-    thrd_join(thread, NULL);
-    assert(NetworkAdapterRegistryFindPortLocked(20, 0)->PendingDriver == 200);
-    NetworkAdapterRegistryRemove(20);
+    assert(!NetworkAdapterRegistryFindPort(11, 0));
 
     // Removal between destruction and replacement still names the old instance.
     NetworkAdapterRegistryDiscover(30, 300);
-    entry = NetworkAdapterRegistryFindPortLocked(30, 0);
+    entry = NetworkAdapterRegistryFindPort(30, 0);
     __AttachPendingPort(entry, 4000);
     firstInstance = entry->InstanceId;
     NetworkAdapterRegistryDiscover(30, 301);
@@ -1435,7 +1436,7 @@ int main(void)
     // driver reply. Physical removal cannot be cleared by a subsequent close.
     g_hooks.State = RecordInitialState;
     NetworkAdapterRegistryDiscover(31, 310);
-    entry = NetworkAdapterRegistryFindPortLocked(31, 0);
+    entry = NetworkAdapterRegistryFindPort(31, 0);
     __AttachPendingPort(entry, 5000);
     assert(g_initialInstance == entry->InstanceId);
     NetworkAdapterRegistryDiscover(31, 311);
@@ -1445,7 +1446,7 @@ int main(void)
     assert(g_initialInstance == entry->InstanceId);
     NetworkAdapterRegistryRemove(31);
     assert(g_removedInstance == g_initialInstance && entry->State == ADAPTER_ENTRY_REMOVING);
-    NetworkAdapterRegistryClosePortLocked(entry);
+    NetworkAdapterRegistryClosePort(entry);
     assert(entry->State == ADAPTER_ENTRY_REMOVING);
     entry->Adapter->State = NET_ADAPTER_CLOSED;
     __UpdatePort(entry);
@@ -1454,14 +1455,14 @@ int main(void)
     // An explicitly closed port keeps its configuration identity for removal,
     // but public operations must report that no active adapter exists.
     NetworkAdapterRegistryDiscover(32, 320);
-    entry = NetworkAdapterRegistryFindPortLocked(32, 0);
+    entry = NetworkAdapterRegistryFindPort(32, 0);
     __AttachPendingPort(entry, 7000);
     firstInstance = entry->InstanceId;
-    NetworkAdapterRegistryClosePortLocked(entry);
+    NetworkAdapterRegistryClosePort(entry);
     assert(entry->State == ADAPTER_ENTRY_CLOSING);
     entry->Adapter->State = NET_ADAPTER_CLOSED;
     __UpdatePort(entry);
-    assert(__FindEntry(32, 0) && !NetworkAdapterRegistryFindPortLocked(32, 0));
+    assert(__FindEntry(32, 0) && !NetworkAdapterRegistryFindPort(32, 0));
     assert(entry->State == ADAPTER_ENTRY_CLOSED && entry->InstanceId == firstInstance);
     assert(NetworkAdapterRegistrySnapshot(32, 0, &snapshot) == OS_ENOENT);
     assert(NetworkAdapterRegistrySetRunning(32, 0, true) == OS_ENOENT);
@@ -1479,7 +1480,7 @@ int main(void)
     // so a second removal in that time finds the same instance again.
     g_removals = 0;
     NetworkAdapterRegistryDiscover(33, 330);
-    entry = NetworkAdapterRegistryFindPortLocked(33, 0);
+    entry = NetworkAdapterRegistryFindPort(33, 0);
     __AttachPendingPort(entry, 8000);
     firstInstance = entry->InstanceId;
     NetworkAdapterRegistryRemove(33);
@@ -1519,11 +1520,11 @@ int main(void)
     // device afterwards only reports the port that was still there.
     g_removals = 0;
     NetworkAdapterRegistryDiscover(34, 340);
-    entry = NetworkAdapterRegistryFindPortLocked(34, 0);
+    entry = NetworkAdapterRegistryFindPort(34, 0);
     __AttachPendingPort(entry, 9000);
     entry->Adapter->Info.port_count = 2;
     __UpdatePort(entry);
-    secondary = NetworkAdapterRegistryFindPortLocked(34, 1);
+    secondary = NetworkAdapterRegistryFindPort(34, 1);
     __AttachPendingPort(secondary, 9000);
     uint64_t secondaryInstance = secondary->InstanceId;
     NetworkAdapterRegistryDiscover(34, 341);
@@ -1561,20 +1562,21 @@ int main(void)
     TestOtherFailuresKeepThePort();
     TestListedPortWithoutTheDevice();
     TestReplacementWins();
+    TestNewSessionForgetsFailedSends();
     TestRequestedEndStays();
     TestReattachHooks();
     TestLogLines();
     TestPassVisitsChangedPorts();
+    TestEndOfPassIsMeasured();
     TestForgottenMarkIsFound();
     TestRestOfTheRequestsIsDue();
     TestPortsTakeTurns();
     TestNextDeadline();
     TestKeptDeadlines();
     TestEventSetFollowsThePorts();
-    TestCallsMarkAndWake();
+    TestCallsMarkThePort();
     assert(clientsCreated == clientsDestroyed && g_setMembers == 0);
-    mtx_destroy(&g_hostLock);
     puts("adapter registry: PASS (replacement, quarantine, removal, repeated removal, multiport, "
-         "callback locking, reattach, driver without the device, log lines, deadlines, event set)");
+         "reattach, driver without the device, log lines, deadlines, event set)");
     return 0;
 }

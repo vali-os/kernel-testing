@@ -345,6 +345,28 @@ __Present(
     return OS_EOK;
 }
 
+static void
+__UpdateRows(
+    _In_ void*    device,
+    _In_ uint32_t output,
+    _In_ uint32_t firstRow,
+    _In_ uint32_t rowCount)
+{
+    struct DisplayTestBackend* backend = device;
+
+    DisplayTestLockNeeded();
+    assert(output < DISPLAY_TEST_OUTPUTS && rowCount != 0);
+    backend->Rows = (struct DisplayTestRows) {
+        .Calls = backend->Rows.Calls + 1U,
+        .Output = output,
+        .FirstRow = firstRow,
+        .RowCount = rowCount
+    };
+    if (backend->OnUpdateRows != NULL) {
+        backend->OnUpdateRows(&backend->Rows);
+    }
+}
+
 static oserr_t
 __AttachRenderSource(
     _In_ void*                                    device,
@@ -443,6 +465,21 @@ DisplayTestBackendCalls(
         .RenderSources = &g_renderOps,
         .Device = backend
     };
+    return calls;
+}
+
+struct DisplayBackend
+DisplayTestCopyingBackendCalls(
+    _In_ struct DisplayTestBackend* backend)
+{
+    struct DisplayBackend calls = {
+        .Ops = &backend->CopyingOps,
+        .RenderSources = NULL,
+        .Device = backend
+    };
+
+    backend->CopyingOps = g_backendOps;
+    backend->CopyingOps.UpdateRows = __UpdateRows;
     return calls;
 }
 

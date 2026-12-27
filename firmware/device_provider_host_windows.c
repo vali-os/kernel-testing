@@ -8,6 +8,7 @@ void __crt_get_service_server(void) { abort(); }
 void sys_device_event_protocol_device_single(void) { abort(); }
 void sys_device_event_protocol_device_all(void) { abort(); }
 void sys_device_event_device_update_all(void) { abort(); }
+void sys_device_event_driver_ended_single(void) { abort(); }
 void DeviceInterruptMessageControllerResolve(void) { abort(); }
 
 void PciToString(void) { abort(); }

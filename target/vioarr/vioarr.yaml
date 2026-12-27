@@ -1,0 +1,13 @@
+# Service manifest of the Vioarr window manager (the sibling repository vioarr).
+# Only test images built by testing/sdtransfer_image.py --program vioarr or by
+# testing/vioarr_software_boot.py carry it. processd starts every service in the
+# initial ramdisk during boot, which is how the server gets started.
+service:
+  # The API path the service registers. No client can connect in this stage, but
+  # every service needs a path of its own.
+  path: /service/vioarr
+
+  # EGL opens a control session on the display contract for the server's window.
+  # While the server runs, it decides what the screen shows.
+  capabilities:
+    - display-control

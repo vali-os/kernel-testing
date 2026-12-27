@@ -40,6 +40,7 @@ struct __RockerTest {
 
 static struct __RockerTest* g_test;
 
+DDK_IRQ_HANDLER
 static irqstatus_t
 __Interrupt(
     _In_ InterruptFunctionTable_t* functions,

@@ -57,9 +57,10 @@ __wrap_SHMDeviceContextAcquire(
     SHMDeviceContext_t* context)
 {
     if (context == g_collectRace) {
-        bool stopped = false;
+        enum DMABindingStopState stopState = DMABindingStopNone;
         g_collectRace = NULL;
-        assert(DMABindingBeginOperation(context->Binding, true, &stopped) == OS_EOK && stopped);
+        assert(DMABindingBeginOperation(context->Binding, DMABindingOperationRelease, &stopState) == OS_EOK &&
+               stopState == DMABindingStopConfirmed);
         g_raceOperation = true;
     }
     return __real_SHMDeviceContextAcquire(context);
@@ -76,10 +77,11 @@ __RunGate(
     void* argument)
 {
     DMABinding_t* binding = argument;
-    bool stopped = true;
+    enum DMABindingStopState stopState = DMABindingStopConfirmed;
     g_fastPath = true;
     for (unsigned int i = 0; i < 4000; i++) {
-        assert(DMABindingBeginOperation(binding, false, &stopped) == OS_EOK && !stopped);
+        assert(DMABindingBeginOperation(binding, DMABindingOperationStart, &stopState) == OS_EOK &&
+               stopState == DMABindingStopNone);
         assert(DMABindingCheckOperation(binding) == OS_EOK);
         DMABindingEndOperation(binding);
     }
@@ -96,7 +98,7 @@ main(void)
     DMABinding_t* binding;
     OSDmaStopTicket_t ticket;
     pthread_t workers[4];
-    bool stopped = true;
+    enum DMABindingStopState stopState = DMABindingStopConfirmed;
     size_t allocations;
 
     assert(InitializeHandles() == OS_EOK);
@@ -120,16 +122,17 @@ main(void)
 
     g_fastPath = true;
     group->Access.Operations = UINT_MAX;
-    assert(DMABindingBeginOperation(binding, false, &stopped) == OS_EOVERFLOW && stopped);
+    assert(DMABindingBeginOperation(binding, DMABindingOperationStart, &stopState) == OS_EOVERFLOW &&
+           stopState == DMABindingStopConfirmed);
     group->Access.Operations = 0;
     g_fastPath = false;
 
     // Stop refuses cleanup until an already admitted operation leaves the gate.
-    assert(DMABindingBeginOperation(binding, false, &stopped) == OS_EOK);
+    assert(DMABindingBeginOperation(binding, DMABindingOperationStart, &stopState) == OS_EOK);
     assert(DMAManagerPrepareStop(fixture.Manager, fixture.Attachment.Value, &ticket) == OS_EOK);
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_EBUSY);
-    assert(DMABindingBeginOperation(binding, false, &stopped) == OS_ECANCELLED);
-    assert(DMABindingBeginOperation(binding, true, &stopped) == OS_EBUSY);
+    assert(DMABindingBeginOperation(binding, DMABindingOperationStart, &stopState) == OS_ECANCELLED);
+    assert(DMABindingBeginOperation(binding, DMABindingOperationRelease, &stopState) == OS_EBUSY);
     DMABindingEndOperation(binding);
 
     // Simulate a failed cleanup pass. Releases may now start while the manager
@@ -137,20 +140,21 @@ main(void)
     group->Access.State = DMARecoveryStopConfirmed;
     g_collectRace = fixture.Context;
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_EBUSY && g_raceOperation);
-    assert(!group->Access.Cleaning && group->Access.Operations == 1);
+    assert(group->Access.State != DMARecoveryStopCleaning && group->Access.Operations == 1);
     DMABindingEndOperation(binding);
-    group->Access.Cleaning = true;
-    assert(DMABindingBeginOperation(binding, true, &stopped) == OS_EBUSY);
-    group->Access.Cleaning = false;
+    group->Access.State = DMARecoveryStopCleaning;
+    assert(DMABindingBeginOperation(binding, DMABindingOperationRelease, &stopState) == OS_EBUSY);
+    group->Access.State = DMARecoveryStopConfirmed;
     assert(DMAManagerCompleteStop(fixture.Manager, &ticket) == OS_EOK);
-    assert(group->Access.State == DMARecoveryStopCleaned && !group->Access.Cleaning);
+    assert(group->Access.State == DMARecoveryStopCleaned);
     g_fastPath = true;
-    assert(DMABindingBeginOperation(binding, true, &stopped) == OS_EOK && stopped);
+    assert(DMABindingBeginOperation(binding, DMABindingOperationRelease, &stopState) == OS_EOK &&
+           stopState == DMABindingStopConfirmed);
     DMABindingEndOperation(binding);
     g_fastPath = false;
-    group->Access.ManagerClosed = true;
-    assert(DMABindingBeginOperation(binding, true, &stopped) == OS_ECANCELLED);
-    group->Access.ManagerClosed = false;
+    group->Access.ManagerState = DMARecoveryManagerClosed;
+    assert(DMABindingBeginOperation(binding, DMABindingOperationRelease, &stopState) == OS_ECANCELLED);
+    group->Access.ManagerState = DMARecoveryManagerOpen;
     __FinishBoundFixture(&fixture);
     puts("DMA operation gate: no fast-path mutex/allocation, parallel counts, stop drain and cleanup retry exclusion passed");
     return 0;

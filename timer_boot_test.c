@@ -7,7 +7,6 @@ oserr_t AcpiTableGetFadt(const ACPI_TABLE_FADT** fadt) { (void)fadt; return OS_E
 static int g_discovered, g_selected, g_refreshes, g_calibrations, g_missing;
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) {}
 int AcpiAvailable(void) { return 0; }
-oserr_t InterruptDecreasePenalty(int source) { return OS_EOK; }
 oserr_t CmosInitialize(int available) { CHECK(available); g_discovered = 1; return OS_EOK; }
 oserr_t PitInitialize(int rtcAvailable) { CHECK(rtcAvailable); return OS_EOK; }
 void SystemTimerRefreshTimers(void) { CHECK(g_discovered); g_selected = !g_missing; g_refreshes++; }

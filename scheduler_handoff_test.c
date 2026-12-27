@@ -8,6 +8,7 @@ static void __TestFree(void* memory);
 #include SCHEDULER_SOURCE
 #include <os/tls.h>
 #include "../librt/libos/uthreads/job.c"
+#include "../librt/libos/uthreads/stack.c"
 #include "../librt/libos/uthreads/mutex.c"
 #include "../librt/libos/uthreads/cond.c"
 #undef free
@@ -74,8 +75,116 @@ __CheckNativeStack(void)
     CHECK(__tls_current() == __usched_get_execution()->tls);
     CHECK(__usched_get_execution()->current == NULL);
     for (i = 0; i < g_jobCount; i++) {
-        CHECK(!__OnJobStack(&g_jobs[i]));
+        CHECK(g_jobs[i].Freed || !__OnJobStack(&g_jobs[i]));
     }
+}
+
+static long
+__LinuxSyscall6(
+    _In_ long number,
+    _In_ long arg0,
+    _In_ long arg1,
+    _In_ long arg2,
+    _In_ long arg3,
+    _In_ long arg4,
+    _In_ long arg5)
+{
+    register long x8 __asm__("x8") = number;
+    register long x0 __asm__("x0") = arg0;
+    register long x1 __asm__("x1") = arg1;
+    register long x2 __asm__("x2") = arg2;
+    register long x3 __asm__("x3") = arg3;
+    register long x4 __asm__("x4") = arg4;
+    register long x5 __asm__("x5") = arg5;
+
+    __asm__ volatile(
+        "svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+        : "memory");
+    return x0;
+}
+
+static void
+__CheckStackRelease(
+    _In_ void* stackBase)
+{
+    int i;
+
+    for (i = 0; i < g_jobCount; i++) {
+        if (!g_jobs[i].Freed && g_jobs[i].Stack == (uintptr_t)stackBase) {
+            __CheckNativeStack();
+            CHECK(g_jobs[i].Finalized);
+            return;
+        }
+    }
+    test_exit(204);
+}
+
+size_t
+MemoryPageSize(void)
+{
+    return 4096;
+}
+
+oserr_t
+MemoryAllocate(
+    _In_  void*        hint,
+    _In_  size_t       length,
+    _In_  unsigned int flags,
+    _Out_ void**       memoryOut)
+{
+    size_t pageSize = MemoryPageSize();
+    size_t totalLength = length + pageSize;
+    long   address;
+
+    (void)hint;
+    CHECK(flags == (MEMORY_STACK | MEMORY_READ | MEMORY_WRITE));
+    // Linux aarch64 mmap (222): MAP_PRIVATE (0x02) | MAP_ANONYMOUS (0x20),
+    // PROT_READ (1) | PROT_WRITE (2).
+    address = __LinuxSyscall6(222, 0, (long)totalLength, 3, 0x22, -1, 0);
+    if (address < 0 && address >= -4095) {
+        return OS_EOOM;
+    }
+    // Linux aarch64 mprotect (226): PROT_NONE (0) for the guard page.
+    CHECK(__LinuxSyscall6(226, address, (long)pageSize, 0, 0, 0, 0) == 0);
+    *memoryOut = (void*)((uintptr_t)address + totalLength);
+    return OS_EOK;
+}
+
+oserr_t
+MemoryFree(
+    _In_ void*  memory,
+    _In_ size_t length)
+{
+    size_t pageSize = MemoryPageSize();
+
+    __CheckStackRelease(memory);
+    // Linux aarch64 munmap (215).
+    CHECK(__LinuxSyscall6(215, (long)((uintptr_t)memory - pageSize), (long)(length + pageSize), 0, 0, 0, 0) == 0);
+    return OS_EOK;
+}
+
+oserr_t
+MemoryQueryAttributes(
+    _In_ void*         memory,
+    _In_ size_t        length,
+    _In_ unsigned int* attributeArray)
+{
+    int i;
+
+    CHECK(length == MemoryPageSize() && attributeArray != NULL);
+    for (i = 0; i < g_jobCount; i++) {
+        if (!g_jobs[i].Freed &&
+            (uintptr_t)memory >= g_jobs[i].Stack &&
+            (uintptr_t)memory < g_jobs[i].Stack + g_jobs[i].StackSize) {
+            __CheckNativeStack();
+            CHECK(g_jobs[i].Finalized);
+            *attributeArray = MEMORY_READ | MEMORY_WRITE;
+            return OS_EOK;
+        }
+    }
+    test_exit(205);
 }
 
 static void
@@ -93,14 +202,11 @@ __TestFree(
     int i;
 
     for (i = 0; i < g_jobCount; i++) {
-        if (memory == g_jobs[i].Job || (uintptr_t)memory == g_jobs[i].Stack) {
+        if (!g_jobs[i].Freed && memory == g_jobs[i].Job) {
             __CheckNativeStack();
             CHECK(g_jobs[i].Finalized);
-            if (memory == g_jobs[i].Job) {
-                CHECK(!g_jobs[i].Freed);
-                g_jobs[i].Freed = true;
-                g_freedJobs++;
-            }
+            g_jobs[i].Freed = true;
+            g_freedJobs++;
         }
     }
     free(memory);
@@ -114,7 +220,6 @@ __Queue(
     uuid_t id;
 
     usched_job_parameters_init(&params);
-    params.stack_size = 65536;
     id = usched_job_queue3(entry, NULL, &params);
     CHECK(id != UUID_INVALID);
     return id;
@@ -301,7 +406,6 @@ __HandoffMain(void)
     CHECK(g_phase == 10 && g_freedJobs == 4);
 
     usched_job_parameters_init(&params);
-    params.stack_size = 65536;
     params.detached = true;
     CHECK(usched_job_queue3(__Dedicated, NULL, &params) != UUID_INVALID);
     CHECK(g_scheduler.ready == NULL && g_dedicatedJob != NULL);

@@ -53,6 +53,14 @@ JobsRun(
 void
 JobsCancel(void);
 
+/**
+ * @brief Moves the clock on while a job runs, as work that takes time does. Every wait
+ * that ends by then ends at the next turn.
+ */
+void
+JobsSpend(
+    _In_ uint64_t microseconds);
+
 /** @brief How many jobs have not ended. */
 int
 JobsLeft(void);
@@ -72,6 +80,10 @@ JobsWake(
 /** @brief The clock in milliseconds. */
 uint64_t
 JobsNow(void);
+
+/** @brief The clock in microseconds. */
+uint64_t
+JobsNowUs(void);
 
 /** @brief How many locks the running job holds. The test itself holds none. */
 int

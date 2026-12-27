@@ -1,0 +1,1203 @@
+== no I/O APIC
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 3000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 30
+local write b0 0
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+interrupts on
+local read 30
+local write b0 0
+== one I/O APIC with 24 pins
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 3000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec00000
+ioapic0 read register 1
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 1
+ioapic0 write pin 1 10000
+ioapic0 read pin 2
+ioapic0 write pin 2 10000
+ioapic0 read pin 3
+ioapic0 write pin 3 10033
+ioapic0 read pin 3
+ioapic0 write pin 3 10000
+ioapic0 read pin 4
+ioapic0 write pin 4 10000
+ioapic0 read pin 5
+penalty 5
+ioapic0 read pin 6
+ioapic0 write pin 6 10000
+ioapic0 read pin 7
+ioapic0 write pin 7 10000
+ioapic0 read pin 8
+ioapic0 write pin 8 10000
+ioapic0 read pin 9
+ioapic0 write pin 9 14039
+ioapic0 read pin 9
+ioapic0 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic0 write pin 9 10000
+ioapic0 read pin 10
+ioapic0 write pin 10 1c03a
+ioapic0 read pin 10
+local read 30
+local write b0 0
+ioapic0 write pin 10 10000
+ioapic0 read pin 11
+ioapic0 write pin 11 10000
+ioapic0 read pin 12
+ioapic0 write pin 12 10000
+ioapic0 read pin 13
+ioapic0 write pin 13 10000
+ioapic0 read pin 14
+ioapic0 write pin 14 10000
+ioapic0 read pin 15
+ioapic0 write pin 15 10000
+ioapic0 read pin 16
+ioapic0 write pin 16 10000
+ioapic0 read pin 17
+ioapic0 write pin 17 10000
+ioapic0 read pin 18
+ioapic0 write pin 18 10000
+ioapic0 read pin 19
+ioapic0 write pin 19 10000
+ioapic0 read pin 20
+ioapic0 read pin 21
+ioapic0 write pin 21 10000
+ioapic0 read pin 22
+ioapic0 write pin 22 10000
+ioapic0 read pin 23
+ioapic0 write pin 23 10000
+interrupts on
+local read 30
+local write b0 0
+== two I/O APICs, 24 and 120 pins
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 41000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec00000
+ioapic0 read register 1
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 1
+ioapic0 write pin 1 10000
+ioapic0 read pin 2
+ioapic0 write pin 2 10000
+ioapic0 read pin 3
+ioapic0 write pin 3 10033
+ioapic0 read pin 3
+ioapic0 write pin 3 10000
+ioapic0 read pin 4
+ioapic0 write pin 4 10000
+ioapic0 read pin 5
+penalty 5
+ioapic0 read pin 6
+ioapic0 write pin 6 10000
+ioapic0 read pin 7
+ioapic0 write pin 7 10000
+ioapic0 read pin 8
+ioapic0 write pin 8 10000
+ioapic0 read pin 9
+ioapic0 write pin 9 14039
+ioapic0 read pin 9
+ioapic0 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic0 write pin 9 10000
+ioapic0 read pin 10
+ioapic0 write pin 10 1c03a
+ioapic0 read pin 10
+local read 30
+local write b0 0
+ioapic0 write pin 10 10000
+ioapic0 read pin 11
+ioapic0 write pin 11 10000
+ioapic0 read pin 12
+ioapic0 write pin 12 10000
+ioapic0 read pin 13
+ioapic0 write pin 13 10000
+ioapic0 read pin 14
+ioapic0 write pin 14 10000
+ioapic0 read pin 15
+ioapic0 write pin 15 10000
+ioapic0 read pin 16
+ioapic0 write pin 16 10000
+ioapic0 read pin 17
+ioapic0 write pin 17 10000
+ioapic0 read pin 18
+ioapic0 write pin 18 10000
+ioapic0 read pin 19
+ioapic0 write pin 19 10000
+ioapic0 read pin 20
+ioapic0 read pin 21
+ioapic0 write pin 21 10000
+ioapic0 read pin 22
+ioapic0 write pin 22 10000
+ioapic0 read pin 23
+ioapic0 write pin 23 10000
+map fec01100
+ioapic1 read register 1
+ioapic1 read pin 0
+ioapic1 read pin 1
+ioapic1 read pin 2
+ioapic1 read pin 3
+ioapic1 read pin 4
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 read pin 7
+ioapic1 read pin 8
+ioapic1 read pin 9
+ioapic1 read pin 10
+ioapic1 read pin 11
+ioapic1 read pin 12
+ioapic1 read pin 13
+ioapic1 read pin 14
+ioapic1 read pin 15
+ioapic1 read pin 16
+ioapic1 read pin 17
+ioapic1 read pin 18
+ioapic1 read pin 19
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 read pin 22
+ioapic1 read pin 23
+ioapic1 read pin 24
+ioapic1 read pin 25
+ioapic1 read pin 26
+ioapic1 read pin 27
+ioapic1 read pin 28
+ioapic1 read pin 29
+ioapic1 read pin 30
+ioapic1 read pin 31
+ioapic1 read pin 32
+ioapic1 read pin 33
+ioapic1 read pin 34
+ioapic1 read pin 35
+ioapic1 read pin 36
+ioapic1 read pin 37
+ioapic1 read pin 38
+ioapic1 read pin 39
+ioapic1 read pin 40
+ioapic1 read pin 41
+ioapic1 read pin 42
+ioapic1 read pin 43
+ioapic1 read pin 44
+ioapic1 read pin 45
+ioapic1 read pin 46
+ioapic1 read pin 47
+ioapic1 read pin 48
+ioapic1 read pin 49
+ioapic1 read pin 50
+ioapic1 read pin 51
+ioapic1 read pin 52
+ioapic1 read pin 53
+ioapic1 read pin 54
+ioapic1 read pin 55
+ioapic1 read pin 56
+ioapic1 read pin 57
+ioapic1 read pin 58
+ioapic1 read pin 59
+ioapic1 read pin 60
+ioapic1 read pin 61
+ioapic1 read pin 62
+ioapic1 read pin 63
+ioapic1 read pin 64
+ioapic1 read pin 65
+ioapic1 read pin 66
+ioapic1 read pin 67
+ioapic1 read pin 68
+ioapic1 read pin 69
+ioapic1 read pin 70
+ioapic1 read pin 71
+ioapic1 read pin 72
+ioapic1 read pin 73
+ioapic1 read pin 74
+ioapic1 read pin 75
+ioapic1 read pin 76
+ioapic1 read pin 77
+ioapic1 read pin 78
+ioapic1 read pin 79
+ioapic1 read pin 80
+ioapic1 read pin 81
+ioapic1 read pin 82
+ioapic1 read pin 83
+ioapic1 read pin 84
+ioapic1 read pin 85
+ioapic1 read pin 86
+ioapic1 read pin 87
+ioapic1 read pin 88
+ioapic1 read pin 89
+ioapic1 read pin 90
+ioapic1 read pin 91
+ioapic1 read pin 92
+ioapic1 read pin 93
+ioapic1 read pin 94
+ioapic1 read pin 95
+ioapic1 read pin 96
+ioapic1 read pin 97
+ioapic1 read pin 98
+ioapic1 read pin 99
+ioapic1 read pin 100
+ioapic1 read pin 101
+ioapic1 read pin 102
+ioapic1 read pin 103
+ioapic1 read pin 104
+ioapic1 read pin 105
+ioapic1 read pin 106
+ioapic1 read pin 107
+ioapic1 read pin 108
+ioapic1 read pin 109
+ioapic1 read pin 110
+ioapic1 read pin 111
+ioapic1 read pin 112
+ioapic1 read pin 113
+ioapic1 read pin 114
+ioapic1 read pin 115
+ioapic1 read pin 116
+ioapic1 read pin 117
+ioapic1 read pin 118
+ioapic1 read pin 119
+ioapic1 read pin 0
+ioapic1 write pin 0 10000
+ioapic1 read pin 1
+ioapic1 write pin 1 10000
+ioapic1 read pin 2
+ioapic1 write pin 2 10000
+ioapic1 read pin 3
+ioapic1 write pin 3 10033
+ioapic1 read pin 3
+ioapic1 write pin 3 10000
+ioapic1 read pin 4
+ioapic1 write pin 4 10000
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 write pin 6 10000
+ioapic1 read pin 7
+ioapic1 write pin 7 10000
+ioapic1 read pin 8
+ioapic1 write pin 8 10000
+ioapic1 read pin 9
+ioapic1 write pin 9 14039
+ioapic1 read pin 9
+ioapic1 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic1 write pin 9 10000
+ioapic1 read pin 10
+ioapic1 write pin 10 1c03a
+ioapic1 read pin 10
+local read 30
+local write b0 0
+ioapic1 write pin 10 10000
+ioapic1 read pin 11
+ioapic1 write pin 11 10000
+ioapic1 read pin 12
+ioapic1 write pin 12 10000
+ioapic1 read pin 13
+ioapic1 write pin 13 10000
+ioapic1 read pin 14
+ioapic1 write pin 14 10000
+ioapic1 read pin 15
+ioapic1 write pin 15 10000
+ioapic1 read pin 16
+ioapic1 write pin 16 10000
+ioapic1 read pin 17
+ioapic1 write pin 17 10000
+ioapic1 read pin 18
+ioapic1 write pin 18 10000
+ioapic1 read pin 19
+ioapic1 write pin 19 10000
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 write pin 21 10000
+ioapic1 read pin 22
+ioapic1 write pin 22 10000
+ioapic1 read pin 23
+ioapic1 write pin 23 10000
+ioapic1 read pin 24
+ioapic1 write pin 24 10000
+ioapic1 read pin 25
+ioapic1 write pin 25 10000
+ioapic1 read pin 26
+ioapic1 write pin 26 10000
+ioapic1 read pin 27
+ioapic1 write pin 27 10000
+ioapic1 read pin 28
+ioapic1 write pin 28 10000
+ioapic1 read pin 29
+ioapic1 write pin 29 10000
+ioapic1 read pin 30
+ioapic1 write pin 30 10000
+ioapic1 read pin 31
+ioapic1 write pin 31 10000
+ioapic1 read pin 32
+ioapic1 write pin 32 10000
+ioapic1 read pin 33
+ioapic1 write pin 33 10000
+ioapic1 read pin 34
+ioapic1 write pin 34 10000
+ioapic1 read pin 35
+ioapic1 write pin 35 10000
+ioapic1 read pin 36
+ioapic1 write pin 36 10000
+ioapic1 read pin 37
+ioapic1 write pin 37 10000
+ioapic1 read pin 38
+ioapic1 write pin 38 10000
+ioapic1 read pin 39
+ioapic1 write pin 39 10000
+ioapic1 read pin 40
+ioapic1 write pin 40 10000
+ioapic1 read pin 41
+ioapic1 write pin 41 10000
+ioapic1 read pin 42
+ioapic1 write pin 42 10000
+ioapic1 read pin 43
+ioapic1 write pin 43 10000
+ioapic1 read pin 44
+ioapic1 write pin 44 10000
+ioapic1 read pin 45
+ioapic1 write pin 45 10000
+ioapic1 read pin 46
+ioapic1 write pin 46 10000
+ioapic1 read pin 47
+ioapic1 write pin 47 10000
+ioapic1 read pin 48
+ioapic1 write pin 48 10000
+ioapic1 read pin 49
+ioapic1 write pin 49 10000
+ioapic1 read pin 50
+ioapic1 write pin 50 10000
+ioapic1 read pin 51
+ioapic1 write pin 51 10000
+ioapic1 read pin 52
+ioapic1 write pin 52 10000
+ioapic1 read pin 53
+ioapic1 write pin 53 10000
+ioapic1 read pin 54
+ioapic1 write pin 54 10000
+ioapic1 read pin 55
+ioapic1 write pin 55 10000
+ioapic1 read pin 56
+ioapic1 write pin 56 10000
+ioapic1 read pin 57
+ioapic1 write pin 57 10000
+ioapic1 read pin 58
+ioapic1 write pin 58 10000
+ioapic1 read pin 59
+ioapic1 write pin 59 10000
+ioapic1 read pin 60
+ioapic1 write pin 60 10000
+ioapic1 read pin 61
+ioapic1 write pin 61 10000
+ioapic1 read pin 62
+ioapic1 write pin 62 10000
+ioapic1 read pin 63
+ioapic1 write pin 63 10000
+ioapic1 read pin 64
+ioapic1 write pin 64 10000
+ioapic1 read pin 65
+ioapic1 write pin 65 10000
+ioapic1 read pin 66
+ioapic1 write pin 66 10000
+ioapic1 read pin 67
+ioapic1 write pin 67 10000
+ioapic1 read pin 68
+ioapic1 write pin 68 10000
+ioapic1 read pin 69
+ioapic1 write pin 69 10000
+ioapic1 read pin 70
+ioapic1 write pin 70 10000
+ioapic1 read pin 71
+ioapic1 write pin 71 10000
+ioapic1 read pin 72
+ioapic1 write pin 72 10000
+ioapic1 read pin 73
+ioapic1 write pin 73 10000
+ioapic1 read pin 74
+ioapic1 write pin 74 10000
+ioapic1 read pin 75
+ioapic1 write pin 75 10000
+ioapic1 read pin 76
+ioapic1 write pin 76 10000
+ioapic1 read pin 77
+ioapic1 write pin 77 10000
+ioapic1 read pin 78
+ioapic1 write pin 78 10000
+ioapic1 read pin 79
+ioapic1 write pin 79 10000
+ioapic1 read pin 80
+ioapic1 write pin 80 10000
+ioapic1 read pin 81
+ioapic1 write pin 81 10000
+ioapic1 read pin 82
+ioapic1 write pin 82 10000
+ioapic1 read pin 83
+ioapic1 write pin 83 10000
+ioapic1 read pin 84
+ioapic1 write pin 84 10000
+ioapic1 read pin 85
+ioapic1 write pin 85 10000
+ioapic1 read pin 86
+ioapic1 write pin 86 10000
+ioapic1 read pin 87
+ioapic1 write pin 87 10000
+ioapic1 read pin 88
+ioapic1 write pin 88 10000
+ioapic1 read pin 89
+ioapic1 write pin 89 10000
+ioapic1 read pin 90
+ioapic1 write pin 90 10000
+ioapic1 read pin 91
+ioapic1 write pin 91 10000
+ioapic1 read pin 92
+ioapic1 write pin 92 10000
+ioapic1 read pin 93
+ioapic1 write pin 93 10000
+ioapic1 read pin 94
+ioapic1 write pin 94 10000
+ioapic1 read pin 95
+ioapic1 write pin 95 10000
+ioapic1 read pin 96
+ioapic1 write pin 96 10000
+ioapic1 read pin 97
+ioapic1 write pin 97 10000
+ioapic1 read pin 98
+ioapic1 write pin 98 10000
+ioapic1 read pin 99
+ioapic1 write pin 99 10000
+ioapic1 read pin 100
+ioapic1 write pin 100 10000
+ioapic1 read pin 101
+ioapic1 write pin 101 10000
+ioapic1 read pin 102
+ioapic1 write pin 102 10000
+ioapic1 read pin 103
+ioapic1 write pin 103 10000
+ioapic1 read pin 104
+ioapic1 write pin 104 10000
+ioapic1 read pin 105
+ioapic1 write pin 105 10000
+ioapic1 read pin 106
+ioapic1 write pin 106 10000
+ioapic1 read pin 107
+ioapic1 write pin 107 10000
+ioapic1 read pin 108
+ioapic1 write pin 108 10000
+ioapic1 read pin 109
+ioapic1 write pin 109 10000
+ioapic1 read pin 110
+ioapic1 write pin 110 10000
+ioapic1 read pin 111
+ioapic1 write pin 111 10000
+ioapic1 read pin 112
+ioapic1 write pin 112 10000
+ioapic1 read pin 113
+ioapic1 write pin 113 10000
+ioapic1 read pin 114
+ioapic1 write pin 114 10000
+ioapic1 read pin 115
+ioapic1 write pin 115 10000
+ioapic1 read pin 116
+ioapic1 write pin 116 10000
+ioapic1 read pin 117
+ioapic1 write pin 117 10000
+ioapic1 read pin 118
+ioapic1 write pin 118 10000
+ioapic1 read pin 119
+ioapic1 write pin 119 10000
+interrupts on
+local read 30
+local write b0 0
+== two I/O APICs, the first can't be mapped
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 3000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec00000
+map fec01100
+ioapic1 read register 1
+ioapic1 read pin 0
+ioapic1 read pin 1
+ioapic1 read pin 2
+ioapic1 read pin 3
+ioapic1 read pin 4
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 read pin 7
+ioapic1 read pin 8
+ioapic1 read pin 9
+ioapic1 read pin 10
+ioapic1 read pin 11
+ioapic1 read pin 12
+ioapic1 read pin 13
+ioapic1 read pin 14
+ioapic1 read pin 15
+ioapic1 read pin 16
+ioapic1 read pin 17
+ioapic1 read pin 18
+ioapic1 read pin 19
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 read pin 22
+ioapic1 read pin 23
+ioapic1 read pin 0
+ioapic1 write pin 0 10000
+ioapic1 read pin 1
+ioapic1 write pin 1 10000
+ioapic1 read pin 2
+ioapic1 write pin 2 10000
+ioapic1 read pin 3
+ioapic1 write pin 3 10033
+ioapic1 read pin 3
+ioapic1 write pin 3 10000
+ioapic1 read pin 4
+ioapic1 write pin 4 10000
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 write pin 6 10000
+ioapic1 read pin 7
+ioapic1 write pin 7 10000
+ioapic1 read pin 8
+ioapic1 write pin 8 10000
+ioapic1 read pin 9
+ioapic1 write pin 9 14039
+ioapic1 read pin 9
+ioapic1 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic1 write pin 9 10000
+ioapic1 read pin 10
+ioapic1 write pin 10 1c03a
+ioapic1 read pin 10
+local read 30
+local write b0 0
+ioapic1 write pin 10 10000
+ioapic1 read pin 11
+ioapic1 write pin 11 10000
+ioapic1 read pin 12
+ioapic1 write pin 12 10000
+ioapic1 read pin 13
+ioapic1 write pin 13 10000
+ioapic1 read pin 14
+ioapic1 write pin 14 10000
+ioapic1 read pin 15
+ioapic1 write pin 15 10000
+ioapic1 read pin 16
+ioapic1 write pin 16 10000
+ioapic1 read pin 17
+ioapic1 write pin 17 10000
+ioapic1 read pin 18
+ioapic1 write pin 18 10000
+ioapic1 read pin 19
+ioapic1 write pin 19 10000
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 write pin 21 10000
+ioapic1 read pin 22
+ioapic1 write pin 22 10000
+ioapic1 read pin 23
+ioapic1 write pin 23 10000
+interrupts on
+local read 30
+local write b0 0
+== two I/O APICs and an old local APIC
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 3000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 30
+local write b0 0
+local read 110
+local read 30
+local write b0 0
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec00000
+ioapic0 read register 1
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 1
+ioapic0 write pin 1 10000
+ioapic0 read pin 2
+ioapic0 write pin 2 10000
+ioapic0 read pin 3
+ioapic0 write pin 3 10033
+ioapic0 read pin 3
+ioapic0 write pin 3 10000
+ioapic0 read pin 4
+ioapic0 write pin 4 10000
+ioapic0 read pin 5
+penalty 5
+ioapic0 read pin 6
+ioapic0 write pin 6 10000
+ioapic0 read pin 7
+ioapic0 write pin 7 10000
+ioapic0 read pin 8
+ioapic0 write pin 8 10000
+ioapic0 read pin 9
+ioapic0 write pin 9 14039
+ioapic0 read pin 9
+ioapic0 write pin 9 1c039
+local read 30
+ioapic0 clear remote IRR of pin 9
+local write b0 0
+ioapic0 write pin 9 10000
+ioapic0 read pin 10
+ioapic0 write pin 10 1c03a
+ioapic0 read pin 10
+local read 30
+ioapic0 clear remote IRR of pin 10
+local write b0 0
+ioapic0 write pin 10 10000
+ioapic0 read pin 11
+ioapic0 write pin 11 10000
+ioapic0 read pin 12
+ioapic0 write pin 12 10000
+ioapic0 read pin 13
+ioapic0 write pin 13 10000
+ioapic0 read pin 14
+ioapic0 write pin 14 10000
+ioapic0 read pin 15
+ioapic0 write pin 15 10000
+ioapic0 read pin 16
+ioapic0 write pin 16 10000
+ioapic0 read pin 17
+ioapic0 write pin 17 10000
+ioapic0 read pin 18
+ioapic0 write pin 18 10000
+ioapic0 read pin 19
+ioapic0 write pin 19 10000
+ioapic0 read pin 20
+ioapic0 read pin 21
+ioapic0 write pin 21 10000
+ioapic0 read pin 22
+ioapic0 write pin 22 10000
+ioapic0 read pin 23
+ioapic0 write pin 23 10000
+map fec01100
+ioapic1 read register 1
+ioapic1 read pin 0
+ioapic1 read pin 1
+ioapic1 read pin 2
+ioapic1 read pin 3
+ioapic1 read pin 4
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 read pin 7
+ioapic1 read pin 8
+ioapic1 read pin 9
+ioapic1 read pin 10
+ioapic1 read pin 11
+ioapic1 read pin 12
+ioapic1 read pin 13
+ioapic1 read pin 14
+ioapic1 read pin 15
+ioapic1 read pin 16
+ioapic1 read pin 17
+ioapic1 read pin 18
+ioapic1 read pin 19
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 read pin 22
+ioapic1 read pin 23
+ioapic1 read pin 0
+ioapic1 write pin 0 10000
+ioapic1 read pin 1
+ioapic1 write pin 1 10000
+ioapic1 read pin 2
+ioapic1 write pin 2 10000
+ioapic1 read pin 3
+ioapic1 write pin 3 10033
+ioapic1 read pin 3
+ioapic1 write pin 3 10000
+ioapic1 read pin 4
+ioapic1 write pin 4 10000
+ioapic1 read pin 5
+ioapic1 read pin 6
+ioapic1 write pin 6 10000
+ioapic1 read pin 7
+ioapic1 write pin 7 10000
+ioapic1 read pin 8
+ioapic1 write pin 8 10000
+ioapic1 read pin 9
+ioapic1 write pin 9 14039
+ioapic1 read pin 9
+ioapic1 write pin 9 1c039
+local read 30
+ioapic1 clear remote IRR of pin 9
+local write b0 0
+ioapic1 write pin 9 10000
+ioapic1 read pin 10
+ioapic1 write pin 10 1c03a
+ioapic1 read pin 10
+local read 30
+ioapic1 clear remote IRR of pin 10
+local write b0 0
+ioapic1 write pin 10 10000
+ioapic1 read pin 11
+ioapic1 write pin 11 10000
+ioapic1 read pin 12
+ioapic1 write pin 12 10000
+ioapic1 read pin 13
+ioapic1 write pin 13 10000
+ioapic1 read pin 14
+ioapic1 write pin 14 10000
+ioapic1 read pin 15
+ioapic1 write pin 15 10000
+ioapic1 read pin 16
+ioapic1 write pin 16 10000
+ioapic1 read pin 17
+ioapic1 write pin 17 10000
+ioapic1 read pin 18
+ioapic1 write pin 18 10000
+ioapic1 read pin 19
+ioapic1 write pin 19 10000
+ioapic1 read pin 20
+ioapic1 read pin 21
+ioapic1 write pin 21 10000
+ioapic1 read pin 22
+ioapic1 write pin 22 10000
+ioapic1 read pin 23
+ioapic1 write pin 23 10000
+interrupts on
+local read 30
+local write b0 0
+== an I/O APIC at GSI 24 with the 8259
+port write 22 70
+port write 23 1
+map fee00900
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local write e0 ffffffff
+local write d0 3000000
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec01100
+ioapic0 read register 1
+ioapic0 read pin 0
+penalty 24
+ioapic0 read pin 0
+ioapic0 read pin 1
+ioapic0 write pin 1 10000
+ioapic0 read pin 2
+ioapic0 write pin 2 10000
+ioapic0 read pin 3
+ioapic0 write pin 3 10033
+ioapic0 read pin 3
+ioapic0 write pin 3 10000
+ioapic0 read pin 4
+ioapic0 write pin 4 10000
+ioapic0 read pin 5
+ioapic0 read pin 6
+ioapic0 write pin 6 10000
+ioapic0 read pin 7
+ioapic0 write pin 7 10000
+ioapic0 read pin 8
+ioapic0 write pin 8 10000
+ioapic0 read pin 9
+ioapic0 write pin 9 14039
+ioapic0 read pin 9
+ioapic0 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic0 write pin 9 10000
+ioapic0 read pin 10
+ioapic0 write pin 10 1c03a
+ioapic0 read pin 10
+local read 30
+local write b0 0
+ioapic0 write pin 10 10000
+ioapic0 read pin 11
+ioapic0 write pin 11 10000
+ioapic0 read pin 12
+ioapic0 write pin 12 10000
+ioapic0 read pin 13
+ioapic0 write pin 13 10000
+ioapic0 read pin 14
+ioapic0 write pin 14 10000
+ioapic0 read pin 15
+ioapic0 write pin 15 10000
+ioapic0 read pin 16
+ioapic0 write pin 16 10000
+ioapic0 read pin 17
+ioapic0 write pin 17 10000
+ioapic0 read pin 18
+ioapic0 write pin 18 10000
+ioapic0 read pin 19
+ioapic0 write pin 19 10000
+ioapic0 read pin 20
+ioapic0 read pin 21
+ioapic0 write pin 21 10000
+ioapic0 read pin 22
+ioapic0 write pin 22 10000
+ioapic0 read pin 23
+ioapic0 write pin 23 10000
+interrupts on
+local read 30
+local write b0 0
+== x2APIC and one I/O APIC
+port write 22 70
+port write 23 1
+local read 20
+local read 30
+local write 380 0
+local write 370 10062
+local read 320
+local write 320 10000
+local read 350
+local write 350 10000
+local read 360
+local write 360 10000
+local read 340
+local write 340 10000
+local write 320 10000
+local write 350 10000
+local write 360 10000
+local write 370 10000
+local write 340 10000
+local write 280 0
+local read 280
+local write 340 400
+local read 80
+local write 80 0
+local read 170
+local read 160
+local read 150
+local read 140
+local read 130
+local read 120
+local read 110
+local read 100
+local read f0
+local write f0 163
+local write 350 8700
+local write 360 400
+local read 30
+local write 280 0
+local read 280
+local write 370 62
+local write 280 0
+local read 320
+local write 320 10061
+map fec00000
+ioapic0 read register 1
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 0
+penalty 0
+ioapic0 read pin 1
+ioapic0 write pin 1 10000
+ioapic0 read pin 2
+ioapic0 write pin 2 10000
+ioapic0 read pin 3
+ioapic0 write pin 3 10033
+ioapic0 read pin 3
+ioapic0 write pin 3 10000
+ioapic0 read pin 4
+ioapic0 write pin 4 10000
+ioapic0 read pin 5
+penalty 5
+ioapic0 read pin 6
+ioapic0 write pin 6 10000
+ioapic0 read pin 7
+ioapic0 write pin 7 10000
+ioapic0 read pin 8
+ioapic0 write pin 8 10000
+ioapic0 read pin 9
+ioapic0 write pin 9 14039
+ioapic0 read pin 9
+ioapic0 write pin 9 1c039
+local read 30
+local write b0 0
+ioapic0 write pin 9 10000
+ioapic0 read pin 10
+ioapic0 write pin 10 1c03a
+ioapic0 read pin 10
+local read 30
+local write b0 0
+ioapic0 write pin 10 10000
+ioapic0 read pin 11
+ioapic0 write pin 11 10000
+ioapic0 read pin 12
+ioapic0 write pin 12 10000
+ioapic0 read pin 13
+ioapic0 write pin 13 10000
+ioapic0 read pin 14
+ioapic0 write pin 14 10000
+ioapic0 read pin 15
+ioapic0 write pin 15 10000
+ioapic0 read pin 16
+ioapic0 write pin 16 10000
+ioapic0 read pin 17
+ioapic0 write pin 17 10000
+ioapic0 read pin 18
+ioapic0 write pin 18 10000
+ioapic0 read pin 19
+ioapic0 write pin 19 10000
+ioapic0 read pin 20
+ioapic0 read pin 21
+ioapic0 write pin 21 10000
+ioapic0 read pin 22
+ioapic0 write pin 22 10000
+ioapic0 read pin 23
+ioapic0 write pin 23 10000
+interrupts on
+local read 30
+local write b0 0

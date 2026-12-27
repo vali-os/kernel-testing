@@ -30,7 +30,7 @@ UNWIND = 'librt/libos/unwind.c'
 USB = 'librt/libusb/functions.c'
 SOURCES = (FILE, MOUNT, NET, PATH, PROCESS, LIBRARY, DEVICE, UNWIND, USB)
 RUNTIME = ('client_config.c', 'buffer_pool.c', 'stream_pool_registry.c', 'shared.c', 'hashtable.c',
-           'control.c', 'crc.c', 'stack.c')
+           'control.c', 'crc.c')
 PROTOCOLS = ('file', 'mount', 'net', 'process', 'device', 'storage', 'contracts/driver',
              'contracts/usbhost', 'contracts/usbhub', 'contracts/filesystem')
 CLIENTS = ('sys_file', 'sys_mount', 'sys_socket', 'sys_process', 'sys_library', 'ctt_driver', 'ctt_usbhost')

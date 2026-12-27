@@ -9,8 +9,8 @@
 // event is a counter and a condition variable.
 //
 // Two jobs are queued: the AML thread (namespace.c), which must be detached,
-// and the SCI job, which must stay on the main unit. Both need the stack of
-// the jobs that run ACPICA. Each runs on a host thread of its own, so the
+// and the SCI job, which must stay on the main unit. Both use the default job
+// stack (USCHED_DEFAULT_STACK_SIZE). Each runs on a host thread of its own, so the
 // AML thread runs at the same time as the test's main thread and the SCI
 // job, as a detached job does on Vali. The SCI job does too, which is more
 // than the main unit of deviced allows and so covers it.
@@ -223,7 +223,7 @@ __JobThread(void* argument)
 void
 usched_job_parameters_init(struct usched_job_parameters* params)
 {
-    params->stack_size = 4096 * 4;
+    params->stack_size = USCHED_DEFAULT_STACK_SIZE;
     params->detached = false;
     params->affinity_mask = NULL;
 }
@@ -235,13 +235,22 @@ usched_job_parameters_set_detached(struct usched_job_parameters* params, bool de
 }
 
 uuid_t
+usched_job_queue(usched_task_fn entry, void* argument)
+{
+    struct usched_job_parameters params;
+
+    usched_job_parameters_init(&params);
+    return usched_job_queue3(entry, argument, &params);
+}
+
+uuid_t
 usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job_parameters* params)
 {
     // The detached job is the AML thread, the other one the SCI job. Each is
     // queued once.
     struct __TestJob* job = params->detached ? &g_amlJob : &g_sciJob;
 
-    assert(params->stack_size == 64U * 1024U);
+    assert(params->stack_size == USCHED_DEFAULT_STACK_SIZE);
     assert(!job->Started);
     job->Entry = entry;
     job->Argument = argument;

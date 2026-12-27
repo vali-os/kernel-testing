@@ -38,6 +38,7 @@ static struct {
 static uuid_t               g_nextId;
 static uint8_t              g_deviceClass;
 static uint16_t             g_product;
+static enum USBSpeed        g_speed;
 static enum USBTransferCode g_configurationResult;
 
 // The removal steps, one letter and the device ID each: D is the detach and U the
@@ -146,7 +147,7 @@ __ReadPort(
     _Out_ USBPortDescriptor_t* descriptor)
 {
     CHECK(UsbCoreHubsGet(hubId) != NULL && driverId == (hubId == TEST_CONTROLLER ? TEST_HOST : TEST_HUBS));
-    *descriptor = (USBPortDescriptor_t) { .Speed = USBSPEED_FULL };
+    *descriptor = (USBPortDescriptor_t) { .Speed = g_speed };
     for (int i = 0; i < 16; i++) {
         if (g_plugs[i].HubId == hubId && g_plugs[i].Port == port) {
             g_plugs[i].Enabled |= reset;
@@ -170,7 +171,32 @@ UsbHubQueryPort(uuid_t driverId, uuid_t hubId, uint8_t port, USBPortDescriptor_t
     return OS_EOK;
 }
 
-oserr_t UsbHubDisablePort(uuid_t driverId, uuid_t hubId, uint8_t port) { return OS_EOK; }
+// The hub that cannot disable a port, and the calls. g_disableSteps is how much of
+// the removal was done at the last one.
+static uuid_t       g_failDisable;
+static unsigned int g_disables;
+static uuid_t       g_disabledHub;
+static uint8_t      g_disabledPort;
+static size_t       g_disableSteps;
+
+oserr_t
+UsbHubDisablePort(uuid_t driverId, uuid_t hubId, uint8_t port)
+{
+    CHECK(UsbCoreHubsGet(hubId) != NULL && driverId == (hubId == TEST_CONTROLLER ? TEST_HOST : TEST_HUBS));
+    g_disables++;
+    g_disabledHub = hubId;
+    g_disabledPort = port;
+    g_disableSteps = strlen(g_steps);
+    if (hubId == g_failDisable) {
+        return OS_ETIMEOUT;
+    }
+    for (int i = 0; i < 16; i++) {
+        if (g_plugs[i].HubId == hubId && g_plugs[i].Port == port) {
+            g_plugs[i].Enabled = false;
+        }
+    }
+    return OS_EOK;
+}
 
 enum USBTransferCode
 UsbExecutePacket(
@@ -191,7 +217,8 @@ UsbGetDeviceDescriptor(usb_device_context_t* context, usb_device_descriptor_t* d
     descriptor->Class = g_deviceClass;
     descriptor->ConfigurationCount = 1;
     descriptor->ProductId = g_product;
-    descriptor->MaxPacketSize = 64;
+    // At SuperSpeed the field is an exponent, 512 bytes.
+    descriptor->MaxPacketSize = g_speed >= USBSPEED_SUPER ? 9 : 64;
     return USBTRANSFERCODE_SUCCESS;
 }
 
@@ -337,6 +364,9 @@ __Start(void)
     memset(g_plugs, 0, sizeof(g_plugs));
     g_nextId = 100;
     g_product = 1;
+    g_speed = USBSPEED_FULL;
+    g_failDisable = UUID_INVALID;
+    g_disables = 0;
     g_configurationResult = USBTRANSFERCODE_SUCCESS;
     g_failDetach = g_failUnregister = UUID_INVALID;
     g_steps[0] = '\0';
@@ -430,6 +460,8 @@ __TestPull(void)
     __CheckTreeGone();
     CHECK(__CountReserved() == 1 && g_errors == 0 && g_warnings == 0);
     CHECK(UsbCoreHubsGet(TEST_CONTROLLER)->Ports[1]->Connected == 0);
+    // Nothing is left on the port that could answer.
+    CHECK(g_disables == 0);
 
     // A replugged hub is a new device, and its ports start empty. The addresses
     // are given out again.
@@ -460,7 +492,7 @@ __TestOtherPaths(void)
     __Start();
     __AddTree();
     UsbCorePortError(TEST_CONTROLLER, 1);
-    CHECK(strcmp(g_steps, TREE_REMOVED) == 0);
+    CHECK(strcmp(g_steps, TREE_REMOVED) == 0 && g_disables == 0);
     __CheckTreeGone();
     __End();
 
@@ -615,9 +647,164 @@ __TestLateMessages(void)
     puts("usbd subtree: late messages of a removed hub, a pending port and a hub without a controller passed");
 }
 
+// The class driver of a device ends while the device is plugged in.
+static void
+__TestDriverEnded(void)
+{
+    size_t     before = __sanitizer_get_current_allocated_bytes();
+    UsbPort_t* port;
+
+    // A device behind the inner hub. Everything else stays.
+    __Start();
+    __AddTree();
+    UsbCoreDriverEnded(103);
+    CHECK(strcmp(g_steps, "D103 U103 ") == 0 && __FindDevice(103) == NULL && g_hubs.element_count == 3);
+    CHECK(__CountReserved() == 5 && __FindDevice(102) != NULL);
+    port = UsbCoreHubsGet(102)->Ports[1];
+    CHECK(port->Device == NULL && port->Connected == 0 && port->Enabled == 0);
+
+    // The device is pulled later. Its port is empty already.
+    __Unplug(102, 1);
+    UsbCorePortEvent(102, 1);
+    CHECK(strcmp(g_steps, "D103 U103 ") == 0);
+
+    // A new device in the port is set up, with a new ID.
+    CHECK(__AddDevice(102, 1) == 106 && __CountReserved() == 6);
+
+    // A hub goes with the devices behind it, the deepest first.
+    g_steps[0] = '\0';
+    UsbCoreDriverEnded(100);
+    CHECK(strcmp(g_steps, "D101 U101 D106 U106 D102 U102 D104 U104 D100 U100 ") == 0);
+    __CheckTreeGone();
+    CHECK(UsbCoreHubsGet(TEST_CONTROLLER)->Ports[1]->Connected == 0);
+
+    // The same driver served the hub behind it. That device is gone with the first
+    // event. So is one that nobody knows, and one without an ID.
+    g_steps[0] = '\0';
+    g_debugs = 0;
+    UsbCoreDriverEnded(102);
+    UsbCoreDriverEnded(100);
+    UsbCoreDriverEnded(999);
+    CHECK(g_steps[0] == '\0' && g_debugs == 3 && g_hubs.element_count == 1);
+    UsbCoreDriverEnded(UUID_INVALID);
+    CHECK(g_steps[0] == '\0' && __FindDevice(105) != NULL);
+
+    // Neither does an event without an ID touch a device that has none yet.
+    __DeviceOn(TEST_CONTROLLER, 2)->DeviceId = UUID_INVALID;
+    g_disables = 0;
+    UsbCoreDriverEnded(UUID_INVALID);
+    CHECK(__DeviceOn(TEST_CONTROLLER, 2) != NULL && UsbCoreHubsGet(TEST_CONTROLLER)->Ports[2]->Connected == 1);
+    CHECK(g_steps[0] == '\0' && g_disables == 0 && __CountReserved() == 1);
+    __DeviceOn(TEST_CONTROLLER, 2)->DeviceId = 105;
+    CHECK(g_errors == 0 && g_warnings == 0);
+    __End();
+
+    // The event for the inner hub comes first.
+    __Start();
+    __AddTree();
+    UsbCoreDriverEnded(102);
+    CHECK(strcmp(g_steps, "D103 U103 D102 U102 ") == 0 && g_hubs.element_count == 2);
+    UsbCoreDriverEnded(100);
+    CHECK(strcmp(g_steps, "D103 U103 D102 U102 D101 U101 D104 U104 D100 U100 ") == 0);
+    __CheckTreeGone();
+    CHECK(g_errors == 0 && g_warnings == 0);
+    __End();
+
+    // Without the proof of the controller driver the address stays reserved.
+    __Start();
+    __AddTree();
+    g_failDetach = 105;
+    UsbCoreDriverEnded(105);
+    CHECK(strcmp(g_steps, "D105 U105 ") == 0 && __FindDevice(105) == NULL && __CountReserved() == 6);
+    g_failDetach = UUID_INVALID;
+    __End();
+    CHECK(__sanitizer_get_current_allocated_bytes() == before);
+    puts("usbd subtree: a device whose driver has ended leaves the bus once, a hub with the devices behind it passed");
+}
+
+// A device whose driver has ended keeps its address while it is plugged in, so its
+// port is disabled.
+static void
+__TestPortDisabled(void)
+{
+    struct UsbEnumerationRecovery* pending;
+    UsbPort_t*                     port;
+
+    // After the removal, on the hub the device is behind.
+    __Start();
+    __AddTree();
+    UsbCoreDriverEnded(103);
+    CHECK(g_disables == 1 && g_disabledHub == 102 && g_disabledPort == 1);
+    CHECK(g_disableSteps == strlen("D103 U103 "));
+
+    // The device is pulled and another one plugged in. The setup works as always.
+    __Unplug(102, 1);
+    UsbCorePortEvent(102, 1);
+    CHECK(__AddDevice(102, 1) == 106);
+    port = UsbCoreHubsGet(102)->Ports[1];
+    CHECK(port->Connected == 1 && port->Enabled == 1 && g_disables == 1);
+
+    // For a hub its own port is enough, after everything behind it is gone.
+    g_steps[0] = '\0';
+    UsbCoreDriverEnded(100);
+    CHECK(g_disables == 2 && g_disabledHub == TEST_CONTROLLER && g_disabledPort == 1);
+    CHECK(g_disableSteps == strlen(g_steps));
+
+    // An event for a device that is gone disables nothing.
+    UsbCoreDriverEnded(102);
+    CHECK(g_disables == 2 && g_warnings == 0 && g_errors == 0);
+
+    // A SuperSpeed port stays on.
+    g_speed = USBSPEED_SUPER;
+    CHECK(__AddDevice(TEST_CONTROLLER, 3) == 107);
+    UsbCoreDriverEnded(107);
+    CHECK(__FindDevice(107) == NULL && g_disables == 2 && g_warnings == 0);
+    __End();
+
+    // A port that cannot be disabled is kept, and no device is set up until it works.
+    __Start();
+    __AddTree();
+    pending = &UsbCoreControllerGet(TEST_CONTROLLER)->EnumerationRecovery;
+    g_failDisable = 102;
+    UsbCoreDriverEnded(103);
+    CHECK(g_disables == 1 && g_warnings == 1 && pending->Pending);
+    CHECK(pending->HubDeviceId == 102 && pending->HubDriverId == TEST_HUBS && pending->PortAddress == 1);
+    __Plug(TEST_CONTROLLER, 3);
+    UsbCorePortEvent(TEST_CONTROLLER, 3);
+    CHECK(__DeviceOn(TEST_CONTROLLER, 3) == NULL && g_disables == 2 && pending->Pending);
+
+    // A second port finds the record in use. The record keeps the first one.
+    g_failDisable = TEST_CONTROLLER;
+    g_warnings = 0;
+    UsbCoreDriverEnded(105);
+    CHECK(g_disables == 3 && g_warnings == 1 && __FindDevice(105) == NULL);
+    CHECK(pending->HubDeviceId == 102 && pending->PortAddress == 1);
+
+    // The first one works now.
+    g_failDisable = UUID_INVALID;
+    UsbCorePortEvent(TEST_CONTROLLER, 3);
+    CHECK(__DeviceOn(TEST_CONTROLLER, 3) != NULL && !pending->Pending && g_disables == 4);
+    CHECK(g_disabledHub == 102 && g_disabledPort == 1);
+    __End();
+
+    // The device is pulled while its port still waits. That is enough.
+    __Start();
+    __AddTree();
+    pending = &UsbCoreControllerGet(TEST_CONTROLLER)->EnumerationRecovery;
+    g_failDisable = 102;
+    UsbCoreDriverEnded(103);
+    __Unplug(102, 1);
+    CHECK(__AddDevice(102, 1) == 106 && !pending->Pending && g_disables == 1);
+    __End();
+    puts("usbd subtree: the port of a device whose driver has ended is disabled, not at SuperSpeed, and a port that "
+         "cannot be disabled blocks the next setup passed");
+}
+
 int
 main(void)
 {
+    __TestDriverEnded();
+    __TestPortDisabled();
     __TestPull();
     __TestOtherPaths();
     __TestFailures();

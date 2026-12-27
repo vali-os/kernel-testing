@@ -50,6 +50,9 @@ enum GlFault {
 
 extern enum GlFault g_glFault;
 
+/** What glGetString answers for GL_RENDERER. */
+extern const char* g_glRenderer;
+
 /** Forgets the state of the context before. */
 void
 GlStandinReset(void);

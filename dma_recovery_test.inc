@@ -20,6 +20,18 @@ static OSDmaStopTicket_t g_recoveryTicket;
 static unsigned int     g_cancelPasses;
 static unsigned int     g_cleanupChecks;
 
+// A stop that finds a cancel pass or a cleanup still running gets OS_EBUSY. The
+// service tries again, so neither the call nor the manager may log it as an error
+// or a warning.
+static void
+__CheckBusyStop(void)
+{
+    g_boundErrorHistory[0] = '\0';
+    g_boundWarningHistory[0] = '\0';
+    assert(ScDmaAttachmentCompleteStop(g_recoveryFixture->ManagerHandle, &g_recoveryTicket) == OS_EBUSY);
+    assert(g_boundErrorHistory[0] == '\0' && g_boundWarningHistory[0] == '\0');
+}
+
 static void
 __RequestAnotherCancelPass(void)
 {
@@ -31,7 +43,7 @@ __RequestAnotherCancelPass(void)
         // Several requests during one pass need only one repeat.
         DMARecoveryCancel(group);
         DMARecoveryCancel(group);
-        assert(DMAManagerCompleteStop(g_recoveryFixture->Manager, &g_recoveryTicket) == OS_EBUSY);
+        __CheckBusyStop();
         g_afterRevokeHook = __RequestAnotherCancelPass;
     }
 }
@@ -39,14 +51,14 @@ __RequestAnotherCancelPass(void)
 static void
 __CheckCleanupExclusion(void)
 {
-    bool stopped = false;
+    enum DMABindingStopState stopState = DMABindingStopNone;
 
     g_cleanupChecks++;
     // Manager and group locks are dropped.
     // A second stop pass or a driver release must return OS_EBUSY while the
     // first pass is still freeing device addresses.
-    assert(DMAManagerCompleteStop(g_recoveryFixture->Manager, &g_recoveryTicket) == OS_EBUSY);
-    assert(DMABindingBeginOperation(g_recoveryFixture->Context->Binding, true, &stopped) == OS_EBUSY);
+    __CheckBusyStop();
+    assert(DMABindingBeginOperation(g_recoveryFixture->Context->Binding, DMABindingOperationRelease, &stopState) == OS_EBUSY);
 }
 
 static void

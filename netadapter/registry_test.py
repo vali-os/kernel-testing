@@ -1,17 +1,22 @@
 """Exercise the real registry and session core with a deterministic IPC boundary.
 
 --mutation-check also builds each mutation of MUTATIONS from a private copy of
-its source, and fails if the tests still pass.
+its source, and fails if the tests still pass. It prints where each mutant failed.
+That line must belong to the rule that the mutation breaks.
 """
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "services/netd/adapters/registry"
+
+# The line of a failed assertion.
+FAILURE = re.compile(r"[\w-]+\.[ch]:\d+: .*")
 
 # Each mutation breaks one rule: its name, the source, the text to replace,
 # which must appear exactly once, and the new text.
@@ -116,7 +121,7 @@ MUTATIONS = (
      "        DEBUG(\"netadapter device=%u port=%u was removed: instance=%llu, its driver has no such device\",\n"
      "              entry->Device, entry->Port, (unsigned long long)entry->InstanceId);\n"
      "        entry->State = ADAPTER_ENTRY_REMOVING;\n"
-     "        NetworkAdapterRegistryClosePortLocked(entry);\n"),
+     "        NetworkAdapterRegistryClosePort(entry);\n"),
     ("log line does not say why the port was given up", "registry.c",
      "        __RemovePort(entry, \", its driver has no such device\");\n", "        __RemovePort(entry, \"\");\n"),
     ("port that port 0 lists is given up", "registry.c",
@@ -126,7 +131,7 @@ MUTATIONS = (
     ("a port that is due is not visited", "registry.c",
      "(1U << i)) || milliseconds >= g_dueAt[i]) {", "(1U << i))) {"),
     ("a port that changed is not visited", "registry.c",
-     "        if ((atomic_load(&g_changedPorts) & (1U << i)) || milliseconds >= g_dueAt[i]) {",
+     "        if ((g_changedPorts & (1U << i)) || milliseconds >= g_dueAt[i]) {",
      "        if (milliseconds >= g_dueAt[i]) {"),
     ("a port that nobody marks is not visited", "registry.c",
      "    if (deadline > now + NET_ADAPTER_VISIT_MILLISECONDS) {\n        deadline = now + NET_ADAPTER_VISIT_MILLISECONDS;\n    }\n",
@@ -134,24 +139,20 @@ MUTATIONS = (
     ("the visits are too far apart", "registry-private.h",
      "NET_ADAPTER_VISIT_MILLISECONDS 1000", "NET_ADAPTER_VISIT_MILLISECONDS 1001"),
     ("the mark of a port stays after its visit", "registry.c",
-     "    atomic_fetch_and(&g_changedPorts, ~(1U << slot));\n", ""),
+     "    g_changedPorts &= ~(1U << slot);\n", ""),
     ("the rest of the requests waits", "registry.c",
      "g_dueAt[slot] = hasMore ? 0 : __EntryDeadline(entry, now);", "(void)hasMore;\n    g_dueAt[slot] = __EntryDeadline(entry, now);"),
     ("the worker sleeps although a port changed", "registry.c",
-     "    if (atomic_load(&g_changedPorts) != 0) {\n        return 0;\n    }\n\n", ""),
+     "    if (g_changedPorts != 0) {\n        return 0;\n    }\n\n", ""),
     ("the first port keeps its turn", "registry.c",
      "    g_nextMessagePort = g_messagePort + 1;\n", "    g_nextMessagePort = 0;\n"),
     ("the turn goes past a port", "registry.c",
      "    g_nextMessagePort = g_messagePort + 1;\n", "    g_nextMessagePort = g_messagePort + 2;\n"),
     ("a message leaves its port without a mark", "registry.c",
-     "now / NSEC_PER_MSEC);\n    NetworkAdapterRegistryMarkPortLocked(entry);\n", "now / NSEC_PER_MSEC);\n"),
-    ("a message is read without the lock", "registry.c",
-     "    (void)NetworkAdapterRegistryLockScan();\n    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n"
-     "    NetworkAdapterRegistryMarkPortLocked(entry);\n    NetworkAdapterRegistryUnlock();\n",
-     "    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n"
-     "    NetworkAdapterRegistryMarkPortLocked(entry);\n"),
+     "now / NSEC_PER_MSEC);\n    NetworkAdapterRegistryMarkPort(entry);\n", "now / NSEC_PER_MSEC);\n"),
     ("reading a message is timed", "registry.c",
-     "    (void)NetworkAdapterRegistryLockScan();\n", "    (void)NetworkAdapterRegistryLockWorker(0);\n"),
+     "    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n",
+     "    (void)__MonotonicNanoseconds();\n    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);\n"),
     ("the session gets the time in nanoseconds", "registry.c",
      "    NetAdapterTransportReadMessage(entry, now / NSEC_PER_MSEC);", "    NetAdapterTransportReadMessage(entry, now);"),
     ("a run without a message reads one", "registry.c",
@@ -163,31 +164,59 @@ MUTATIONS = (
     ("a closed port is still asked for messages", "registry.c",
      "    g_sessionPorts &= ~(1U << (uint32_t)(entry - g_adapters));\n", ""),
     ("a new port is not marked", "registry.c",
-     "            };\n            NetworkAdapterRegistryMarkPortLocked(entry);\n", "            };\n"),
+     "            };\n            NetworkAdapterRegistryMarkPort(entry);\n", "            };\n"),
     ("a new driver of a port is not marked", "registry.c",
-     "        entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;\n    }\n    NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "        entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;\n    }\n    NetworkAdapterRegistryMarkPort(entry);\n",
      "        entry->State = ADAPTER_ENTRY_WAITING_FOR_DRIVER;\n    }\n"),
     ("a close is not marked", "registry.c",
-     "    NetAdapterClose(entry->Adapter);\n    NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "    NetAdapterClose(entry->Adapter);\n    NetworkAdapterRegistryMarkPort(entry);\n",
      "    NetAdapterClose(entry->Adapter);\n"),
     ("a submitted frame is not marked", "registry-calls.c",
-     "packet, length, cookie);\n        NetworkAdapterRegistryMarkPortLocked(entry);\n", "packet, length, cookie);\n"),
+     "packet, length, cookie);\n        NetworkAdapterRegistryMarkPort(entry);\n", "packet, length, cookie);\n"),
     ("a cancelled frame is not marked", "registry-calls.c",
-     "NetAdapterTxCancel(entry->Adapter, packet);\n        NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "NetAdapterTxCancel(entry->Adapter, packet);\n        NetworkAdapterRegistryMarkPort(entry);\n",
      "NetAdapterTxCancel(entry->Adapter, packet);\n"),
     ("a returned buffer is not marked", "registry-calls.c",
-     "            packet\n        );\n        NetworkAdapterRegistryMarkPortLocked(entry);\n", "            packet\n        );\n"),
+     "            packet\n        );\n        NetworkAdapterRegistryMarkPort(entry);\n", "            packet\n        );\n"),
     ("a counter request is not marked", "registry-calls.c",
-     "            NetworkAdapterRegistryMarkPortLocked(entry);\n", ""),
+     "            NetworkAdapterRegistryMarkPort(entry);\n", ""),
     ("a stop is not marked", "registry-calls.c",
-     "            status = OS_EOK;\n        }\n        NetworkAdapterRegistryMarkPortLocked(entry);\n",
+     "            status = OS_EOK;\n        }\n        NetworkAdapterRegistryMarkPort(entry);\n",
      "            status = OS_EOK;\n        }\n"),
-    ("each visit reads the clock at its start", "registry-lock.c",
-     "    if (lastReading != 0 && usched_mtx_trylock(&g_lock) == 0) {", "    if (false) {"),
+    ("each visit reads the clock", "registry.c",
+     "            visited = true;\n", "            visited = true;\n            (void)__MonotonicNanoseconds();\n"),
+    ("a pass without a visit reads the clock", "registry.c", "    if (!visited) {",
+     "    if (!visited && now == 0) {"),
+    ("the end of a pass is not measured", "registry.c",
+     "    return end > now ? end - now : 0;", "    return end > now ? 1 : 0;"),
+    ("a clock that cannot be read gives a time", "registry.c",
+     "    return end > now ? end - now : 0;", "    return end - now;"),
     ("a visit sends more requests than its budget", "transport.c",
      "i < NET_ADAPTER_REQUEST_BUDGET; ++i", "i < 2 * NET_ADAPTER_REQUEST_BUDGET; ++i"),
     ("the used budget is not reported", "transport.c",
      "        __HandleMessageRequest(entry, request);\n    }\n    return true;", "        __HandleMessageRequest(entry, request);\n    }\n    return false;"),
+    ("every failed send is a warning", "transport.c",
+     "        if (entry->SendState == ADAPTER_SEND_WORKING) {", "        if (true) {"),
+    ("a failed send is not logged", "transport.c",
+     "        if (entry->SendState == ADAPTER_SEND_WORKING) {", "        if (false) {"),
+    ("every send that works is logged", "transport.c",
+     "    if (entry->SendState == ADAPTER_SEND_FAILING) {", "    if (true) {"),
+    ("sends that work again are not logged", "transport.c",
+     "    if (entry->SendState == ADAPTER_SEND_FAILING) {", "    if (false) {"),
+    ("a second run of failed sends is not logged", "transport.c",
+     "        entry->SendState = ADAPTER_SEND_WORKING;\n", ""),
+    ("failed sends of an earlier run are counted", "transport.c",
+     "        entry->FailedSends = 0;\n", ""),
+    ("failed sends are not counted", "transport.c",
+     "        entry->FailedSends++;\n", ""),
+    ("two ports share the state of their sends", "transport.c",
+     "    __UpdateSendState(entry, request, result);\n",
+     "    static struct AdapterEntry shared;\n    shared.Device = entry->Device;\n    shared.Port = entry->Port;\n"
+     "    __UpdateSendState(&shared, request, result);\n"),
+    ("a new session keeps the failed sends of the last one", "registry.c",
+     "        .AttachAfter = entry->AttachAfter,\n",
+     "        .AttachAfter = entry->AttachAfter,\n        .SendState = entry->SendState,\n"
+     "        .FailedSends = entry->FailedSends,\n"),
     ("the reply waits for the next message", "transport.c",
      "    entry->Now = now;\n\n    // Bad or late", "    entry->Now = now;\n    __GetMessageResult(entry);\n    bool wait = true;\n    if (wait) {\n        (void)gracht_client_wait_message(entry->Client, NULL, 0);\n        return;\n    }\n\n    // Bad or late"),
     ("a broken connection keeps the session", "transport.c",
@@ -224,7 +253,7 @@ MUTATIONS = (
     ("registry takes a second event set", "registry.c",
      "        return OS_EEXISTS;\n", ""),
     ("registry takes a descriptor that is not valid", "registry.c",
-     "    if (eventSet < 0 || wake < 0) {", "    if (eventSet < 0) {"),
+     "    if (eventSet < 0) {", "    if (false) {"),
     ("client is not in the event set", "client.c",
      "        IOSET_ADD,\n        iod,\n", "        IOSET_ADD,\n        -1,\n"),
     ("driver message does not end the wait", "client.c",
@@ -281,9 +310,12 @@ def check_mutations(directory):
         (mutated / source).write_text(text.replace(before, after))
         test = {"client.c": "client_test", "transport.c": "transport_test"}.get(source, "registry_test")
         executable = build(directory, test, mutated)
-        if subprocess.run([str(executable)], capture_output=True).returncode == 0:
+        result = subprocess.run([str(executable)], capture_output=True, text=True, errors="replace")
+        if result.returncode == 0:
             sys.exit(f"mutation {name!r} was not caught by {test}")
-        print(f"mutation rejected: {name}", flush=True)
+        failure = FAILURE.search(result.stderr)
+        print(f"mutation rejected: {name} ({failure.group(0) if failure else f'exit code {result.returncode}'})",
+              flush=True)
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -300,8 +332,8 @@ with tempfile.TemporaryDirectory(prefix="net-registry-test-") as directory:
                     "--service", str(ROOT / "protocols/process.gr"),
                     "--out", directory, "--lang-c"], check=True)
     # Only readiness and logging are replaced. The log lines go to the capture of
-    # log_capture.c, which the tests read. Registry locking uses host C11
-    # mutexes; lifecycle allocation/destruction uses the production session core.
+    # log_capture.c, which the tests read. Sessions are created and destroyed by the
+    # production session core.
     (out / "io.h").write_text('int write(int, const void*, unsigned int);\nint read(int, void*, unsigned int);\nint close(int);\n')
     (out / "event.h").write_text('#define EVT_RESET_EVENT 0\nint eventd(int, int);\n')
     (out / "ioset.h").write_text('''#include <time.h>

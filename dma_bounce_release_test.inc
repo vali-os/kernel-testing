@@ -161,7 +161,7 @@ __TestBounceReleaseRetry(MSContextSecurity_t* service, MSContextSecurity_t* driv
     assert(g_failBounceUnmaps == 0 && g_addressReleaseCalls == addressReleases + 1);
     assert(g_unitReleaseCalls == unitReleases && !__PoolAllFree());
     assert(strstr(g_boundErrorHistory, "MemorySpaceUnmap bounce view") != NULL);
-    assert(strstr(g_boundErrorHistory, "SHMDeviceReleaseBounce mapping") != NULL);
+    assert(strstr(g_boundErrorHistory, "SHMDeviceBounceRelease mapping") != NULL);
     assert(mapping->AddressMapping == NULL && bounce->BounceMapping != 0 && bounce->SourceMapping == 0);
     assert(bounce->Units != NULL && bounce->Units[0].Owner != NULL);
     assert(mapping->Access.Buffer == g_buffer && mapping->Extents != NULL);

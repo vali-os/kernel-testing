@@ -1,20 +1,25 @@
-// Compile the generic AArch64 hook that creates the message controller of a
-// PCI function (kernel/arch/aarch64/acpi/its-pci.c) against the ITS register
+// Compile the generic AArch64 code that creates the message controller of a
+// PCI function (kernel/arch/aarch64/interrupts/gic/its/pci.c) against the ITS register
 // model (its_model.inc) and a real IORT catalogue. The IORT is written byte
 // by byte, as testing/smmu/discovery_test.c does, and parsed by the
-// production IORT reader, so the route the hook follows is the one firmware
+// production IORT reader, so the route the code follows is the one firmware
 // would describe. The MADT side is the list of units in its_model.inc.
 // The SMMU state is a stub of DMAIOMMUStartWait and ArchIommuResolvePci,
 // which answers what kernel/arch/aarch64/iommu/smmu/units.c answers for a started
 // unit, an unit that is listed but not started, and no SMMU at all. The
 // doorbell mapping of the function's DMA domain is the fake lookup of
-// its_model.inc. The doorbell page hook (ArchInterruptGetPciDoorbellPage) is
-// checked against the unit of every controller the other hook creates.
+// its_model.inc. The board code registers the two calls of the file
+// (InterruptPciMessageRegisterOperations), and the tests call them through the
+// registered table. GetDoorbellPage is checked against the unit of every
+// controller that CreateController creates.
 
 // The fake device pool of its_model.inc hands out host addresses as
 // physical addresses. An identity limit above every user address makes
 // Arm64RamKernelAddress return them unchanged.
 #define ARM64_BOOT_IDENTITY_LIMIT (1ULL << 47)
+
+// The board code registers the calls only in a build with ACPI.
+#define __OSCONFIG_ACPI_SUPPORT
 
 #include <assert.h>
 #include <stdarg.h>
@@ -68,6 +73,27 @@
 // stream IDs, and the SMMU maps stream IDs 0 to 0xFFF to DeviceIDs from
 // 0x2000.
 #define SMMU_DEVICE_BASE 0x2000U
+
+// The table that the board code registered at the last boot. The interrupt core
+// is a fake here, so it only keeps the table. A test makes it refuse the table
+// with g_registerOperationsStatus.
+static struct InterruptPciMessageOperations g_operations;
+static oserr_t                              g_registerOperationsStatus;
+static unsigned int                         g_registerOperationsCalls;
+
+oserr_t
+InterruptPciMessageRegisterOperations(
+    _In_ const struct InterruptPciMessageOperations* operations)
+{
+    // The units are up already, so an early call would find them.
+    assert(g_itsUnitCount == g_arm64Platform.Gic.ItsCount);
+    assert(operations->CreateController != NULL && operations->GetDoorbellPage != NULL);
+    g_registerOperationsCalls++;
+    if (g_registerOperationsStatus == OS_EOK) {
+        g_operations = *operations;
+    }
+    return g_registerOperationsStatus;
+}
 
 static uint8_t     g_table[4096];
 static size_t      g_length;
@@ -281,6 +307,9 @@ __Reset(void)
     g_iommuRouteStatus = OS_ENOENT;
     g_iommuWaited = 0;
     g_iommuRoutes = 0;
+    memset(&g_operations, 0, sizeof(g_operations));
+    g_registerOperationsStatus = OS_EOK;
+    g_registerOperationsCalls = 0;
 }
 
 // Bring up count units, with LPIs on when lpis is set, as the platform hook
@@ -296,7 +325,8 @@ __Boot(
     if (lpis) {
         __ModelLpisOn();
     }
-    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(0, 64) == OS_EOK);
+    assert(g_registerOperationsCalls == 1);
 }
 
 // The usual firmware: one root whose requester IDs go to the ITS group of
@@ -312,7 +342,7 @@ __DirectRoute(
     __IortRead();
 }
 
-// Call the hook as InterruptMessageControllerResolve does: thread context,
+// Create a controller as InterruptMessageControllerResolve does: thread context,
 // no lock held. Checks that the call leaves no lock held and changes idOut
 // only on success.
 static oserr_t
@@ -324,7 +354,7 @@ __Create(
     oserr_t status;
 
     g_iommuWaited = 0;
-    status = ArchInterruptCreatePciMessageController(SEGMENT, requesterId, &id);
+    status = g_operations.CreateController(SEGMENT, requesterId, &id);
     assert(g_lockDepth == 0 && !g_mutexHeld);
     assert(status == OS_EOK ? id != 0xdead : id == 0xdead);
     *idOut = id;
@@ -340,7 +370,7 @@ __Device(
     return g_controllers[id - 1].Backend.Context;
 }
 
-// Check that the doorbell page hook agrees with the controller hook: it names
+// Check that GetDoorbellPage agrees with CreateController: it names
 // the doorbell page of the unit the controller is on, or answers
 // OS_ENOTSUPPORTED with the page untouched when there is no unit (unit is
 // negative). It reads the IORT and the units only, so it never asks the
@@ -355,10 +385,10 @@ __CheckDoorbellPage(
     uint64_t     page = 0xdead;
 
     if (unit < 0) {
-        assert(ArchInterruptGetPciDoorbellPage(SEGMENT, requesterId, &page) == OS_ENOTSUPPORTED);
+        assert(g_operations.GetDoorbellPage(SEGMENT, requesterId, &page) == OS_ENOTSUPPORTED);
         assert(page == 0xdead);
     } else {
-        assert(ArchInterruptGetPciDoorbellPage(SEGMENT, requesterId, &page) == OS_EOK);
+        assert(g_operations.GetDoorbellPage(SEGMENT, requesterId, &page) == OS_EOK);
         assert(page == MODEL_ITS_BASE(unit) + 0x10000ULL && page == Arm64ItsDoorbellPage(&g_itsUnits[unit]));
     }
     assert(g_iommuRoutes == routes && g_doorbellLookups == lookups);
@@ -425,7 +455,7 @@ __TestRouteFound(void)
     assert(backend->Operations.AllocateOrdinal(backend->Context, 1, &resource) == OS_EOK);
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG, "GICv3 ITS device mapped") == 1);
     assert(resource.Message.Address == MODEL_ITS_BASE(0) + 0x10040ULL && g_doorbellLookups == 0);
-    puts("ITS PCI hook: route found, controller created, first event mapped passed");
+    puts("ITS PCI function: route found, controller created, first event mapped passed");
 }
 
 // No IORT, a requester ID that no mapping covers, and a route the lookup
@@ -458,7 +488,7 @@ __TestNoRoute(void)
     __CheckDoorbellPage(0x0200, 0);
 
     // The segment is part of the route.
-    assert(ArchInterruptCreatePciMessageController(SEGMENT + 1, REQUESTER_A, &id) == OS_ENOTSUPPORTED);
+    assert(g_operations.CreateController(SEGMENT + 1, REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0);
 
     // A route that ends in an ITS group without units is one the lookup
@@ -488,7 +518,7 @@ __TestNoRoute(void)
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
     assert(__LogCount(OSSYSLOGLEVEL_WARNING, "1:0110 has no usable ITS route, the IORT lookup failed: 4") == 1);
     __CheckDoorbellPage(REQUESTER_A, -1);
-    puts("ITS PCI hook: no IORT, no mapping, an unusable route and another segment answer OS_ENOTSUPPORTED passed");
+    puts("ITS PCI function: no IORT, no mapping, an unusable route and another segment answer OS_ENOTSUPPORTED passed");
 }
 
 // The first unit of the group failed its bring-up, so the second one is
@@ -510,7 +540,7 @@ __TestFirstUnitFailed(void)
     __CheckController(id, REQUESTER_A, REQUESTER_A, 1);
     __CheckDoorbellPage(REQUESTER_A, 1);
     assert(__LogCount(OSSYSLOGLEVEL_DEBUG, "its=1 device-id=272") == 1);
-    puts("ITS PCI hook: a failed unit and an unknown identifier are skipped passed");
+    puts("ITS PCI function: a failed unit and an unknown identifier are skipped passed");
 }
 
 // No unit of the group is ready: the only one failed, or LPIs are off and
@@ -536,7 +566,7 @@ __TestNoReadyUnit(void)
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && g_iommuRoutes == 0);
     __CheckDoorbellPage(REQUESTER_A, -1);
-    puts("ITS PCI hook: no ready unit answers OS_ENOTSUPPORTED passed");
+    puts("ITS PCI function: no ready unit answers OS_ENOTSUPPORTED passed");
 }
 
 // A function behind an SMMU. Its DeviceID is the one after the SMMU's
@@ -614,7 +644,7 @@ __TestBehindSmmu(void)
     assert(backend->Operations.AllocateOrdinal(backend->Context, 1, &resource) == OS_ENOENT);
     assert(g_doorbellLookups == 4 && resource.Message.Address == 0);
     assert(__LogCount(OSSYSLOGLEVEL_ERROR, "(segment 1 requester 0111) gets no message") == 1);
-    puts("ITS PCI hook: behind a started SMMU only a mapped doorbell gives a controller, at its device address passed");
+    puts("ITS PCI function: behind a started SMMU only a mapped doorbell gives a controller, at its device address passed");
 }
 
 // A DeviceID past the device table of the unit (65536 DeviceIDs on the
@@ -631,7 +661,7 @@ __TestDeviceIdPastTable(void)
     __IortRead();
     assert(__Create(REQUESTER_A, &id) == OS_ENOTSUPPORTED);
     assert(g_controllerCount == 0 && __LogCount(OSSYSLOGLEVEL_ERROR, "DeviceID 65808 is past the device table") == 1);
-    puts("ITS PCI hook: a DeviceID past the device table is refused passed");
+    puts("ITS PCI function: a DeviceID past the device table is refused passed");
 }
 
 // Two requester IDs that the IORT maps to one DeviceID (a single mapping)
@@ -668,12 +698,34 @@ __TestSharedDeviceId(void)
     g_denyHeap = 0;
     assert(g_controllerCount == 0 && g_itsUnits[0].Devices == NULL);
     assert(__Create(REQUESTER_A, &id) == OS_EOK);
-    puts("ITS PCI hook: a shared DeviceID and a second call answer OS_EEXISTS, faults keep their errors passed");
+    puts("ITS PCI function: a shared DeviceID and a second call answer OS_EEXISTS, faults keep their errors passed");
+}
+
+// The board code registers the calls also when the machine has no ITS, as they
+// answer OS_ENOTSUPPORTED by themselves then. A refused table does not stop the
+// boot, and is logged once.
+static void
+__TestRegistration(void)
+{
+    __Reset();
+    __Boot(0, 1);
+    assert(g_operations.CreateController != NULL && g_operations.GetDoorbellPage != NULL);
+    (void)ArmIortInitialize(NULL, OS_ENOENT);
+    __CheckDoorbellPage(REQUESTER_A, -1);
+    assert(__LogCount(OSSYSLOGLEVEL_WARNING, "PCI functions get no ITS controllers") == 0);
+
+    __Reset();
+    g_registerOperationsStatus = OS_EEXISTS;
+    __Boot(1, 1);
+    assert(g_itsUnits[0].State == Arm64ItsUnitReady && g_operations.CreateController == NULL);
+    assert(__LogCount(OSSYSLOGLEVEL_WARNING, "PCI functions get no ITS controllers") == 1);
+    puts("ITS PCI registration: with and without an ITS, a refused table does not stop the boot passed");
 }
 
 int
 main(void)
 {
+    __TestRegistration();
     __TestRouteFound();
     __TestNoRoute();
     __TestFirstUnitFailed();
@@ -682,6 +734,6 @@ main(void)
     __TestDeviceIdPastTable();
     __TestSharedDeviceId();
     __Reset();
-    puts("GICv3 ITS PCI function hook tests: PASS");
+    puts("GICv3 ITS PCI function tests: PASS");
     return 0;
 }

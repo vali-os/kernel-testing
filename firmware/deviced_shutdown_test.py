@@ -51,7 +51,8 @@ HELD_LEASE = "    if (dmaStatus != OS_EOK) {\n        return false;\n    }\n\n  
 GONE_STEP = (
     "    // Step 5. Clients may free the memory they shared with the driver once they\n"
     "    // get the event, so it needs proof that DMA has ended.\n"
-    "    if (__DmaHasEnded(device->Kind, dmaStatus, proof)) {\n"
+    "    dmaHasEnded = __DmaHasEnded(device->Kind, dmaStatus, proof);\n"
+    "    if (dmaHasEnded) {\n"
     "        __SendDeviceGone(device, deviceId);\n"
     "    }\n\n")
 
@@ -201,7 +202,8 @@ MUTATIONS = (
     ("skipped device logged as a failure", DRIVERS, "DISCOVER_SOURCE",
      "status != OS_ETIMEOUT && status != OS_EBUSY) {", "status != OS_ETIMEOUT) {"),
     # The device_update event of an ended driver (step 5).
-    ("clients not told", DEVICES, "DEVICES_SOURCE", GONE_STEP, ""),
+    ("clients not told", DEVICES, "DEVICES_SOURCE", GONE_STEP,
+     "    dmaHasEnded = __DmaHasEnded(device->Kind, dmaStatus, proof);\n\n"),
     ("clients told twice", DEVICES, "DEVICES_SOURCE", GONE_STEP, GONE_STEP + GONE_STEP),
     ("clients told before DriverLost", DEVICES, "DEVICES_SOURCE",
      LOST_STEP + GONE_STEP, GONE_STEP + LOST_STEP),
@@ -214,7 +216,7 @@ MUTATIONS = (
     ("clients told about a USB device", DEVICES, "DEVICES_SOURCE",
      "            return kind != DmDeviceDescriptionUsb;", "            return true;"),
     ("clients told about a device without a protocol", DEVICES, "DEVICES_SOURCE",
-     "    if (device->Protocols.head == NULL) {", "    if (0) {"),
+     "    if (device->Protocols.head == NULL && device->ClientNotice != DmClientNoticeDue) {", "    if (0) {"),
     ("clients told that the device is there", DEVICES, "DEVICES_SOURCE",
      "sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 0);",
      "sys_device_event_device_update_all(__crt_get_service_server(), deviceId, 1);"),

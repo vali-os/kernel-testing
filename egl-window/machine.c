@@ -127,7 +127,17 @@ __wrap_mesa_log(
     va_list arguments;
 
     if (level == MESA_LOG_WARN && strcmp(tag, "MESA-EGL") == 0) {
+        size_t length = strlen(&g_machine.EglWarning[0]);
+
         g_machine.EglWarnings++;
+        va_start(arguments, format);
+        vsnprintf(&g_machine.EglWarning[length], sizeof(g_machine.EglWarning) - length, format, arguments);
+        va_end(arguments);
+        length = strlen(&g_machine.EglWarning[0]);
+        if (length + 1U < sizeof(g_machine.EglWarning)) {
+            g_machine.EglWarning[length] = '\n';
+            g_machine.EglWarning[length + 1U] = '\0';
+        }
     }
     va_start(arguments, format);
     mesa_log_v(level, tag, format, arguments);
@@ -314,6 +324,7 @@ oserr_t __real_vali_display_apply_state(struct vali_display* display, uint32_t i
     enum vali_display_taken* taken);
 oserr_t __real_vali_display_present_rendered(struct vali_display* display, uint32_t image, uint64_t renderPoint,
     uint64_t deadline);
+oserr_t __real_vali_display_present(struct vali_display* display, uint32_t image, uint64_t deadline);
 oserr_t __real_vali_display_release_image(struct vali_display* display, uint32_t image, uint64_t deadline);
 oserr_t __real_vali_display_close(struct vali_display* display, uint64_t deadline);
 
@@ -381,6 +392,22 @@ __wrap_vali_display_attach_render_source(
     status = __real_vali_display_attach_render_source(display, image, graphicsDevice, deadline);
     g_displayMesa.OnReceive = NULL;
     return status;
+}
+
+const uint32_t*
+MachinePixels(
+    _In_ const struct DisplayTestStorage* storage)
+{
+    uint32_t i;
+
+    for (i = 0; i < DISPLAY_OS_HOST_ATTACHMENTS; i++) {
+        const struct DisplayOsHostAttachment* attachment = &g_displayOsHost.Attachments[i];
+
+        if (attachment->State == DisplayOsHostAttachmentMapped && attachment->Storage == storage) {
+            return (const uint32_t*)attachment->Bytes;
+        }
+    }
+    return NULL;
 }
 
 /** Looks at the picture of a list as the scaler would: every byte of the rows. */
@@ -469,6 +496,16 @@ __wrap_vali_display_present_rendered(
         MachineRefresh(g_machine.StallRefreshes);
     }
     return status;
+}
+
+oserr_t
+__wrap_vali_display_present(
+    _In_ struct vali_display* display,
+    _In_ uint32_t             image,
+    _In_ uint64_t             deadline)
+{
+    __TraceCall(MachineTracePlainPresent);
+    return __real_vali_display_present(display, image, deadline);
 }
 
 oserr_t
@@ -591,9 +628,11 @@ MachineSendReleases(void)
 /////////////////////////////////////////////////////////////////////////////
 // Start, stop and questions.
 
-void
-MachineStart(
-    _In_ const char* suite)
+/** The start of a machine, up to the fixture. The two kinds of display differ in the start of that. */
+static void
+__Start(
+    _In_ const char* suite,
+    _In_ void        (*start)(struct DisplayTestFixture*, const char*, const struct DisplayDeviceInfo*))
 {
     struct DisplayDeviceInfo info = DisplayTestDeviceInfo();
 
@@ -602,11 +641,25 @@ MachineStart(
     g_machine.Clock = __CLOCK_START_NS;
     g_machine.CloseAnswer = OS_EBUSY;
     info.MaxImagesPerSession = VALI_DISPLAY_IMAGES;
-    DisplayTestStartWith(&g_machine.Fixture, suite, &info);
+    start(&g_machine.Fixture, suite, &info);
     g_machine.Fixture.Backend.PendingRule = DisplayTestPendingRefused;
     g_machine.Fixture.Backend.Modes[0][0].Width = MACHINE_WIDTH;
     g_machine.Fixture.Backend.Modes[0][0].Height = MACHINE_HEIGHT;
     DisplayOsHostStart(&g_machine.Fixture);
+}
+
+void
+MachineStart(
+    _In_ const char* suite)
+{
+    __Start(suite, DisplayTestStartWith);
+}
+
+void
+MachineStartCopying(
+    _In_ const char* suite)
+{
+    __Start(suite, DisplayTestStartCopying);
 }
 
 void

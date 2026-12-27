@@ -39,6 +39,9 @@ oserr_t __TrackedAcquireGlobalHandle(uuid_t, HandleType_t, void**);
 #include MEMORY_SPACE_CONTEXT_SOURCE
 #undef MemorySpaceGetSecurityContext
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
+#include "../kernel/memory/shm/backing.c"
+#include "../kernel/memory/shm/ipc.c"
+#include "../kernel/memory/shm/mapping.c"
 #include "../kernel/memory/shm/shm.c"
 #undef __MODULE
 #define THREAD_GET(id) ((Thread_t*)LookupHandle(id, HandleTypeThread))

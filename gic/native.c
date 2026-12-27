@@ -15,6 +15,7 @@
 #include <machine.h>
 #include <arm64/cpu.h>
 #include <arm64/gic-ids.h>
+#include <arm64/interrupts.h>
 #include <arm64/memory.h>
 #include <arm64/platform.h>
 #include "../../kernel/arch/aarch64/interrupts/gic/registers-v2.h"
@@ -78,7 +79,6 @@ Arm64GicSelfTest(void)
 {
     InterruptDescriptor_t descriptor = {0};
     InterruptControllerResource_t spi = {0};
-    SystemInterrupt_t* interrupt;
     uintptr_t distributor;
     irqstate_t previous;
     uuid_t ipiId;
@@ -95,10 +95,7 @@ Arm64GicSelfTest(void)
     descriptor.ResourceTable.Handler = __Ipi;
     ipiId = InterruptRegister(&descriptor, INTERRUPT_KERNEL | INTERRUPT_SOFT | INTERRUPT_EXCLUSIVE);
     assert(ipiId != UUID_INVALID);
-    interrupt = InterruptGet(ipiId);
-    assert(interrupt != NULL);
-    ipiLine = interrupt->Routing.TableIndex;
-    InterruptPut(interrupt);
+    ipiLine = LOWORD(ipiId);
 
     descriptor.Line = TEST_SPI;
     descriptor.ResourceTable.Handler = __Spi;
@@ -120,7 +117,7 @@ Arm64GicSelfTest(void)
             assert(__atomic_load_n(&g_ipis[cpu], __ATOMIC_ACQUIRE) == round);
         }
 
-        assert(InterruptConfigure(&spi, 0) == OS_EOK);
+        assert(Arm64GicConfigureLine(&spi, 0) == OS_EOK);
         *(volatile uint32_t*)(distributor + ARM64_GICD_ISPENDR + (TEST_SPI / 32) * 4) = 1U << (TEST_SPI % 32);
         __asm__ volatile("dsb sy" ::: "memory");
         deadline = __Counter() + frequency / 1000;
@@ -128,7 +125,7 @@ Arm64GicSelfTest(void)
             __asm__ volatile("yield" ::: "memory");
         }
         assert(__atomic_load_n(&g_spis, __ATOMIC_ACQUIRE) == round - 1);
-        assert(InterruptConfigure(&spi, 1) == OS_EOK);
+        assert(Arm64GicConfigureLine(&spi, 1) == OS_EOK);
         __WaitCount(&g_spis, round);
         assert(__atomic_load_n(&g_spis, __ATOMIC_ACQUIRE) == round);
 

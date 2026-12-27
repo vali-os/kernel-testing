@@ -1,6 +1,6 @@
 """Build an SD test program and a test image that starts it.
 
-Nine test programs can go into an image, chosen with --program:
+Eleven test programs can go into an image, chosen with --program:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -30,6 +30,14 @@ Nine test programs can go into an image, chosen with --program:
   HDMI0 through Mesa's EGL. testing/gleswindow_build.py links it, and
   --prebuilt names the result, as for glesreadback. It needs Mesa DLLs with
   the EGL platform vali. Its README describes the picture and the lines.
+- glescompose: the GLES compose test in testing/target/glescompose, for a
+  Raspberry Pi build. It draws scenes like those of a compositor with the
+  canvas of the Vioarr server and measures the frames and the uploads.
+  testing/glescompose_build.py links it, and --prebuilt names the result, as
+  for gleswindow. Its README explains the numbers.
+- inputtest: the input board test in testing/target/inputtest. For 60 seconds
+  it logs every event of the keyboard and the mouse, and then what it saw. It
+  takes no arguments. Its README says what the person at the board does.
 - hvsprobe: the read-only board check of the display hardware in
   testing/target/hvsprobe, for a Raspberry Pi build. It is a driver module,
   not a service: it goes into the ramdisk's modules directory, and deviced
@@ -43,7 +51,8 @@ Nine test programs can go into an image, chosen with --program:
   testing/target/displaytest, for a Raspberry Pi build. It shows a red image
   on HDMI0 and flips to a second image. --arguments picks what the second
   image holds: "color-bars" (the default, also for no arguments), painted by
-  the CPU, or "gpu-present", a square the V3D renders into the image after
+  the CPU, "color-bars-end", which also ends the program 10 seconds later, for
+  testing/fb_display_boot.py, or "gpu-present", a square the V3D renders into the image after
   the graphics service imported it. "gpu-render-wait" renders the same
   square, and the display module waits for the GPU jobs before it shows the
   image. "session-end" starts a second process of the program that takes
@@ -54,7 +63,10 @@ Nine test programs can go into an image, chosen with --program:
   ends without close, and the program must be able to import it after that.
   "modes" shows every mode of the output for a few seconds and goes back to
   mode 0. "hotplug" asks for the HDMI cable to be pulled and put back, and
-  checks what the display module reports.
+  checks what the display module reports. "console-back" lets the log of
+  syslogd come back to the screen, after its own session and after a second
+  process that crashed with a picture on the screen. Its image holds
+  displaytest-session-end.yaml as well.
   Its README lists the result lines.
 - disktouch: the disk check in testing/target/disktouch. It waits, then
   writes a file to a directory, flushes it, reads it back and compares it.
@@ -182,37 +194,50 @@ PROGRAMS = {
     'glesreadback': Program('glesreadback', (), prebuilt=True),
     # The GLES window test is linked with Mesa by testing/gleswindow_build.py.
     'gleswindow': Program('gleswindow', (), prebuilt=True),
+    # The GLES compose test is linked with Mesa and with the canvas of the Vioarr
+    # server by testing/glescompose_build.py.
+    'glescompose': Program('glescompose', (), prebuilt=True),
+    # The Vioarr window manager is built by testing/vioarr_build.py from its own checkout.
+    'vioarr': Program('vioarr', (), prebuilt=True),
+    # The input board test takes no arguments. The input client is in no library
+    # of the OS build, so the program compiles it itself.
+    'inputtest': Program('inputtest', ('key_names.c', 'modifiers.c', 'devices.c', 'summary.c', 'inputtest.c'),
+                         protocol_sources=('ctt_input_service_client.c',)),
     # The read-only board check of the display hardware is a driver module.
     # It takes no arguments and serves the driver contract to deviced.
     'hvsprobe': Program('hvsprobe', ('common.c', 'iommu.c', 'pixelvalve.c', 'scaler.c', 'main_vali.c'),
                         protocol_sources=('ctt_driver_service_server.c',), kind=MODULE),
     # The display board test opens a control session on bcm-display and flips
     # from solid red to SMPTE color bars on HDMI0. Its argument line picks
-    # the mode: "color-bars" (also an empty line), "gpu-present", where the
+    # the mode: "color-bars" (also an empty line), "color-bars-end", which
+    # ends the program after it, "gpu-present", where the
     # V3D renders into the second image, "gpu-render-wait", where the
     # display module also waits for the GPU jobs, "session-end", where a
     # child process of the program takes control and ends without close,
     # "graphics-end", where a child imports an image into a graphics session
-    # and ends without close, "modes", which shows every mode of the output, or
-    # "hotplug", which asks for the HDMI cable to be pulled and put back
+    # and ends without close, "modes", which shows every mode of the output,
+    # "hotplug", which asks for the HDMI cable to be pulled and put back, or
+    # "console-back", where the log comes back to the screen after a client
+    # that closed and after a child process that crashed
     # (testing/target/displaytest/README.md).
     # The GPU part uses the calls and the render list of the V3D board test.
     # The search for the drivers and the display session are shared with
     # gleswindow (testing/target/displayclient).
-    # The session-end mode gets the child_exited event of processd, so the
-    # program builds the client of the process contract, and it gives its
-    # child display-control, which needs grant-control, so its image holds
-    # displaytest-session-end.yaml. The child of the graphics-end mode needs
+    # The session-end and the console-back mode get the child_exited event of
+    # processd, so the program builds the client of the process contract. They
+    # give their child display-control, which needs grant-control, so their
+    # images hold displaytest-session-end.yaml. The child of the graphics-end mode needs
     # no capability, so that mode keeps displaytest.yaml.
     'displaytest': Program('displaytest', ('../v3dtest/test_run.c', '../v3dtest/test_calls.c',
                                            '../v3dtest/test_views.c', '../v3dtest/render_list.c',
                                            '../displayclient/device_search.c', '../displayclient/display_session.c',
                                            'gpu_present.c', 'session_end.c', 'graphics_end.c', 'apply.c', 'modes.c',
-                                           'hotplug.c', 'displaytest.c'),
+                                           'hotplug.c', 'console_back.c', 'displaytest.c'),
                            'DISPLAYTEST_ARGUMENTS',
                            protocol_sources=('ctt_display_service_client.c', 'ctt_graphics_service_client.c',
                                              'ctt_graphics_v3d_service_client.c', 'sys_process_service_client.c'),
-                           mode_manifests={'session-end': 'displaytest-session-end.yaml'}),
+                           mode_manifests={'session-end': 'displaytest-session-end.yaml',
+                                           'console-back': 'displaytest-session-end.yaml'}),
     # The disk check after a driver ended (testing/target/disktouch). Only
     # testing/interrupt_qemu_test.py --disk-after-exit builds it. Its argument
     # line is "<seconds> <mib> <directory>".
@@ -607,7 +632,7 @@ def main():
     parser.add_argument('--data-size', default=RPI_DATA_SIZE, help='Size of the Pi image\'s vali-data partition')
     parser.add_argument('--prebuilt', type=Path,
                         help='The program file of a prebuilt program (glesreadback: testing/glesreadback_build.py, '
-                             'gleswindow: testing/gleswindow_build.py)')
+                             'gleswindow: testing/gleswindow_build.py, glescompose: testing/glescompose_build.py)')
     parser.add_argument('--display-overlay', action='store_true',
                         help='Raspberry Pi only: config.txt also loads the vali-display overlays (for hvsprobe)')
     parser.add_argument('--runtime-dir', type=Path, action='append', default=[],

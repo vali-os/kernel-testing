@@ -58,7 +58,7 @@ __Boot(
     g_arm64Platform.Gic.ItsCount = count;
     g_arm64Platform.Gic.ItsControllers = g_descriptions;
     __ModelLpisOn();
-    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(0, 64) == OS_EOK);
     assert(g_lockDepth == 0 && !g_mutexHeld);
 }
 

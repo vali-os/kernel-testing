@@ -15,13 +15,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #include <ds/streambuffer.h>
 #include <internal/_syscalls.h>
 #include <internal/_tls.h>
 #include <os/event.h>
 #include <os/futex.h>
 #include <os/handle.h>
+#include <os/memory.h>
 #include <os/notification_queue.h>
 #include <os/shm.h>
 #include <os/spinlock.h>
@@ -50,7 +53,6 @@ enum __TestSyscall {
 #define EVENT_ID        0x70
 #define STREAM_CAPACITY 64
 #define WRITE_LENGTH    200
-#define JOB_STACK_SIZE  (256 * 1024) // The sanitizers need more than a job normally gets.
 
 extern oserr_t ScFutexWait(OSAsyncContext_t*, OSFutexParameters_t*);
 extern oserr_t ScFutexWake(OSFutexParameters_t*);
@@ -111,6 +113,78 @@ oserr_t MutexUnlock(Mutex_t* mutex) { (void)mutex; return OS_EOK; }
 void    spinlock_init(spinlock_t* lock) { (void)lock; }
 void    spinlock_acquire(spinlock_t* lock) { (void)lock; }
 void    spinlock_release(spinlock_t* lock) { (void)lock; }
+
+size_t
+MemoryPageSize(void)
+{
+    return (size_t)sysconf(_SC_PAGESIZE);
+}
+
+oserr_t
+MemoryAllocate(
+    _In_  void*        hint,
+    _In_  size_t       length,
+    _In_  unsigned int flags,
+    _Out_ void**       memoryOut)
+{
+    size_t pageSize;
+    size_t totalLength;
+    void*  base;
+
+    (void)hint;
+    if (length == 0 || memoryOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+
+    pageSize = MemoryPageSize();
+    if (flags & MEMORY_STACK) {
+        totalLength = length + pageSize;
+        base = mmap(NULL, totalLength, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) {
+            return OS_EOOM;
+        }
+        assert(mprotect(base, pageSize, PROT_NONE) == 0);
+        *memoryOut = (void*)((uintptr_t)base + totalLength);
+        return OS_EOK;
+    }
+
+    base = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        return OS_EOOM;
+    }
+    *memoryOut = base;
+    return OS_EOK;
+}
+
+oserr_t
+MemoryFree(
+    _In_ void*  memory,
+    _In_ size_t length)
+{
+    size_t pageSize;
+
+    if (memory == NULL || length == 0) {
+        return OS_EINVALPARAMS;
+    }
+
+    pageSize = MemoryPageSize();
+    // Job stacks allocated by this test include a guard page below memory.
+    assert(munmap((void*)((uintptr_t)memory - pageSize), length + pageSize) == 0);
+    return OS_EOK;
+}
+
+oserr_t
+MemoryQueryAttributes(
+    _In_ void*         memory,
+    _In_ size_t        length,
+    _In_ unsigned int* attributeArray)
+{
+    if (memory == NULL || length == 0 || attributeArray == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    *attributeArray = MEMORY_READ | MEMORY_WRITE;
+    return OS_EOK;
+}
 
 int
 TestGetTime(
@@ -237,12 +311,9 @@ __StartJob(
     _In_ usched_task_fn entry,
     _In_ void*          argument)
 {
-    struct usched_job_parameters parameters;
-    uuid_t                       job;
+    uuid_t job;
 
-    usched_job_parameters_init(&parameters);
-    parameters.stack_size = JOB_STACK_SIZE;
-    job = usched_job_queue3(entry, argument, &parameters);
+    job = usched_job_queue(entry, argument);
     assert(job != UUID_INVALID);
     __RunJobs();
     return job;

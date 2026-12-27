@@ -2,7 +2,8 @@ param([string]$Compiler = "$env:USERPROFILE/ValiCC/bin/clang.exe")
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $includes = @()
-foreach ($include in @('kernel/include', 'boot/include', 'librt/libc/include',
+foreach ($include in @('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
+    'kernel/interrupts/chain/include', 'kernel/interrupts/core/include', 'boot/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include', 'librt/libusb/include',
     'services/deviced', 'services/deviced/include', 'build/windows/protocols')) {
@@ -18,7 +19,9 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
     } else {
         $flags += @('-D__OSCONFIG_ACPI_SUPPORT', '-D__OSCONFIG_HAS_LEGACY_PCI')
     }
-    foreach ($source in @('kernel/interrupts/group.c', 'kernel/components/ic.c', 'kernel/api/priv.c',
+    foreach ($source in @('kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',
+        'kernel/interrupts/group/reap.c', 'kernel/interrupts/controller/line.c',
+        'kernel/interrupts/controller/message.c', 'kernel/interrupts/controller/routing.c', 'kernel/api/priv.c',
         'librt/libddk/interrupts/interrupt.c', 'librt/libddk/interrupts/pci.c', 'librt/libddk/interrupts/bus.c',
         'services/deviced/firmware/bindings/dependencies.c', 'services/deviced/firmware/tree/decode-log.c',
         'services/deviced/firmware/tree/reader.c', 'services/deviced/firmware/tree/tree.c',

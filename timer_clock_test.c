@@ -1,10 +1,18 @@
-/* Run clock selection, RTC programming and APIC/TSC calibration against fake hardware. */
+/* Run clock selection, RTC programming and APIC/TSC calibration against fake hardware.
+ * It also checks that the RTC and the PIT pass on an error of an HPET comparator. */
 #define LIBC_KERNEL
 #ifndef TIMER_SOURCE
 #define TIMER_SOURCE "../kernel/components/timer.c"
 #endif
 #include TIMER_SOURCE
-#include "../kernel/arch/x86/components/rtc.c"
+#ifndef RTC_SOURCE
+#define RTC_SOURCE "../kernel/arch/x86/components/rtc.c"
+#endif
+#ifndef PIT_SOURCE
+#define PIT_SOURCE "../kernel/arch/x86/components/pit.c"
+#endif
+#include RTC_SOURCE
+#include PIT_SOURCE
 #include "../kernel/arch/x86/components/tsc.c"
 #include "../kernel/arch/x86/interrupts/apic/apictimer.c"
 #include "../librt/libds/list.c"
@@ -38,9 +46,16 @@ irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
 uint8_t CmosRead(uint8_t reg) { return g_registers[reg]; }
 void CmosWrite(uint8_t reg, uint8_t value) { g_registers[reg] = value; }
 bool HPETIsPresent(void) { return false; }
-bool HPETIsEmulatingLegacyController(void) { return false; }
-oserr_t HPETComparatorStart(int a, uint64_t b, int c, int d) { abort(); }
-oserr_t HPETComparatorStop(int a) { abort(); }
+// The HPET has legacy routing only while __TestComparatorErrors runs.
+static bool g_hpetLegacy;
+static oserr_t g_startStatus, g_stopStatus;
+static int g_starts, g_stops, g_unregistered;
+bool HPETIsEmulatingLegacyController(void) { return g_hpetLegacy; }
+oserr_t HPETComparatorStart(int a, uint64_t b, int c, int d) { CHECK(g_hpetLegacy && b != 0); g_starts++; return g_startStatus; }
+oserr_t HPETComparatorStop(int a) { CHECK(g_hpetLegacy); g_stops++; return g_stopStatus; }
+oserr_t InterruptUnregister(uuid_t id) { CHECK(id == 1); g_unregistered++; return OS_EOK; }
+oserr_t ReadDirectIo(DeviceIoType_t t, uintptr_t a, size_t w, size_t* v) { abort(); }
+oserr_t WriteDirectIo(DeviceIoType_t t, uintptr_t a, size_t w, size_t v) { abort(); }
 uuid_t InterruptRegister(InterruptDescriptor_t* d, unsigned int f) { return 1; }
 oserr_t CpuHasFeatures(unsigned int a, unsigned int b) { return OS_EOK; }
 void _rdtsc(uint64_t* value) { *value = g_referenceTick * 1000000; }
@@ -59,6 +74,45 @@ oserr_t ThreadingAdvance(int preemptive, clock_t elapsed, clock_t* deadline) {
 oserr_t ThreadCreate(const char* n, ThreadEntry_t e, void* a, unsigned int f, uuid_t m, size_t k, size_t u, uuid_t* h) { abort(); }
 static void ReferenceRead(void* context, UInteger64_t* tick) { tick->QuadPart = ++g_referenceTick; }
 static void ReferenceFrequency(void* context, UInteger64_t* frequency) { frequency->QuadPart = g_referenceFrequency; }
+
+// An error of a comparator reaches the caller of the RTC and PIT operations, and
+// the state of the timer stays as it was. No boot runs this code today, as
+// neither driver starts when an HPET is present.
+static void __TestComparatorErrors(void) {
+    UInteger64_t frequency = { .QuadPart = 1000 };
+    unsigned errors;
+    g_hpetLegacy = true;
+    memset(&g_cmos, 0, sizeof(g_cmos));
+    g_startStatus = OS_EBUSY; g_stopStatus = OS_EDEVFAULT;
+    errors = g_errors;
+    CHECK(__RTCConfigure(&g_cmos, &frequency) == OS_EBUSY && g_cmos.Frequency == 0 && g_errors > errors);
+    errors = g_errors;
+    CHECK(PITConfigure(&g_pit, &frequency) == OS_EBUSY && g_pit.Frequency == 0 && g_errors > errors);
+    // Without a frequency, calibration mode must not start the timers.
+    g_cmos.RtcAvailable = true; g_pit.Available = true; g_starts = 0;
+    RtcSetCalibrationMode(1);
+    CHECK(g_starts == 1 && !g_cmos.RtcEnabled);
+    PitSetCalibrationMode(1);
+    CHECK(g_starts == 2 && !g_pit.Enabled);
+    g_startStatus = OS_EOK;
+    CHECK(__RTCConfigure(&g_cmos, &frequency) == OS_EOK && g_cmos.Frequency == 1000);
+    CHECK(PITConfigure(&g_pit, &frequency) == OS_EOK && g_pit.Frequency == 1000);
+    g_startStatus = OS_EBUSY;
+    errors = g_errors;
+    CHECK(RTCEnable(&g_cmos, true) == OS_EBUSY && !g_cmos.RtcEnabled && g_errors > errors);
+    g_startStatus = OS_EOK;
+    CHECK(RTCEnable(&g_cmos, true) == OS_EOK && g_cmos.RtcEnabled);
+    CHECK(PITEnable(&g_pit, true) == OS_EOK && g_pit.Enabled);
+    errors = g_errors;
+    CHECK(RTCEnable(&g_cmos, false) == OS_EDEVFAULT && g_cmos.RtcEnabled && g_errors > errors);
+    errors = g_errors;
+    CHECK(PITEnable(&g_pit, false) == OS_EDEVFAULT && g_pit.Enabled && g_unregistered == 0 && g_errors > errors);
+    CHECK(RtcInitialize(&g_cmos) == OS_EDEVFAULT);
+    g_stopStatus = OS_EOK;
+    CHECK(RTCEnable(&g_cmos, false) == OS_EOK && !g_cmos.RtcEnabled);
+    CHECK(PITEnable(&g_pit, false) == OS_EOK && !g_pit.Enabled && g_unregistered == 1);
+    g_hpetLegacy = false;
+}
 
 int main(void) {
     list_construct(&g_machine.SystemTimers.Timers);
@@ -147,11 +201,12 @@ int main(void) {
     __LinearTime(&(SystemTime_t) { .Year = 1999, .Month = 11, .DayOfMonth = 31, .Hour = 23, .Minute = 59,
                                     .Second = 59 }, &linear);
     CHECK(linear.QuadPart == -1);
+    __TestComparatorErrors();
     while (g_machine.SystemTimers.Timers.head) {
         element_t* node = g_machine.SystemTimers.Timers.head;
         list_remove(&g_machine.SystemTimers.Timers, node); free(node->value);
     }
     puts("Clock: RTC rates, retained fallback, exact timestamps, invariant TSC and APIC deadlines, "
-         "monotonic stalls, the late clock change report and RTC dates passed");
+         "monotonic stalls, the late clock change report, RTC dates and HPET comparator errors passed");
     return 0;
 }

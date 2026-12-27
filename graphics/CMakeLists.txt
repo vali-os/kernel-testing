@@ -823,6 +823,21 @@ target_compile_options(graphics-displaytest-hotplug-test PRIVATE -Wall -Wextra -
 add_test(NAME graphics-displaytest-hotplug COMMAND graphics-displaytest-hotplug-test)
 set_tests_properties(graphics-displaytest-hotplug PROPERTIES TIMEOUT 60)
 
+# The steps of the console-back mode of the display board test
+# (testing/target/displaytest/console_back.c), built unchanged against a model of the
+# display module with a console. It paints with modes.c, and the test applies its states
+# with apply.c, as the program does. The test supplies the log.
+add_library(graphics-displaytest-console-back STATIC ${DISPLAY_TEST_DIR}/console_back.c)
+target_compile_options(graphics-displaytest-console-back PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(graphics-displaytest-console-back PUBLIC graphics-displaytest-modes)
+
+add_executable(graphics-displaytest-console-back-test displaytest_console_back_test.c)
+target_link_libraries(graphics-displaytest-console-back-test PRIVATE graphics-displaytest-console-back
+    graphics-displaytest-apply)
+target_compile_options(graphics-displaytest-console-back-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME graphics-displaytest-console-back COMMAND graphics-displaytest-console-back-test)
+set_tests_properties(graphics-displaytest-console-back PROPERTIES TIMEOUT 60)
+
 # The steps of the graphics-end mode of the display board test
 # (testing/target/displaytest/graphics_end.c), built unchanged against the
 # V3D module on the register model with the same fixture. The test stands in

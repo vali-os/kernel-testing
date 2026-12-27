@@ -32,11 +32,39 @@
 
 static _Thread_local bool g_irqDisabled;
 static _Thread_local bool g_regionFast;
+static _Thread_local int  g_mutexDepth;
 static int g_interruptAt = -1;
 static unsigned int g_restores;
 static jmp_buf g_interruption;
 
-void TestRegionMutex(void) { assert(!g_irqDisabled && !g_regionFast); }
+static void
+__CheckInterruptPoint(void)
+{
+    if (g_irqDisabled || g_mutexDepth != 0) {
+        return;
+    }
+    if (g_interruptAt == 0) {
+        g_interruptAt = -1;
+        longjmp(g_interruption, 1);
+    }
+    if (g_interruptAt > 0) {
+        g_interruptAt--;
+    }
+}
+
+void TestRegionMutex(void)
+{
+    assert(!g_irqDisabled && !g_regionFast);
+    g_mutexDepth++;
+}
+
+void TestRegionMutexUnlock(void)
+{
+    assert(!g_irqDisabled && g_mutexDepth > 0);
+    g_mutexDepth--;
+    __CheckInterruptPoint();
+}
+
 irqstate_t InterruptDisable(void)
 {
     bool previous = g_irqDisabled;
@@ -49,13 +77,7 @@ irqstate_t InterruptRestoreState(irqstate_t state)
     g_irqDisabled = state;
     if (!state) {
         g_restores++;
-        if (g_interruptAt == 0) {
-            g_interruptAt = -1;
-            longjmp(g_interruption, 1);
-        }
-        if (g_interruptAt > 0) {
-            g_interruptAt--;
-        }
+        __CheckInterruptPoint();
     }
     return state;
 }
@@ -240,7 +262,7 @@ __TestRegionInterruption(MSContextSecurity_t* service, MSContextSecurity_t* driv
     }
     g_interruptAt = -1;
     assert(SHMDeviceRegionCancel(record) == OS_EOK);
-    assert(!session->Counted && session->Record == NULL && record->PendingOperation == NULL);
+    assert(session->CountState == DMABindingOperationCountIdle && session->Record == NULL && record->PendingOperation == NULL);
     atomic_store(&record->State, SHMRecordIdle);
     g_current = service;
     assert(DMAManagerPrepareStop(fixture.Manager, fixture.Attachment.Value, &ticket) == OS_EOK);
@@ -394,7 +416,7 @@ __TestSessionInterruption(MSContextSecurity_t* service, MSContextSecurity_t* dri
     }
     g_interruptAt = -1;
     assert(record->Object != NULL);
-    assert(((SHMDeviceRegionSession_t*)record->Object)->Unlinked == close);
+    assert((((SHMDeviceRegionSession_t*)record->Object)->State == SHMDeviceRegionSessionUnlinked) == close);
     assert(SHMRecordCleanup(record) == OS_EOK && record->Object == NULL);
     SHMRecordRemove(record);
     SHMDeviceOperationEnd(&operation);

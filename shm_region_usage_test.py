@@ -14,11 +14,17 @@ if __name__ == "__main__":
     if args.mutation_check:
         original = (ROOT / core).read_text()
         mutations = (
-            ("allow writer with readers", "(write && region->Readers != 0)", "false"),
+            ("allow writer with readers", "(mode == SHMRegionAccessWrite && region->Readers != 0)", "false"),
             ("ignore faults", "if (region->Faults != 0)", "if (false)"),
-            ("recover over live readers", "region->Writer || region->Readers != 0 || region->Recovering", "region->Writer || region->Recovering"),
-            ("block recovery on stopped readers", "region->Writer || region->Readers != 0 || region->Recovering", "region->Writer || region->Readers != 0 || region->Stopped != 0 || region->Recovering"),
-            ("allow last fault removal too soon", "region->Faults == 1 && (region->Stopped != 0 || region->Recovering)", "false"),
+            ("recover over live readers",
+             "region->Exclusive != SHMRegionExclusiveNone || region->Readers != 0",
+             "region->Exclusive != SHMRegionExclusiveNone"),
+            ("block recovery on stopped readers",
+             "region->Exclusive != SHMRegionExclusiveNone || region->Readers != 0",
+             "region->Exclusive != SHMRegionExclusiveNone || region->Readers != 0 || region->Stopped != 0"),
+            ("allow last fault removal too soon",
+             "region->Faults == 1 &&\n        (region->Stopped != 0 || region->Exclusive == SHMRegionExclusiveRecovering)",
+             "false"),
         )
         with tempfile.TemporaryDirectory(prefix="vali-region-mutants-") as directory:
             mutant = Path(directory) / "usage.c"

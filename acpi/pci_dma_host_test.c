@@ -46,6 +46,8 @@
 
 static oserr_t g_status;
 static struct PciAddressWindow g_window = {.Space = PciAddressMemory32, .Length = 4096};
+// The windows that the query answers after the first one.
+static struct PciAddressWindow g_moreWindows[3];
 static unsigned g_queries;
 static char g_lastLog[512];
 
@@ -69,10 +71,10 @@ PciHostGetIdentification(const PciHost_t* host)
 oserr_t
 PciAcpiQuery(const struct AcpiPciQuery* query, union AcpiPciResult* result)
 {
-    assert(query->Type == AcpiPciQueryWindow && query->RootId == 7 && query->Index == 0);
+    assert(query->Type == AcpiPciQueryWindow && query->RootId == 7 && query->Index < SIZEOF_ARRAY(g_moreWindows) + 1);
     g_queries++;
     if (g_status != OS_EOK) return g_status;
-    result->Window = g_window;
+    result->Window = query->Index == 0 ? g_window : g_moreWindows[query->Index - 1];
     return OS_EOK;
 }
 
@@ -127,8 +129,61 @@ __LoadRoot(void)
     assert(PciHostLoadAcpiRoot(&host, &root) == OS_EOK);
     assert(host.AcpiRootId == 7 && host.AcpiDmaStatus == OS_ENOTSUPPORTED);
     assert(host.Resources.Count == 1 && host.Resources.Windows[0].Length == 4096);
+    // Nothing was left out, so missing BARs may get new addresses.
+    assert(host.Resources.Policy == PciHostWindowsKeepAndFill && host.Resources.LeftOutCount == 0);
     __Failure(&host, OS_ENOTSUPPORTED);
     free(host.Resources.Windows);
+}
+
+// The query answers windows and then the ranges that were left out. The host
+// keeps them apart, and the DMA description gets both without deviced's marks,
+// which the kernel refuses.
+static void
+__LeftOutRanges(void)
+{
+    struct AcpiPciRoot root = {.Id = 7, .WindowCount = 4, .DmaStatus = OS_EOK,
+        .Dma = {.AddressLimit = 0xffffffffffULL, .CachePolicy = SHMDeviceCacheCoherent, .Flags = ACPI_PCI_DMA_TRANSLATED}};
+    PciHost_t                host = {.Identification = {.HostId = 42}};
+    PciHost_t                before;
+    struct PciDmaDescription result;
+
+    g_window = (struct PciAddressWindow) {.Space = PciAddressMemory32,
+        .Attributes = PCI_WINDOW_KEEP_ONLY | PCI_WINDOW_PREFETCHABLE, .BusBase = 0x80000000, .PhysicalBase = 0x80000000,
+        .Length = 0x100000};
+    g_moreWindows[0] = (struct PciAddressWindow) {.Space = PciAddressMemory32, .Attributes = PCI_WINDOW_LEFT_OUT,
+        .BusBase = 0x90000000, .PhysicalBase = 0x90000000, .Length = 0x200000};
+    g_moreWindows[1] = (struct PciAddressWindow) {.Space = PciAddressIo,
+        .Attributes = PCI_WINDOW_LEFT_OUT | PCI_WINDOW_RANGE_UNKNOWN, .Length = UINT64_MAX};
+    g_moreWindows[2] = (struct PciAddressWindow) {.Space = PciAddressMemory64, .Attributes = PCI_WINDOW_LEFT_OUT,
+        .BusBase = 0x4000000000ULL, .PhysicalBase = 0x4000000000ULL, .Length = 0x1000};
+    assert(PciHostLoadAcpiRoot(&host, &root) == OS_EOK);
+    assert(host.Resources.Policy == PciHostWindowsFixed);
+    assert(host.Resources.Count == 1 && host.Resources.Windows[0].BusBase == 0x80000000);
+    assert(host.Resources.LeftOutCount == 3 && host.Resources.LeftOut[0].BusBase == 0x90000000);
+
+    assert(PciHostGetAcpiDma(&host, &result) == OS_EOK && result.RootWindowCount == 3);
+    assert(result.RootWindows[0].BusBase == 0x80000000 && result.RootWindows[0].Attributes == PCI_WINDOW_PREFETCHABLE);
+    assert(result.RootWindows[1].BusBase == 0x90000000 && result.RootWindows[1].Length == 0x200000);
+    assert(result.RootWindows[1].Attributes == 0 && result.RootWindows[2].BusBase == 0x4000000000ULL);
+
+    // An unknown memory range refuses translated DMA. The root still counts as
+    // translated, so the scan prepares its functions. Direct DMA goes on.
+    host.Resources.LeftOut[2].Attributes |= PCI_WINDOW_RANGE_UNKNOWN;
+    __Failure(&host, OS_ENOTSUPPORTED);
+    assert(strstr(g_lastLog, "unknown range, translated DMA is refused") != NULL);
+    assert(PciHostIsTranslated(&host));
+    host.AcpiDma.Flags = ACPI_PCI_DMA_DIRECT;
+    assert(PciHostGetAcpiDma(&host, &result) == OS_EOK && result.RootWindowCount == 0);
+    free(host.Resources.Windows);
+
+    // A window after a left out range is not what the query promises.
+    memset(&host, 0, sizeof(host));
+    before = host;
+    g_moreWindows[1].Attributes = 0;
+    g_moreWindows[1].Length = 0x1000;
+    assert(PciHostLoadAcpiRoot(&host, &root) == OS_EINVALPARAMS);
+    assert(!memcmp(&host, &before, sizeof(host)));
+    g_window = (struct PciAddressWindow) {.Space = PciAddressMemory32, .Length = 4096};
 }
 
 // The memory windows of a translated root, as the namespace reported them,
@@ -222,6 +277,7 @@ main(void)
     const uint64_t limits[] = {0, 0xffffffff, 0xffffffffffULL, UINT64_MAX - 1, UINT64_MAX};
 
     __LoadRoot();
+    __LeftOutRanges();
     g_queries = 0;
     assert(PciHostLoadAcpiRoot(&host, &root) == OS_EOK);
     assert(host.AcpiRootId == 7 && host.AcpiDmaStatus == OS_EOK);

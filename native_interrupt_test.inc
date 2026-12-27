@@ -66,8 +66,8 @@ static void __TestExtendedFixedLines(void)
     InterruptGroupResult_t result;
     uuid_t id;
 
-    CHECK(CreateInterruptController(81, 4096, 1024, 0x126000) == OS_EOK);
-    CHECK(CreateInterruptController(82, 1000, 20, 0x127000) == OS_EOK);
+    CHECK(__CreateLineController(81, 4096, 1024) == OS_EOK);
+    CHECK(__CreateLineController(82, 1000, 20) == OS_EOK);
     g_registryAllocations += 2;
     for (size_t i = 0; i < SIZEOF_ARRAY(accepted); i++) {
         identity.FirmwareController = accepted[i] < 4096 ? 82 : 81;
@@ -133,8 +133,8 @@ static void __TestX86GsivLines(void)
 
     // IRQ 0 resolves to the controller of GSI 2, but its reservation names
     // the GSIV, which another controller owns.
-    CHECK(CreateInterruptController(83, 0, 2, 0x126000) == OS_EOK);
-    CHECK(CreateInterruptController(84, 2, 2, 0x127000) == OS_EOK);
+    CHECK(__CreateLineController(83, 0, 2) == OS_EOK);
+    CHECK(__CreateLineController(84, 2, 2) == OS_EOK);
     g_registryAllocations += 2;
     identity.Line = 0;
     CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 84);
@@ -261,12 +261,12 @@ static void __TestNativeInterrupts(void)
     uint32_t count;
     unsigned int calls;
 
-    CHECK(CreateInterruptController(77, 64, 8, 0x123000) == OS_EOK);
+    CHECK(__CreateLineController(77, 64, 8) == OS_EOK);
     g_registryAllocations++;
     // The controller registry can include CPU-local and reserved GIC IDs.
     // Owning such a number must not make it a valid fixed device source.
-    CHECK(CreateInterruptController(79, 16, 16, 0x124000) == OS_EOK);
-    CHECK(CreateInterruptController(80, 1020, 4, 0x125000) == OS_EOK);
+    CHECK(__CreateLineController(79, 16, 16) == OS_EOK);
+    CHECK(__CreateLineController(80, 1020, 4) == OS_EOK);
     g_registryAllocations += 2;
     // The GIC rule refuses them by number. An architecture without fixed
     // device lines refuses every one.

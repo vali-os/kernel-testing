@@ -16,6 +16,10 @@ static oserr_t __TestPublicationDma(uuid_t device) { (void)device; return OS_EOK
 #define PCI_ASSIGNMENT_SOURCE "../../services/deviced/bus/pci/bar-assignment.c"
 #endif
 #include PCI_ASSIGNMENT_SOURCE
+#include "../../services/deviced/bus/pci/bar-placement.c"
+#include "../../services/deviced/bus/pci/bridge-windows.c"
+#include "../../services/deviced/bus/pci/firmware-setup.c"
+#include "pci_kept_out_stub.inc"
 #include "../../librt/libfdt/parser.c"
 #include "../../services/deviced/firmware/tree/resources.c"
 #include "../../librt/libfdt/dma.c"
@@ -235,6 +239,8 @@ __ReadBars(PciHost_t* host, BusDevice_t* device, uint32_t headerType)
 static int g_failPciAllocation;
 static int g_failRp1Allocation;
 static const char* g_diagnosticNeedle;
+// The level of the lines that are searched for the needle.
+static enum OSSysLogLevel g_diagnosticLevel = OSSYSLOGLEVEL_ERROR;
 static unsigned int g_diagnosticMatches;
 // Counts WARNING lines that contain g_warningNeedle.
 static const char* g_warningNeedle;
@@ -436,6 +442,9 @@ static int g_failBinding;
 static int g_failRemoval;
 static unsigned int g_expectedPublicationCount;
 static int g_failIoCreation;
+// The kernel refuses memory registrations that start in this range. 0 for none.
+static uintptr_t g_refusedIoBase;
+static uintptr_t g_refusedIoEnd;
 static int g_failIoAcquisition;
 static uintptr_t g_failIoDestroyBase;
 static uintptr_t g_failIoReleaseBase;
@@ -482,9 +491,9 @@ DeviceInterruptMessageControllerResolve(const InterruptMessageControllerIdentity
 }
 
 oserr_t
-DmDeviceCreate(Device_t* device, unsigned int flags, uint64_t registrantPrincipal, uuid_t* id)
+DmDeviceCreate(Device_t* device, unsigned int flags, const struct DmDeviceRegistrant* registrant, uuid_t* id)
 {
-    CHECK(registrantPrincipal == 0);
+    CHECK(registrant == NULL);
     if (flags & DEVICE_REGISTER_FLAG_LOADDRIVER) {
         g_driverRegistrations++;
         free(device->Identification.Description);
@@ -521,7 +530,7 @@ DmDeviceCreateWithBus(
         status = registration->Bus.Operations->AddReference(registration->Bus.Context);
         CHECK(status == OS_EOK);
     }
-    status = DmDeviceCreate(registration->Description, flags, registration->RegistrantPrincipal, id);
+    status = DmDeviceCreate(registration->Description, flags, registration->Registrant, id);
     if (status != OS_EOK) {
         if (registration->Bus.Operations != NULL) {
             registration->Bus.Operations->Release(registration->Bus.Context);
@@ -1011,6 +1020,9 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 oserr_t
 DeviceIoCreateMemory(DeviceIo_t* resource, uintptr_t base, size_t length)
 {
+    if (g_refusedIoBase != 0 && base >= g_refusedIoBase && base < g_refusedIoEnd) {
+        return OS_EPERMISSIONS;
+    }
     if (g_failIoCreation) {
         return OS_EOOM;
     }
@@ -1220,7 +1232,7 @@ __RuntimePciHosts(void)
     CHECK(first->AcpiRootId == 10 && second->AcpiRootId == 11);
     CHECK(first->IoSpace.Access.Memory.PhysicalBase == 0x80200000);
     CHECK(second->IoSpace.Access.Memory.PhysicalBase == 0x80300000);
-    CHECK(first->Resources.Policy == PciHostWindowsFixed);
+    CHECK(first->Resources.Policy == PciHostWindowsKeepAndFill);
     uint64_t translated;
     CHECK(__PciTranslateWindow(first->Resources.Windows, first->Resources.Count,
         PciAddressMemory64, 0, 0x10000f00, 0x100, &translated) == OS_EOK);
@@ -1491,7 +1503,7 @@ OSSysLogWrite(
     vsnprintf(message, sizeof(message), format, arguments);
     va_end(arguments);
 
-    if (g_diagnosticNeedle != NULL && level == OSSYSLOGLEVEL_ERROR &&
+    if (g_diagnosticNeedle != NULL && level == g_diagnosticLevel &&
         strstr(message, g_diagnosticNeedle) != NULL) {
         g_diagnosticMatches++;
     }
@@ -1502,7 +1514,7 @@ OSSysLogWrite(
     if (strstr(format, "is unassigned") != NULL) {
         g_unassignedBars++;
     }
-    if (strstr(format, "outside host windows") != NULL) {
+    if (level != OSSYSLOGLEVEL_TRACE && strstr(format, "outside the host windows") != NULL) {
         g_outsideBars++;
     }
 }
@@ -2303,15 +2315,20 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     CHECK(g_bcmRegisters[0x8004 / 4] == (PCI_COMMAND_MMIO | PCI_COMMAND_BUSMASTER));
     // The host's windows are assignable, so PciAssignHostBars places the
     // unassigned BAR and nothing warns about it here. With fixed windows
-    // nothing would place it, and it is reported.
+    // PciFirmwareSetupRecord reports it later. A host without windows has
+    // neither, so it is reported here.
     warnings = g_unassignedBars;
     __ReadBars(&bus, &device, 0);
     CHECK(g_unassignedBars == warnings);
     CHECK(bus.Resources.Policy == PciHostWindowsAssignable);
     bus.Resources.Policy = PciHostWindowsFixed;
     __ReadBars(&bus, &device, 0);
+    CHECK(g_unassignedBars == warnings);
+    bus.Resources.Policy = PciHostWindowsAbsent;
+    __ReadBars(&bus, &device, 0);
     CHECK(g_unassignedBars == warnings + 1);
     bus.Resources.Policy = PciHostWindowsAssignable;
+    __ReadBars(&bus, &device, 0);
     CHECK(device.IoSpaces[0].Access.Memory.PhysicalBase == 0x1F00400000ULL);
     CHECK(device.IoSpaces[1].Access.Memory.PhysicalBase == 0x1C10000000ULL);
     CHECK(device.IoSpaces[1].Access.Memory.Length == 4096);
@@ -2334,6 +2351,10 @@ __Bcm2712Acceptance(const struct FdtPciHost* description)
     resources = g_resources;
     __ReadBars(&bus, &device, 0);
     CHECK(g_outsideBars == warnings && g_resources == resources + 1);
+    bus.Resources.Policy = PciHostWindowsFixed;
+    __ReadBars(&bus, &device, 0);
+    CHECK(g_outsideBars == warnings);
+    bus.Resources.Policy = PciHostWindowsAssignable;
     BcmPciDestroy(&bus, &controller);
     CHECK(controller.State != BcmPciHostReady && !controller.BridgeResetStopPending);
     CHECK(!(g_bcmRegisters[0x4064 / 4] & 4));
@@ -3246,6 +3267,8 @@ main(
         __StartupOutcomes();
         __PreparationLockOrder();
         __PublicationUnplacedBars();
+        __PublicationFilledHost();
+        __PublicationRefusedAddresses();
         return 0;
     }
     // pci-config-access-test.sh runs the configuration access by address
@@ -3347,6 +3370,8 @@ main(
     __RealTree(argv[2], FdtPciHostBcm2712);
     __PublicationBarAssignment();
     __PublicationUnplacedBars();
+    __PublicationFilledHost();
+    __PublicationRefusedAddresses();
     puts("PCI hosts: translation, BCM2711 ID/BAR, modeled DMA/INTx and driver activation passed");
     return 0;
 }

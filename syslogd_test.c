@@ -890,6 +890,18 @@ __IsFilledWith(
     return true;
 }
 
+// Draws, and tells whether the draw reported exactly these rows of the pixels.
+static bool
+__DrawReports(
+    _In_ const void* pixels,
+    _In_ uint32_t    firstRow,
+    _In_ uint32_t    rowCount)
+{
+    ConsoleChange_t change = ConsoleDraw();
+
+    return change.Pixels == pixels && change.Rows.First == firstRow && change.Rows.Count == rowCount;
+}
+
 /**
  * @brief Moves the console from the boot framebuffer to other pixels and back off
  * the screen. The boot framebuffer is the one of __TestConsole.
@@ -947,14 +959,14 @@ __TestConsoleTargets(
     // ends every draw, and an uninhibit does not bring one back. The text is kept.
     ConsoleDropTarget(first);
     ConsoleShowRecord(&record, "goes on");
-    ConsoleDraw();
+    CHECK(__DrawReports(second, FRAMEBUFFER_MARGIN + g_fontHeight, g_fontHeight));
     CHECK(__RowShows(second, &larger, 1, "000000000 [debug-0-0] goes on", 0x2ECC71));
     ConsoleDropTarget(second);
     __FillPixels(second, &larger, 0x55);
     ConsoleShowRecord(&record, "without a target");
     ConsoleInhibit();
     ConsoleUninhibit();
-    ConsoleDraw();
+    CHECK(__DrawReports(NULL, 0, 0));
     CHECK(__IsFilledWith(second, &larger, 0x55));
     ConsoleSetTarget(&larger, second);
     CHECK(ConsoleUpdateTarget() == CONSOLE_TEXT_KEPT);
@@ -1009,11 +1021,12 @@ __TestConsole(void)
     CHECK(ConsoleInitialize() == OS_EOK);
     CHECK(g_mapCount == 1);
     CHECK(*__Pixel(pixels, video, 0, 0) == 0xAAAAAAAAU);
-    ConsoleDraw();
+    CHECK(__DrawReports(NULL, 0, 0));
     CHECK(*__Pixel(pixels, video, 0, 0) == 0xAAAAAAAAU);
     ConsoleUninhibit();
-    ConsoleDraw();
+    CHECK(__DrawReports(pixels, 0, (uint32_t)video->Height));
     CHECK(*__Pixel(pixels, video, 0, 0) == BGRX_BLACK);
+    CHECK(__DrawReports(NULL, 0, 0));
 
     // Lines use the kernel format and level color. Trace is not shown.
     record.Level     = OSSYSLOGLEVEL_ERROR;
@@ -1026,7 +1039,7 @@ __TestConsole(void)
     record.Level = 9;
     ConsoleShowRecord(&record, "bad level");
     ConsoleShowDropped(3);
-    ConsoleDraw();
+    CHECK(__DrawReports(pixels, FRAMEBUFFER_MARGIN, 2 * g_fontHeight));
     CHECK(__RowShows(pixels, video, 0, "000000005 [error-1-7] hi", 0xFF392B));
     CHECK(__RowShows(pixels, video, 1, "[syslogd] 3 messages were dropped", 0x9B59B6));
     CHECK(__RowShows(pixels, video, 2, "    ", 0));
@@ -1279,6 +1292,8 @@ main(void)
 
 #else // SYSLOGD_TEST_READER
 
+#include "syslogd/mapping_host.h"
+
 #define MAX_SHOWN 16
 #define MAX_READS 8
 
@@ -1300,6 +1315,7 @@ static int      g_shownCount;
 static uint64_t g_droppedShown;
 static int      g_shownAtDropped;
 static int      g_drawCount;
+static int      g_rowsCount;
 
 static int g_targetAtRead;     // the console gets a target of another size before this read
 static int g_updateCount;
@@ -1320,6 +1336,7 @@ OSKernelLogRead(
     struct __ReadReply* reply;
 
     CHECK(bufferSize == LOG_READER_BUFFER_SIZE);
+    CHECK(__IsOneMapping(buffer, bufferSize));
     CHECK(g_readCount < g_replyCount);
     g_readSequences[g_readCount] = sequence;
     reply = &g_replies[g_readCount++];
@@ -1363,10 +1380,25 @@ ConsoleUpdateTarget(void)
     return g_updateCount == g_targetAtRead ? CONSOLE_TEXT_EMPTY : CONSOLE_TEXT_KEPT;
 }
 
-void
+// The rows of a draw tell which one it was.
+ConsoleChange_t
 ConsoleDraw(void)
 {
+    ConsoleChange_t change = { .Pixels = &g_drawCount };
+
     g_drawCount++;
+    change.Rows.First = (uint32_t)g_drawCount;
+    return change;
+}
+
+// Every draw is passed on once, right after it.
+void
+ScreenOutputRowsDrawn(
+    _In_ const ConsoleChange_t* change)
+{
+    g_rowsCount++;
+    CHECK(change->Pixels == &g_drawCount && change->Rows.First == (uint32_t)g_drawCount);
+    CHECK(g_rowsCount == g_drawCount);
 }
 
 static usched_task_fn g_queuedEntry;
@@ -1416,6 +1448,7 @@ __ResetReader(void)
     g_shownCount   = 0;
     g_droppedShown = 0;
     g_drawCount    = 0;
+    g_rowsCount    = 0;
     g_targetAtRead = 0;
     g_updateCount  = 0;
     g_cancelAfter  = 1000;
@@ -1486,6 +1519,12 @@ __TestShowNext(void)
     CHECK(g_readSequences[0] == 0 && g_readSequences[1] == 5);
     LogReaderDestroy(&reader);
     CHECK(reader.Buffer == NULL);
+
+    // A reader without a buffer can be destroyed, as serial.c does when its job ends.
+    g_mappingStatus = OS_EOOM;
+    CHECK(LogReaderCreate(&reader) == OS_EOOM && reader.Buffer == NULL);
+    g_mappingStatus = OS_EOK;
+    LogReaderDestroy(&reader);
 }
 
 static void
@@ -1592,7 +1631,7 @@ __TestJob(void)
     CHECK(g_readCount == 3);
     CHECK(g_yieldCount == 1);
     CHECK(g_sleepCount == 1);
-    CHECK(g_drawCount == 2);
+    CHECK(g_drawCount == 2 && g_rowsCount == 2);
     CHECK(g_errorCount == 1);
     CHECK(strstr(&g_lastLog[0], "message 1") != NULL);
 
@@ -1698,6 +1737,7 @@ main(void)
     __TestReadFailure();
     __TestMalformed();
     __TestJob();
+    CHECK(__CountMappings() == 0 && g_refusedFrees == 0);
     printf("syslogd reader tests passed\n");
     return 0;
 }

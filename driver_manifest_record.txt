@@ -38,6 +38,10 @@ manifest modules/graphics/bcm-display/module/bcm-display.yaml
   compatible brcm,bcm2712-hvs
   compatible brcm,bcm2712-pixelvalve0
   compatible brcm,bcm2712-hdmi0
+manifest modules/graphics/fb-display/fb-display.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x2100
+  vendor 0xffef: 0x40
 manifest modules/graphics/v3d/module/v3d.yaml
   accepted
   class 0x0, subclass 0x0, capabilities 0x28

@@ -29,7 +29,7 @@ __TestMapCleanup(
         assert(memcmp(&view, &original, sizeof(view)) == 0);
         assert(context->Allocations.count == 1);
         allocation = MSAllocationLookup(context, address);
-        assert(allocation != NULL && allocation->SHM.CleanupPending);
+        assert(allocation != NULL && allocation->SHM.CleanupState == MSRestrictedCleanupPending);
         assert(__Page(address)->Flags != 0);
 
         // Failed retries must preserve the allocation without creating another.

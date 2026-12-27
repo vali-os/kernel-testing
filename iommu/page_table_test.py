@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "testing"))
 import arm64_modules
 
-IOMMU = Path("kernel/memory/dma/iommu")
+IOMMU = Path("kernel/memory/dma/iommu/backend")
 HEADERS = Path("kernel/include/dma/iommu")
 TABLE = IOMMU / "page-table.c"
 SMMU = Path(arm64_modules.module_dir("smmu-stage2"))

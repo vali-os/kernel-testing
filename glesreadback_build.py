@@ -1,7 +1,8 @@
 """Build the GLES read-back test (testing/target/glesreadback) against a Mesa build directory.
 
-testing/gleswindow_build.py builds the GLES window test with the functions of
-this file. class Program below says what differs between the two.
+testing/gleswindow_build.py and testing/glescompose_build.py build the GLES
+window test and the GLES compose test with the functions of this file. class
+Program below says what differs between them.
 
 One command builds the program for the platform the Mesa build is for:
 
@@ -66,13 +67,16 @@ class Program:
     include_dirs: More directories with headers of the program.
     vali_sources: Sources that only the Vali program has.
     vali_clients: Client code of contracts that the Vali program calls itself.
-                  The Mesa build generated it (src/vali in the Mesa build)."""
+                  The Mesa build generated it (src/vali in the Mesa build).
+    outside_sources: Sources from another repository that every platform
+                     builds, each with the flags it needs: (path, [flags])."""
     name: str
     directory: Path
     sources: tuple
     include_dirs: tuple = ()
     vali_sources: tuple = ()
     vali_clients: tuple = ()
+    outside_sources: tuple = ()
 
     def entry(self, system):
         return self.directory / ('main_vali.c' if system == 'vali' else 'main_host.c')
@@ -181,6 +185,7 @@ def program_sources(mesa, program):
     """The sources of a program with the flags that each one needs besides
     those of compile_flags."""
     sources = [(path, []) for path in program.sources + (program.entry(mesa.system),)]
+    sources += list(program.outside_sources)
     if mesa.system == 'vali':
         sources += [(path, []) for path in program.vali_sources]
         sources += [(mesa.path / VALI_CLIENT_DIR / name, GENERATED_WARNINGS) for name in program.vali_clients]

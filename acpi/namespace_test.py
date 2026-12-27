@@ -19,7 +19,11 @@ answered:
             missing name, operation regions without a handler (embedded
             controller, GPIO), firmware RAM and refused kernel RAM. The load
             goes on and the summary line counts the failures.
-  bad-root  two roots with overlapping buses: the whole list is rejected.
+  bad-root  two roots with overlapping buses: the later one is left out.
+  bad-windows    a root with a wrong bus range is left out. Windows with a
+                 wrong length, windows that overlap, windows that can't be
+                 used and a window of an earlier root cost only themselves,
+                 and translated DMA keeps out of them.
   repeat-page    AML reads one configuration page twice and writes it.
                  Each access registers the page and removes it again, and
                  the fake kernel refuses a page that is still registered,
@@ -72,7 +76,7 @@ GPE blocks in I/O ports) and a DSDT shaped like QEMU q35's:
                  up with OS_ETIMEOUT.
 
 Every scenario checks that deviced queued the AML thread as a detached job
-and the SCI job (x86) as a job of the main unit, both with a 64 KiB stack.
+and the SCI job (x86) as a job of the main unit, both with the default stack.
 
 --dsdt <file> loads a DSDT from a firmware dump instead (any address maps as
 zeroed memory) and prints the summary line. It is meant for a local
@@ -104,7 +108,7 @@ FIRMWARE = 'services/deviced/firmware/acpi/'
 # of each device. namespace.c runs it on the AML thread, so both are linked
 # here too. testing/acpi/acpi_bus_test.py tests them.
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
-                                        'pci-dma.c', 'pci-roots.c', 'pci-routing.c', 'devices.c', 'resources.c',
+                                        'pci-dma.c', 'pci-motherboard.c', 'pci-roots.c', 'pci-routing.c', 'devices.c', 'resources.c',
                                         'sci.c', 'sci-registers.c', 'sleep.c', 'evaluate.c')]
 # namespace.c runs the evaluation of evaluate.c, which checks the packed
 # values with the readers of libddk. The libddk file also sends requests, so
@@ -202,7 +206,7 @@ def dsdt_pci():
         # Present but not enabled: AcpiGetDevices passes it on, and the root
         # scan must skip it.
         pci_root('PCI1', 1, 0, 0xff, aml.method('_STA', 0, aml.return_(aml.ONE))),
-        pci_root('PCI2', 2, 0, 0xff, windows=[aml.dword_memory(0x20000000, 0x2fffffff)])))
+        pci_root('PCI2', 2, 0, 0xff, windows=[aml.dword_memory(0x40000000, 0x4fffffff)])))
 
 
 def dsdt_dma():
@@ -250,6 +254,62 @@ def dsdt_bad_root():
         '\\_SB',
         pci_root('PCI0', 0, 0, 0x3f),
         pci_root('PCI1', 0, 0x20, 0xff)))
+
+
+def dsdt_bad_windows():
+    """Roots with faults in _CRS, next to PCI0 without one. PCI1 has the wrong
+    bus range. PCI2 has one window of each kind of fault. PCI3 names a window of
+    PCI0 and one of its own."""
+    wrong_bus = aml.device('PCI1', aml.name('_HID', aml.string('PNP0A08')), aml.name('_CID', aml.string('PNP0A03')),
+                           aml.name('_SEG', aml.integer(1)), aml.name('_CCA', aml.ONE),
+                           aml.name('_CRS', aml.resource_template(aml.word_bus_numbers(0, 0xff, length=0x80))))
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        pci_root('PCI0', 0, 0, 0x3f),
+        wrong_bus,
+        pci_root('PCI2', 2, 0, 0xff, windows=[
+            aml.dword_memory(0x40000000, 0x4fffffff, length=0x1000),
+            aml.dword_memory(0x50000000, 0x500fffff),
+            aml.dword_memory(0x50080000, 0x501fffff),
+            aml.dword_memory(0x60000000, 0x600fffff, subtractive=True),
+            aml.dword_memory(0x61000000, 0x610fffff, source='\\_SB.PCI0')]),
+        pci_root('PCI3', 3, 0, 0xff, windows=[
+            aml.dword_memory(0x3ef00000, 0x3fffffff),
+            aml.dword_memory(0x70000000, 0x700fffff)])))
+
+
+def motherboard(path, *descriptors, hid=None, cid=None):
+    ids = [aml.name('_HID', hid or aml.eisa_id('PNP0C02'))] + ([] if cid is None else [aml.name('_CID', cid)])
+    return aml.device(path, *ids, aml.name('_CRS', aml.resource_template(*descriptors)))
+
+
+def dsdt_motherboard():
+    """Motherboard devices of every kind. MB00 has one descriptor of each kind
+    and more of them than the ACPI device bus keeps. MB03 is hidden, MB04 has a
+    _CRS that fails, and MB06 sits below a device whose _STA fails."""
+    missing = aml.return_(aml.reference('\\OSYS'))
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        pci_root('PCI0', 0, 0, 0x3f, aml.device(
+            'LPCB', aml.name('_ADR', aml.integer(0x001f0000)),
+            motherboard('MB00', aml.io(0x400, 0x80), aml.fixed_io(0x92, 1), aml.irq(9),
+                        aml.memory24(0xfed400, 0x5000), aml.memory32(0xfed10000, 0x8000),
+                        aml.fixed_memory32(0xfed90000, 0x4000), aml.word_io(0x1800, 0x18ff),
+                        aml.dword_memory(0xe0000000, 0xefffffff), aml.qword_memory_consumer(0x4000000000, 0x400000ffff),
+                        aml.extended_memory(0x5000000000, 0x5000000fff), aml.word_memory(0x1000, 0x1fff),
+                        aml.dword_memory(0x20000000, 0x2000ffff, length=0x1000)))),
+        motherboard('MB01', aml.fixed_memory32(0xfed1c000, 0x4000), hid=aml.string('PNP0C01')),
+        motherboard('MB02', aml.fixed_memory32(0xfed45000, 0x1000), hid=aml.string('VALI0009'),
+                    cid=aml.package(aml.string('VALI000A'), aml.eisa_id('PNP0C02'))),
+        aml.device('MB03', aml.name('_HID', aml.eisa_id('PNP0C02')), aml.method('_STA', 0, aml.return_(aml.ZERO)),
+                   aml.name('_CRS', aml.resource_template(aml.fixed_memory32(0x30000000, 0x1000)))),
+        aml.device('MB04', aml.name('_HID', aml.eisa_id('PNP0C02')), aml.method('_CRS', 0, missing)),
+        motherboard('MB05', aml.fixed_memory32(0x31000000, 0x1000)),
+        aml.device('FSTA', aml.name('_HID', aml.string('VALI0002')), aml.method('_STA', 0, missing),
+                   motherboard('MB06', aml.fixed_memory32(0x32000000, 0x1000))),
+        aml.device('MB07', aml.name('_HID', aml.eisa_id('PNP0C02'))),
+        aml.device('OTHR', aml.name('_HID', aml.eisa_id('PNP0C0F')),
+                   aml.name('_CRS', aml.resource_template(aml.fixed_memory32(0x33000000, 0x1000))))))
 
 
 def config_device(path, initialize=True):
@@ -360,7 +420,7 @@ def check_pci(run):
                          (2, 2, 0, 0xff, 1, OK, DIRECT, 0xffffffffff, COHERENT)], run.roots
     assert (1, 0, 2, 0, 0x10000000, 0x10000000, 0x2f000000) in run.windows, run.windows
     assert (1, 1, 3, 0x40000000, 0x8000000000, 0x8000000000, 0x8000000000) in run.windows, run.windows
-    assert (2, 0, 2, 0, 0x20000000, 0x20000000, 0x10000000) in run.windows, run.windows
+    assert (2, 0, 2, 0, 0x40000000, 0x40000000, 0x10000000) in run.windows, run.windows
     assert len(run.windows) == 3
     # A device below a translated root passes exactly the memory windows that
     # the namespace reported for the root to DmaDomainCreate, in _CRS order.
@@ -429,9 +489,53 @@ def check_failures(run):
 
 
 def check_bad_root(run):
-    assert run.roots == [], run.roots
-    assert run.log(r'^ACPI PCI: the PCI root list is rejected', level=3)
-    assert run.log(r'^ACPI PCI: root metadata rejected', level=3)
+    # PCI1 has buses of PCI0. Only PCI1 is left out.
+    assert run.roots == [(1, 0, 0, 0x3f, 2, OK, DIRECT, 0xffffffffff, COHERENT)], run.roots
+    assert run.log(r'^ACPI PCI: root \\_SB_.PCI1 is left out: its buses 20-ff of segment 0 overlap those of root '
+                   r'\\_SB_.PCI0$', level=3) and len(run.log(r'^ACPI PCI: ', level=3)) == 1, run.logs
+
+
+# The marks of a window in os/types/pci_window.h.
+KEEP_ONLY, LEFT_OUT = 0x10000000, 0x08000000
+
+
+def check_motherboard(run):
+    ports, memory32, memory64 = 1, 2, 3
+    ranges = [tuple(int(value, 0) for value in line.split()) for line in run.all('motherboard')[:-1]]
+    # PNP0C01 comes first, then PNP0C02 in namespace order.
+    assert ranges == [
+        (memory32, 0xfed1c000, 0x4000),
+        (ports, 0x400, 0x80), (ports, 0x92, 1), (memory32, 0xfed400, 0x5000), (memory32, 0xfed10000, 0x8000),
+        (memory32, 0xfed90000, 0x4000), (ports, 0x1800, 0x100), (memory32, 0xe0000000, 0x10000000),
+        (memory64, 0x4000000000, 0x10000), (memory64, 0x5000000000, 0x1000), (memory32, 0x1000, 0x1000),
+        (memory32, 0x20000000, 0x10000),
+        (memory32, 0xfed45000, 0x1000), (memory32, 0x31000000, 0x1000), (memory32, 0x32000000, 0x1000)], ranges
+    assert run.all('motherboard')[-1] == f'end {ENOENT}'
+    # MB04 logs one line, and nothing else about the ranges is wrong.
+    assert len(run.log(r'^ACPI PCI: ', level=2)) == 1, run.logs
+    assert run.log(r'^ACPI PCI: the address ranges of \\_SB_.MB04 are not known, _CRS failed: AE_', level=2), run.logs
+    assert [root[:5] for root in run.roots] == [(1, 0, 0, 0x3f, 2)], run.roots
+
+
+def check_bad_windows(run):
+    assert [root[:5] for root in run.roots] == [(1, 0, 0, 0x3f, 2), (2, 2, 0, 0xff, 4), (3, 3, 0, 0xff, 2)], run.roots
+    assert run.log(r'^ACPI PCI: root \\_SB_.PCI1 is left out: bus range 0x0-0xff length 0x80 is wrong, '
+                   r'its length does not match$', level=3) and len(run.log(r'^ACPI PCI: ', level=3)) == 1, run.logs
+    windows = [window for window in run.windows if window[0] != 1]
+    assert windows == [(2, 0, 2, KEEP_ONLY, 0x40000000, 0x40000000, 0x10000000),
+                       (2, 1, 2, KEEP_ONLY, 0x50000000, 0x50000000, 0x200000),
+                       (2, 2, 2, LEFT_OUT, 0x60000000, 0x60000000, 0x100000),
+                       (2, 3, 2, LEFT_OUT, 0x61000000, 0x61000000, 0x100000),
+                       (3, 0, 2, 0, 0x70000000, 0x70000000, 0x100000),
+                       (3, 1, 2, LEFT_OUT, 0x3ef00000, 0x3ef00000, 0x1100000)], windows
+    # A translated domain keeps out of every one of them, and the kernel sees
+    # no mark of deviced.
+    domain = [window for window in run.domain_windows if window[0] != 1]
+    assert domain == [window[:3] + (0,) + window[4:] for window in windows], domain
+    faults = run.log(r'^ACPI PCI: root .* window', level=2)
+    assert len(faults) == 5, faults
+    assert run.log(r'^acpi: PCI root \\_SB_.PCI2 segment 2 buses 00-ff, 2 windows, DMA direct \(0\)$'), run.logs
+    assert run.log(r'^acpi: PCI root \\_SB_.PCI3 segment 3 buses 00-ff, 1 windows, DMA direct \(0\)$'), run.logs
 
 
 VENDOR_DEVICE = 0x000c1b36
@@ -617,6 +721,8 @@ SCENARIOS = [
     ('incoherent', dsdt_bad_root, ['dma=incoherent'], None),
     ('failures', dsdt_failures, ['dma=direct', 'read=\\_SB.FRAM.VALU'], check_failures),
     ('bad-root', dsdt_bad_root, ['dma=direct'], check_bad_root),
+    ('bad-windows', dsdt_bad_windows, ['dma=direct'], check_bad_windows),
+    ('motherboard', dsdt_motherboard, ['dma=direct', 'motherboard'], check_motherboard),
     ('repeat-page', dsdt_config, ['dma=direct'] + CONFIG_READS, check_repeat_page),
     ('ecam-refused', dsdt_config, ['dma=direct', 'ecam-busy', 'read=\\_SB.PCI0.RP1.VIDV'], check_ecam_refused),
     ('host', dsdt_config, ['dma=direct', 'host=0,0,255,ecam'] + CONFIG_READS, check_host),
@@ -1115,15 +1221,27 @@ MUTATIONS = [
     (FIRMWARE + 'namespace.c', "    if (!AcpiGbl_ReducedHardware) {\n        sciStatus = AcpiSciPrepare();\n    }\n\n    // A timed out load is not tried again. The AML thread may still be\n    // running it, so a new request would wait behind it, and ACPICA can't\n    // load a namespace twice.\n    status = __StartAmlThread();\n",
      '    status = __StartAmlThread();\n    if (!AcpiGbl_ReducedHardware) {\n        sciStatus = AcpiSciPrepare();\n    }\n',
      'the SCI is prepared after the AML thread started'),
-    (FIRMWARE + 'pci-roots.c', "    if ((value & 3) != 3) {\n        return AE_OK;", "    if (0) {\n        return AE_OK;",
+    (FIRMWARE + 'pci-roots.c', "    if ((value & 3) != 3) {\n        __FreeRoot(root);", "    if (0) {\n        __FreeRoot(root);",
      'a root that _STA hides is listed'),
-    (FIRMWARE + 'pci-roots.c', '            goto invalid;\n        }\n    }\n\n    root->Value.Id',
-     '            break;\n        }\n    }\n\n    root->Value.Id', 'overlapping roots are accepted'),
-    (FIRMWARE + 'pci-roots.c', '        root->Value.BusEnd = (uint8_t)maximum;', '        root->Value.BusEnd = 0xff;',
+    (FIRMWARE + 'pci-roots.c', '            status = AE_BAD_DATA;\n            goto leave_out;\n', '            continue;\n',
+     'overlapping roots are accepted'),
+    (FIRMWARE + 'pci-roots.c', '    __FreeRoot(root);\n    return status == AE_NO_MEMORY ? status : AE_OK;',
+     '    __FreeRoot(root);\n    return status;', 'a bad root ends the scan'),
+    (FIRMWARE + 'pci-roots.c', '    } else if (address->ResourceSource.StringLength) {', '    } else if (0) {',
+     'a window of another device is used'),
+    (FIRMWARE + 'pci-roots.c', '    __LeaveOutSharedWindows(root);\n', '', 'a window of an earlier root is used'),
+    ('services/deviced/bus/pci/dma.c', '    entry->Attributes &= PCI_WINDOW_PREFETCHABLE;\n', '',
+     'the kernel gets the marks of deviced'),
+    (FIRMWARE + 'pci-roots.c', '    root->Value.BusEnd = (uint8_t)maximum;', '    root->Value.BusEnd = 0xff;',
      'the bus range end is lost'),
     (FIRMWARE + 'pci-roots.c', '            value.Attributes = PCI_WINDOW_PREFETCHABLE;', '',
      'prefetchable windows are not marked'),
     (FIRMWARE + 'pci-roots.c', '    __LogRoot(root);\n', '', 'roots are not logged'),
+    (FIRMWARE + 'pci-roots.c', '    AcpiPciReadMotherboard();\n', '', 'the motherboard ranges are not read'),
+    (FIRMWARE + 'pci-motherboard.c', '        return status == AE_NO_MEMORY ? status : AE_OK;', '        return status;',
+     'a motherboard device that fails ends the list'),
+    (FIRMWARE + 'pci-motherboard.c', 'AcpiGetDevices(ids[i], __ReadMotherboardDevice, NULL, NULL);',
+     'AcpiGetDevices(NULL, __ReadMotherboardDevice, NULL, NULL);', 'every device is taken for a motherboard device'),
     (FIRMWARE + 'pci-roots.c', '    return AcpiPciRoute(bus, query, &result->Interrupt);',
      '    return AcpiPciRoute(root->Handle, query, &result->Interrupt);', 'bridges are not followed'),
     (FIRMWARE + 'pci-routing.c', '#else\n#define __DIRECT_GSI_CONFORM (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED | \\\n'

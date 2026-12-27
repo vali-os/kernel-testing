@@ -13,11 +13,14 @@ line, and the log has no FAIL line of it and no kernel panic. A run without
 the last line fails at --timeout.
 
 The runner also counts two kinds of lines and reports them without failing:
-"was in invalid state" from the kernel's scheduler and "wake failed". They come
-from a futex wake that meets a timeout or a broken wait. That fault is known,
-and stage 3 of the design fixes it. The kernel drops log messages when they come
-faster than it prints them. The runner reports how many, as the two counts are
-too low then. threadend logs its result lines when its busy threads have ended.
+"was in invalid state" from the kernel's scheduler and "wake failed". They came
+from a futex wake that met a timeout or a broken wait. Stage 3 of the design is
+built, and the futex no longer gives these lines for it. The kernel mutex can
+still give the first one. SchedulerQueueObject warns when the wait of the thread
+it wakes was just broken, by a signal or because the thread is being ended, or
+has just timed out. The kernel drops log messages when they come faster than it
+prints them. The runner reports how many, as the two counts are too low then.
+threadend logs its result lines when its busy threads have ended.
 
 The system image is deleted after the run unless --keep-images is given.
 results.json in --output holds the checks and the lines that prove them.
@@ -62,7 +65,7 @@ LAST_FAIL = re.compile(r'threadend: FAIL (\d+) of (\d+) cases')
 RUNNING = re.compile(r'threadend: running (\S+) with (\d+) rounds')
 CORE_ONLINE = re.compile(r'CpuCoreStart (\d+) is online')
 
-# Lines of the known futex fault, which are only counted.
+# Lines of a wake that meets a timeout or a broken wait, which are only counted.
 KNOWN_FAULTS = {'invalid_state': 'was in invalid state', 'wake_failed': 'wake failed'}
 DROPPED = re.compile(r'\[log\] (\d+) messages were dropped')
 

@@ -40,7 +40,6 @@ def main():
                   ("testing/include", "kernel", "kernel/include", "librt/libos/include")]
         flags += ["-isystem" + str(ROOT / path) for path in
                   ("librt/libds/include", "librt/libddk/include", "boot/include")]
-        flags += ["-iquote", str(ROOT / "kernel/handles")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         binary = str(output / "shm-restricted")
         sources = ("testing/shm_restricted_test.c", "librt/libds/hashtable.c",
@@ -52,11 +51,12 @@ def main():
         subprocess.run([binary], check=True, env=environment, timeout=10)
         if args.mutation_check:
             source = (ROOT / "kernel/handles/set.c").read_text()
-            before = "source->Resource = view->Buffer->ID;"
+            before = "source->Resource = SHMViewBufferID(view);"
             assert source.count(before) == 1
             mutant = output / "handle-set-mutant.c"
             mutant.write_text(source.replace(before, "source->Resource = handle; (void)view;"))
-            command = flags + ['-DHANDLE_SET_SOURCE="' + str(mutant) + '"']
+            command = flags + ['-DHANDLE_SET_SOURCE="' + str(mutant) + '"',
+                               "-iquote", str(ROOT / "kernel/handles")]
             subprocess.run(command + [str(ROOT / path) for path in sources] + ["-o", binary], check=True)
             result = subprocess.run([binary], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=environment, timeout=10)

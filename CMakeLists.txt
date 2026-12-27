@@ -231,6 +231,12 @@ add_test(NAME shm_host_runner_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_host_runner_test.py)
 add_test(NAME code_mapping_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/code_mapping_test.py --mutation-check)
+add_test(NAME user_stack_free_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/user_stack_free_test.py --mutation-check)
+add_test(NAME page_fault_commit_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/page_fault_commit_test.py --mutation-check)
+add_test(NAME syscall_range_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/syscall_range_test.py --mutation-check)
 add_test(NAME cache_model_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/cache_model_test.py --mutation-check)
 add_test(NAME file_transfer_test
@@ -556,6 +562,14 @@ add_test(NAME ipc_send_nowait_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ipc_send_nowait_test.py --mutation-check)
 add_test(NAME gracht_vali_link_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_vali_link_test.py --mutation-check)
+add_test(NAME gracht_buffer_pool_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_buffer_pool_test.py --mutation-check)
+add_test(NAME gracht_server_buffers_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_server_buffers_test.py --mutation-check)
+add_test(NAME gracht_worker_pool_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_worker_pool_test.py --mutation-check)
+add_test(NAME gracht_threads_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/gracht_threads_test.py --mutation-check)
 add_test(NAME kernel_stack_cache_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_stack_cache_test.py --mutation-check)
 add_test(NAME memory_space_client_test
@@ -590,12 +604,18 @@ add_test(NAME rpi5_early_serial_config_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/rpi5_early_serial_config_test.py)
 add_test(NAME scheduler_timeout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_timeout_test.py --mutation-check)
+add_test(NAME futex_wake_timeout_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/futex_wake_timeout_test.py --mutation-check)
 add_test(NAME txu_message_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/txu_message_test.py --mutation-check)
 add_test(NAME thread_end_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_test.py --mutation-check)
 add_test(NAME thread_end_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_boot_test.py)
+add_test(NAME thread_create_flags_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_create_flags_test.py --mutation-check)
+add_test(NAME thread_flags_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_flags_boot_test.py)
 add_test(NAME driver_end_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/driver_end_boot_test.py)
 add_test(NAME client_reader_test
@@ -608,6 +628,10 @@ add_test(NAME deadline_clock_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/deadline_clock_test.py --mutation-check)
 add_test(NAME x86_timer_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_timer_test.py --mutation-check)
+add_test(NAME x86_extended_state_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_extended_state_test.py --mutation-check)
+add_test(NAME kernel_registers_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_registers_test.py --mutation-check)
 add_test(NAME time_sleep_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/time_sleep_test.py --mutation-check)
 add_test(NAME semaphore_wait_test
@@ -626,6 +650,8 @@ add_test(NAME processd_load_file_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/processd_load_file_test.py --mutation-check)
 add_test(NAME libc_exit_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_exit_test.py --mutation-check)
+add_test(NAME libc_malloc_unmap_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/libc_malloc_unmap_test.py --mutation-check)
 add_test(NAME shm_device_persistent_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/shm_device_persistent_test.py)
 add_test(NAME shm_device_walk_test

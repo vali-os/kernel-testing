@@ -44,7 +44,7 @@
 #define __VALI_ARM64_GICV3_REGISTERS_H__
 #define __VALI_ARM64_ITS_ACCESSORS_H__
 
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <dma/doorbell.h>
 #include <mutex.h>
 
@@ -454,7 +454,7 @@ MutexUnlock(
 }
 
 // The registry of the interrupt core: a duplicate identity is refused with
-// OS_EEXISTS, as kernel/components/ic.c does. IDs start at 1.
+// OS_EEXISTS, as kernel/interrupts/controller/controller.c does. IDs start at 1.
 oserr_t
 CreateInterruptMessageController(
     _In_  const InterruptMessageControllerIdentity_t* identity,

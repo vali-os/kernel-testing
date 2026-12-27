@@ -1301,8 +1301,8 @@ MUTATIONS = (
      "    return __IsNewWorstCase(last->PassMax, current->PassMax, budget) ||\n           ",
      "    return ",
      ["latency_test"]),
-    ("a new longest lock wait not reported", "services/netd/runtime/latency.c",
-     "           __IsNewWorstCase(last->LockWaitMax, current->LockWaitMax, budget) ||\n",
+    ("a new longest end of a pass not reported", "services/netd/runtime/latency.c",
+     "           __IsNewWorstCase(last->EndPassMax, current->EndPassMax, budget) ||\n",
      "",
      ["latency_test"]),
     ("a new latest timer not reported", "services/netd/runtime/latency.c",
@@ -1321,6 +1321,11 @@ MUTATIONS = (
      "return now - last->Time >= NET_NANOSECONDS_PER_SECOND;",
      "return true;",
      ["latency_test"]),
+    # A stop of the stack while another thread uses it.
+    ("a stop ignores a receive hook that is inside the bridge", "services/netd/stack/wire/bridge/bridge.c",
+     "    if (!NetGateIsEmpty(&bridge->RxGate)) {\n        return false;\n    }\n\n",
+     "",
+     ["stack_shutdown_test"]),
     # What two threads or only the log can show.
     ("a refused connect ends the socket", "services/netd/stack/api/inet/stream.c",
      "    if (oserr != OS_EOK) {\n        return oserr;\n    }\n    record->Stream.State = NET_INET_STREAM_CONNECTING;\n",

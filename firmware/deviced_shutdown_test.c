@@ -131,6 +131,60 @@ sys_device_event_device_update_all(gracht_server_t* server, const uuid_t deviceI
     return 0;
 }
 
+// The driver_ended events that deviced sends to one client, in order. A test can
+// make one fail, and can make the registration of a client fail.
+struct __EndedEvent {
+    gracht_conn_t Client;
+    uuid_t        DeviceId;
+};
+
+static struct __EndedEvent g_endedEvents[8];
+static unsigned int        g_endedCount;
+static int                 g_failEnded;
+static gracht_conn_t       g_registeredClients[8];
+static unsigned int        g_registeredClientCount;
+static int                 g_failRegisterClient;
+
+int
+sys_device_event_driver_ended_single(gracht_server_t* server, const gracht_conn_t client, const uuid_t deviceId)
+{
+    unsigned int i = 0;
+
+    (void)server;
+    // The job of the driver's exit sends it with no lock held.
+    CHECK(g_depth == 0);
+    // gracht only sends an event to a client that was registered.
+    while (i < g_registeredClientCount && g_registeredClients[i] != client) {
+        i++;
+    }
+    CHECK(i < g_registeredClientCount);
+    CHECK(g_endedCount < sizeof(g_endedEvents) / sizeof(g_endedEvents[0]));
+    g_endedEvents[g_endedCount++] = (struct __EndedEvent) { client, deviceId };
+    if (g_failEnded) {
+        g_failEnded = 0;
+        return -1;
+    }
+    return 0;
+}
+
+int
+gracht_server_register_client(const struct gracht_message* message)
+{
+    if (g_failRegisterClient) {
+        g_failRegisterClient = 0;
+        errno = ENOMEM;
+        return -1;
+    }
+    for (unsigned int i = 0; i < g_registeredClientCount; i++) {
+        if (g_registeredClients[i] == message->client) {
+            return 0;
+        }
+    }
+    CHECK(g_registeredClientCount < sizeof(g_registeredClients) / sizeof(g_registeredClients[0]));
+    g_registeredClients[g_registeredClientCount++] = message->client;
+    return 0;
+}
+
 static int
 __TestShutdownReply(struct gracht_message* message, oserr_t result)
 {
@@ -327,6 +381,10 @@ __ResetFixture(void)
     g_diagnosticCount = 0;
     g_recordNotices = 0;
     g_queuedJobCount = 0;
+    g_endedCount = 0;
+    g_failEnded = 0;
+    g_registeredClientCount = 0;
+    g_failRegisterClient = 0;
     g_sleepHook = NULL;
     g_sleepLimit = 0;
     g_dmaDrainHook = NULL;

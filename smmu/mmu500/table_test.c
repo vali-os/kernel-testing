@@ -17,7 +17,7 @@
  * Exact permissions, shared page paths, delayed walks and generic DMA lifetimes.
  */
 #include "model.h"
-#include "../../../kernel/memory/dma/private.h"
+#include "../../../kernel/memory/dma/space/private.h"
 #include <string.h>
 
 static void __Mappings(enum DMADirection direction)

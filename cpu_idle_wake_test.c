@@ -73,13 +73,6 @@ InterruptSetActiveStatus(
     abort();
 }
 
-void
-InterruptsSetPriority(
-    _In_ uint32_t priority)
-{
-    abort();
-}
-
 unsigned int
 ThreadFlags(
     _In_ Thread_t* thread)

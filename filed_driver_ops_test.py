@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
     # _POSIX_C_SOURCE hides, so it is built once with the default features.
     runtime = []
     for path in ('client_config.c', 'buffer_pool.c', 'stream_pool_registry.c', 'shared.c',
-                 'hashtable.c', 'control.c', 'crc.c', 'stack.c'):
+                 'hashtable.c', 'control.c', 'crc.c'):
         runtime.append(str(output / ('gracht-' + path.replace('.c', '.o'))))
         subprocess.run([flag for flag in grachtFlags
                         if flag not in ('-D_POSIX_C_SOURCE=200809L', '-Werror')] +
@@ -247,7 +247,22 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-driver-ops-') as directory:
                   '                  context->message_id, errno);\n'
                   '        }\n')
         assert header.count(logged) == 1
+        client = (ROOT / GRACHT / 'client.c').read_text()
+        poolFirst = ('    if (!buffer->data || gracht_buffer_pool_release(client->recv_pool, buffer->data)) {\n'
+                     '        return 0;\n    }\n')
+        streamReturn = '    isReturned = gracht_stream_pool_registry_release(&client->stream_recv_pools, buffer->data);\n'
+        noBuffer = '    if (!client || !buffer) {\n        errno = EINVAL;\n        return -1;\n    }\n\n    // Most answers'
+        assert client.count(poolFirst) == 1 and client.count(streamReturn) == 1 and client.count(noBuffer) == 1
         grachtMutations = [
+            ({'client': client.replace(poolFirst, '    mtx_lock(&client->stream_pools_lock);\n'
+                                       '    mtx_unlock(&client->stream_pools_lock);\n' + poolFirst)},
+             'the return of an answer takes the lock of the stream pools'),
+            ({'client': client.replace(poolFirst, '    if (!buffer->data) {\n        return 0;\n    }\n')},
+             'an answer is not returned to the receive pool'),
+            ({'client': client.replace(streamReturn, '    isReturned = 1;\n')},
+             'an answer is not returned to its stream pool'),
+            ({'client': client.replace(noBuffer, noBuffer.replace(' || !buffer', ''))},
+             'an answer without a buffer is read'),
             ({'client': oldClient}, 'the await does not end the link to its awaiter'),
             ({'client': oldClient, 'header': header.replace(
                 logged, '        gracht_client_abandon(client, context);\n'),

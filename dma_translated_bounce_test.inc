@@ -370,7 +370,7 @@ __CheckBounceLayout(struct __TranslatedFixture* fixture, const struct OSDmaMappi
     SHMSG_t                  probe;
     size_t                   covered = 0;
 
-    assert(bounce->Translated && bounce->MappedLength == mapped);
+    assert(bounce->Mode == SHMDeviceBounceTranslated && bounce->MappedLength == mapped);
     assert(bounce->UnitCount == (length + unit - 1) / unit);
     assert(bounce->BounceMappingLength == bounce->UnitCount * unit);
     for (size_t i = 0; i < bounce->UnitCount; i++) {
@@ -627,7 +627,7 @@ __TestBounceSelection(MSContextSecurity_t* service, MSContextSecurity_t* driver)
     views = g_mapCalls;
     assert(__MapBounce(&fixture, g_buffer->ID, 0, 65536, DMAToDevice, 0, &result) == OS_EOK);
     assert(__PoolFreePages() == freePages && g_mapCalls == views);
-    assert(!__LookupMapping(result.Handle)->Stream.Bounce.Translated);
+    assert(__LookupMapping(result.Handle)->Stream.Bounce.Mode != SHMDeviceBounceTranslated);
     __CheckHardwareID(&fixture, 0, result.InlineSegment.Address, 65536, DMAToDevice, __RAM_BASE);
     assert(ScResourceRelease(result.Handle) == OS_EOK);
     assert(DestroyHandle(g_buffer->ID) == OS_EOK);
@@ -662,7 +662,7 @@ __TestBounceSelection(MSContextSecurity_t* service, MSContextSecurity_t* driver)
     assert(__MapBounce(&fixture, g_buffer->ID, 0, 4096, DMAToDevice, 0, &result) == OS_EOK);
     __CheckPublishedSegment(&result, 4096);
     __CheckBounceLayout(&fixture, &result, 4096, 4096);
-    assert(__LookupMapping(result.Handle)->Stream.Bounce.Translated);
+    assert(__LookupMapping(result.Handle)->Stream.Bounce.Mode == SHMDeviceBounceTranslated);
     assert(ScResourceRelease(result.Handle) == OS_EOK);
 
     // A pool above the limit cannot help. The address core rejects the
@@ -1587,7 +1587,9 @@ __TestBounceLinkedFailure(MSContextSecurity_t* service, MSContextSecurity_t* dri
 
     // Abandoned to recovery, with all of its storage.
     mapping = fixture.Contexts[0]->Mappings;
-    assert(mapping != NULL && mapping->Lifetime.Abandoned && mapping->AddressMapping != NULL);
+    assert(mapping != NULL &&
+           mapping->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned &&
+           mapping->AddressMapping != NULL);
     assert(mapping->Stream.Bounce.UnitCount == 2);
     assert(mapping->Stream.Bounce.Units[0].Owner != NULL && mapping->Stream.Bounce.Units[1].Owner != NULL);
     assert(__PoolFreePages() == freePages - 2 && __RamBounceViews() == 1 && g_liveViews == 2);
@@ -1841,7 +1843,8 @@ __TestBounceHandleExit(MSContextSecurity_t* service, MSContextSecurity_t* driver
     assert(DestroyHandle(result.Handle) == OS_EOK);
     assert(DestroyHandle(g_buffer->ID) == OS_EOK);
     __Drain();
-    assert(g_buffer != NULL && fixture.Contexts[0]->Mappings == mapping && mapping->Lifetime.Abandoned);
+    assert(g_buffer != NULL && fixture.Contexts[0]->Mappings == mapping &&
+           mapping->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned);
     assert(mapping->Stream.Bounce.SourceMapping != 0 && g_liveViews == 2);
     assert(__PoolFreePages() == freePages - 2);
 

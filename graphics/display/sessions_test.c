@@ -322,6 +322,7 @@ __TestInvalidService(void)
     struct DisplayControlCheck     check = DisplayTestControlCheck(&control);
     struct DisplaySessionHandleOps handleCalls = DisplayTestHandleCalls(&handles);
     struct DisplayService*         service = NULL;
+    oserr_t                        status;
 
     DisplayTestBackendInitialize(&backend);
     calls = DisplayTestBackendCalls(&backend);
@@ -354,6 +355,20 @@ __TestInvalidService(void)
            OS_EINVALPARAMS);
     assert(service == NULL);
 
+    // Every kind of hardware the contract names is accepted, and no other number.
+    handleCalls = DisplayTestHandleCalls(&handles);
+    for (uint32_t kind = 0; kind <= CTT_DISPLAYBACKEND_FIRMWARE + 1U; kind++) {
+        info.Backend = (enum DisplayBackendKind)kind;
+        status = DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service);
+        if (kind < CTT_DISPLAYBACKEND_TEST || kind > CTT_DISPLAYBACKEND_FIRMWARE) {
+            assert(status == OS_EINVALPARAMS && service == NULL);
+            continue;
+        }
+        assert(status == OS_EOK && DisplayServiceDestroy(service) == OS_EOK);
+        service = NULL;
+    }
+    info.Backend = DisplayBackendTest;
+
     // With both calls the same arguments make a service.
     handleCalls = DisplayTestHandleCalls(&handles);
     assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service) == OS_EOK);
@@ -377,23 +392,43 @@ __StopService(
 
 /**
  * A request waits for the module lock while the module stops the service. When it gets
- * the lock the service is gone, and the request is refused without a look at it.
+ * the lock the service is gone, and the request is refused without a look at it. So are
+ * the requests that come later, and none of them is worth a line in the log.
  */
 static void
 __TestStopWhileRequestWaits(void)
 {
-    struct DisplayTestFixture    fixture;
-    struct DisplayTestPeer       peer;
-    struct ctt_displaysessionref session;
-    struct ctt_displayoutputinfo output;
+    struct DisplayTestFixture      fixture;
+    struct DisplayTestPeer         peer;
+    struct ctt_displaysessionref   session;
+    struct ctt_displayoutputinfo   output;
+    struct ctt_displayobjectref    image = { 0 };
+    struct DisplayControlCheck     check = DisplayTestControlCheck(&fixture.Control);
+    struct DisplaySessionHandleOps handleCalls = DisplayTestHandleCalls(&fixture.Handles);
+    struct DisplayBackend          calls = DisplayTestBackendCalls(&fixture.Backend);
+    struct DisplayDeviceInfo       info = DisplayTestDeviceInfo();
 
     DisplayTestStart(&fixture, "stop-waits");
     DisplayTestConnect(&fixture, &peer);
     assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, 0, &session) == OS_EOK);
     g_displayTestLock.OnTake = __StopService;
     g_displayTestLock.OnTakeContext = &fixture;
-    assert(DisplayTestGetOutput(&fixture, &peer, &session, 0, &output) == OS_EPERMISSIONS);
+    assert(DisplayTestGetOutput(&fixture, &peer, &session, 0, &output) == OS_ENOENT);
     assert(output.ModeCount == 0 && fixture.Service == NULL);
+
+    DisplayTestUpdateRows(&fixture, &peer, &session, &image, 0, 1);
+    assert(DisplayTestGetOutput(&fixture, &peer, &session, 0, &output) == OS_ENOENT);
+    assert(g_displayTestErrors == 0 && g_displayTestWarnings == 0);
+
+    // The same server can serve the contract again.
+    assert(DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &fixture.Service) ==
+           OS_EOK);
+    assert(DisplayProtocolAttach(fixture.Server, fixture.Service, DisplayHostAuthenticate,
+                                 &g_displayTestLock.Mutex) == OS_EOK);
+    assert(DisplayTestOpen(&fixture, &peer, DISPLAY_COMMON_VERSION, 0, &session) == OS_EOK);
+    usched_mtx_lock(&g_displayTestLock.Mutex);
+    __StopService(&fixture);
+    usched_mtx_unlock(&g_displayTestLock.Mutex);
     gracht_client_shutdown(peer.Client);
     gracht_server_request_shutdown(fixture.Server);
     (void)gracht_server_handle_event(fixture.Server, fixture.Listener, 0);

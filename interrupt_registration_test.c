@@ -13,26 +13,63 @@
 #undef MAX_SUPPORTED_INTERRUPTS
 #define MAX_SUPPORTED_INTERRUPTS INTERRUPT_TEST_TABLE_SIZE
 #endif
-// interrupt_table_test.py swaps in mutated copies of interrupts.c and group.c.
-#ifndef INTERRUPTS_SOURCE
-#define INTERRUPTS_SOURCE "../kernel/interrupts/interrupts.c"
+// interrupt_table_test.py swaps in mutated copies of the resources, core,
+// controller, chain, group, and priv sources.
+#ifndef RESOURCES_SOURCE
+#define RESOURCES_SOURCE "../kernel/interrupts/resources/resources.c"
 #endif
-#include INTERRUPTS_SOURCE
+#ifndef CORE_TABLE_SOURCE
+#define CORE_TABLE_SOURCE "../kernel/interrupts/core/table.c"
+#endif
+#ifndef CORE_ONESHOT_SOURCE
+#define CORE_ONESHOT_SOURCE "../kernel/interrupts/core/oneshot.c"
+#endif
+#ifndef CORE_LIFECYCLE_SOURCE
+#define CORE_LIFECYCLE_SOURCE "../kernel/interrupts/core/lifecycle.c"
+#endif
+#ifndef CORE_DISPATCH_SOURCE
+#define CORE_DISPATCH_SOURCE "../kernel/interrupts/core/dispatch.c"
+#endif
+#include RESOURCES_SOURCE
+#include CORE_TABLE_SOURCE
+#include CORE_ONESHOT_SOURCE
+#include CORE_LIFECYCLE_SOURCE
+#include CORE_DISPATCH_SOURCE
 #include "../librt/libds/sparse_array.c"
 // interrupt_table_test.py also swaps in mutated copies of chain.c.
 #ifndef CHAIN_SOURCE
-#define CHAIN_SOURCE "../kernel/interrupts/chain.c"
+#define CHAIN_SOURCE "../kernel/interrupts/chain/chain.c"
 #endif
 #include CHAIN_SOURCE
-// interrupt_table_test.py also swaps in mutated copies of ic.c.
-#ifndef IC_SOURCE
-#define IC_SOURCE "../kernel/components/ic.c"
+// interrupt_table_test.py also swaps in mutated copies of the controller files.
+#ifndef CONTROLLER_LINE_SOURCE
+#define CONTROLLER_LINE_SOURCE "../kernel/interrupts/controller/line.c"
 #endif
-#include IC_SOURCE
+#ifndef CONTROLLER_MESSAGE_SOURCE
+#define CONTROLLER_MESSAGE_SOURCE "../kernel/interrupts/controller/message.c"
+#endif
+#ifndef CONTROLLER_ROUTING_SOURCE
+#define CONTROLLER_ROUTING_SOURCE "../kernel/interrupts/controller/routing.c"
+#endif
+#include CONTROLLER_LINE_SOURCE
+#include CONTROLLER_MESSAGE_SOURCE
+#include CONTROLLER_ROUTING_SOURCE
+#ifndef INIT_SOURCE
+#define INIT_SOURCE "../kernel/interrupts/init.c"
+#endif
+#include INIT_SOURCE
 #ifndef GROUP_SOURCE
-#define GROUP_SOURCE "../kernel/interrupts/group.c"
+#define GROUP_SOURCE "../kernel/interrupts/group/group.c"
+#endif
+#ifndef GROUP_BUS_SOURCE
+#define GROUP_BUS_SOURCE "../kernel/interrupts/group/bus.c"
+#endif
+#ifndef GROUP_REAP_SOURCE
+#define GROUP_REAP_SOURCE "../kernel/interrupts/group/reap.c"
 #endif
 #include GROUP_SOURCE
+#include GROUP_BUS_SOURCE
+#include GROUP_REAP_SOURCE
 // interrupt_table_test.py also swaps in mutated copies of priv.c.
 #ifndef PRIV_SOURCE
 #define PRIV_SOURCE "../kernel/api/priv.c"
@@ -92,8 +129,8 @@ static uint32_t     g_messageVectors;
 static unsigned int g_failEnableCall;
 static int          g_dispatchOnConfigure;
 // The test line's delivery bit (interrupt_oneshot_test.inc): set by an enable
-// of InterruptConfigure and by InterruptLineUnmask, cleared by a disable and
-// by InterruptLineMask.
+// and by the Unmask operation of its line controller, cleared by a disable and
+// by the Mask operation.
 static int          g_lineOpen;
 static _Atomic(unsigned int) g_allocationCalls;
 static unsigned int g_failAllocationCall;
@@ -104,15 +141,88 @@ static int          g_captureDiagnostics;
 static const char*  g_expectedDiagnostic;
 static enum OSSysLogLevel g_expectedDiagnosticLevel;
 static unsigned int g_matchingDiagnostics;
+static char         g_lastMatch[512];
 static unsigned int g_problemDiagnostics;
 static unsigned int g_traceDiagnostics;
 static unsigned int g_allDiagnostics;
 
 static SystemMachine_t g_testMachine;
 
+// Enables or disables an interrupt of the model. The message controllers of the
+// tests and the line controllers (__TestLineSetEnabled) all come here.
+static oserr_t __TestConfigure(const InterruptControllerResource_t* interrupt, int enable);
+
 oserr_t InitializeInterruptTable(void) { return OS_EOK; }
 void InitializeInterruptHandlers(void) { }
-oserr_t PlatformInterruptInitialize(void) { return OS_EOK; }
+static uint32_t
+__TestMessageCapacity(
+    _In_ void* context)
+{
+    (void)context;
+    return g_messageVectors;
+}
+
+static oserr_t
+__TestMessageAllocateOrdinal(
+    _In_    void*                          context,
+    _In_    uint32_t                       ordinal,
+    _InOut_ InterruptControllerResource_t* resource)
+{
+    (void)context;
+    if (ordinal >= g_messageVectors) {
+        return OS_EINVALPARAMS;
+    }
+    resource->TableIndex = 224 + ordinal;
+    resource->Line = (int)resource->TableIndex;
+    resource->Message.Address = 0xFEE02000;
+    resource->Message.Data = (uint32_t)resource->Line;
+    return OS_EOK;
+}
+
+static oserr_t
+__TestMessageSetEnabled(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource,
+    _In_ int                                  enable)
+{
+    (void)context;
+    return __TestConfigure(resource, enable);
+}
+
+static oserr_t
+__TestMessageRelease(
+    _In_ void*                                context,
+    _In_ const InterruptControllerResource_t* resource,
+    _In_ int                                  retire)
+{
+    (void)context;
+    (void)resource;
+    (void)retire;
+    return OS_EOK;
+}
+
+oserr_t
+ArchInterruptInitialize(void)
+{
+    const InterruptMessageControllerIdentity_t source = {
+        .Version = 1,
+        .Kind = InterruptMessageControllerKindPlatform
+    };
+    const struct InterruptMessageBackend backend = {
+        .Operations = {
+            .Capacity = __TestMessageCapacity,
+            .AllocateOrdinal = __TestMessageAllocateOrdinal,
+            .SetEnabled = __TestMessageSetEnabled,
+            .Release = __TestMessageRelease
+        }
+    };
+    uuid_t controllerId;
+
+    if (g_messageVectors == 0) {
+        return OS_EOK;
+    }
+    return CreateInterruptMessageController(&source, &backend, &controllerId);
+}
 void ArchProcessorHalt(void) { abort(); }
 
 SystemMachine_t*
@@ -145,6 +255,7 @@ LogAppendMessage(
     if (g_expectedDiagnostic != NULL && level == g_expectedDiagnosticLevel &&
         strstr(message, g_expectedDiagnostic) != NULL) {
         g_matchingDiagnostics++;
+        memcpy(g_lastMatch, message, sizeof(message));
     }
 }
 
@@ -527,19 +638,25 @@ ReleaseKernelSystemDeviceIo(DeviceIo_t* resource)
     return OS_EOK;
 }
 
+// The line that the architecture moves the next reservations to, as a MADT
+// interrupt source override does on x86, or INTERRUPT_NONE to keep the line.
+static int g_resolvedLine = INTERRUPT_NONE;
+
 oserr_t
-InterruptResolve(
+ArchInterruptResolve(
     InterruptDescriptor_t* interrupt,
     unsigned int flags,
     uuid_t* tableIndex)
 {
-    (void)interrupt;
     CHECK(!(flags & INTERRUPT_MSI));
+    if (g_resolvedLine != INTERRUPT_NONE) {
+        interrupt->Line = g_resolvedLine;
+    }
     *tableIndex = g_testResolveIndex;
     return g_failResolve ? OS_EUNKNOWN : OS_EOK;
 }
 
-// Model of the InterruptValidateFixedLine architecture hook. The production
+// Model of the ArchInterruptValidateFixedLine architecture hook. The production
 // versions live in kernel/arch, and need that architecture's headers, so the
 // test copies their rules. GIC: classic SPIs 32..1019 and extended SPIs
 // 4096..5119 (AArch64). X86: every line with a physical vector, 0 to 95
@@ -553,7 +670,7 @@ enum __TestFixedLineRule {
 static enum __TestFixedLineRule g_fixedLineRule = TestFixedLineRefused;
 
 oserr_t
-InterruptValidateFixedLine(
+ArchInterruptValidateFixedLine(
     int line)
 {
     if (g_fixedLineRule == TestFixedLineGic) {
@@ -570,17 +687,15 @@ InterruptValidateFixedLine(
 // own by interrupt_gsiv_test.py. GIC: the line is the GSIV, an SPI with a
 // table slot (the test's GIC has g_extendedSlots extended SPIs), and active
 // low is refused. X86 and Refused: an ISA IRQ with an override moves to the
-// override's GSI with its flags. The test has one override, IRQ 0 to GSI 2,
-// edge and active high.
+// override's GSI. The test has one override, IRQ 0 to GSI 2.
 static unsigned int g_extendedSlots = 1024;
 static unsigned int g_gsivHookCalls;
 
 oserr_t
 ArchInterruptResolveGsiv(
-    uint32_t      gsiv,
-    unsigned int  acpiFlags,
-    int*          lineOut,
-    unsigned int* acpiFlagsOut)
+    uint32_t     gsiv,
+    unsigned int acpiFlags,
+    int*         lineOut)
 {
     g_gsivHookCalls++;
     if (g_fixedLineRule == TestFixedLineGic) {
@@ -591,35 +706,18 @@ ArchInterruptResolveGsiv(
             return OS_ENOTSUPPORTED;
         }
         *lineOut = (int)gsiv;
-        *acpiFlagsOut = acpiFlags;
         return OS_EOK;
     }
     if (gsiv == 0) {
         *lineOut = 2;
-        *acpiFlagsOut = acpiFlags & ~(INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY);
         return OS_EOK;
     }
     *lineOut = (int)gsiv;
-    *acpiFlagsOut = acpiFlags;
     return OS_EOK;
 }
 
-uint32_t InterruptMessageVectorCount(void) { return g_messageVectors; }
-oserr_t InterruptMessageVector(uint32_t ordinal, InterruptDescriptor_t* descriptor,
-    InterruptMessage_t* message)
-{
-    if (ordinal >= g_messageVectors) {
-        return OS_EINVALPARAMS;
-    }
-    descriptor->Line = 224 + ordinal;
-    descriptor->Pin = INTERRUPT_NONE;
-    message->Address = 0xFEE02000;
-    message->Data = descriptor->Line;
-    return OS_EOK;
-}
-
-oserr_t
-InterruptConfigure(
+static oserr_t
+__TestConfigure(
     const InterruptControllerResource_t* interrupt,
     int enable)
 {
@@ -649,6 +747,83 @@ InterruptConfigure(
         g_lineOpen = enable;
     }
     return OS_EOK;
+}
+
+// The operations of every line controller in these tests. The one-shot ones are
+// in interrupt_oneshot_test.inc. Each checks that it gets the context of its
+// controller and a line of its controller.
+#define __TEST_LINE_CONTROLLER 70
+
+static int g_testLineContext;
+
+static void
+__CheckLineCall(
+    void*                                context,
+    const InterruptControllerResource_t* resource)
+{
+    const SystemInterruptLineController_t* line = &resource->Controller->Line;
+
+    CHECK(context == &g_testLineContext && resource->Controller->Type == SystemInterruptControllerLine);
+    CHECK(!(resource->Flags & (INTERRUPT_SOFT | INTERRUPT_MSI)));
+    CHECK(resource->Line >= line->InterruptLineBase && resource->Line - line->InterruptLineBase < line->NumberOfInterruptLines);
+}
+
+static oserr_t
+__TestLineSetEnabled(
+    void*                                context,
+    const InterruptControllerResource_t* resource,
+    int                                  enable)
+{
+    __CheckLineCall(context, resource);
+    return __TestConfigure(resource, enable);
+}
+
+static oserr_t __TestLineCheckOneShot(void* context, const InterruptControllerResource_t* resource);
+static void __TestLineMask(void* context, const InterruptControllerResource_t* resource);
+static void __TestLineUnmask(void* context, const InterruptControllerResource_t* resource);
+
+static const struct InterruptLineOperations g_testLineOperations = {
+    .SetEnabled   = __TestLineSetEnabled,
+    .CheckOneShot = __TestLineCheckOneShot,
+    .Mask         = __TestLineMask,
+    .Unmask       = __TestLineUnmask
+};
+
+static oserr_t
+__CreateLineController(
+    uuid_t id,
+    int    firstLine,
+    int    lineCount)
+{
+    return CreateInterruptController(id, firstLine, lineCount, &g_testLineOperations, &g_testLineContext);
+}
+
+// The controller of the test lines for the cases that need no particular one.
+// The cases that create controllers of their own run without it. Production
+// controllers are never removed.
+static void
+__AddTestLines(
+    int firstLine,
+    int lineCount)
+{
+    CHECK(__CreateLineController(__TEST_LINE_CONTROLLER, firstLine, lineCount) == OS_EOK);
+    g_registryAllocations++;
+}
+
+static void
+__RemoveTestLines(void)
+{
+    SystemInterruptController_t** link = &g_interruptControllers;
+    SystemInterruptController_t*  controller;
+
+    while (*link != NULL && ((*link)->Type != SystemInterruptControllerLine || (*link)->Id != __TEST_LINE_CONTROLLER)) {
+        link = &(*link)->Link;
+    }
+    controller = *link;
+    CHECK(controller != NULL);
+    *link = controller->Link;
+    kfree(controller);
+    g_registryAllocations--;
 }
 
 static void
@@ -753,21 +928,17 @@ __TestRegistration(void)
     puts("Interrupt registration: failure returns, resource cleanup, shared-line rollback and reader lifetime passed");
 }
 /** Exercises dispatch, not just flags, so disabled handlers cannot slip through. */
-uint32_t InterruptsGetPriority(void) { return 0; }
-void InterruptsSetPriority(uint32_t priority) { (void)priority; }
-void CpuCoreEnterInterrupt(Context_t* context, int priority)
+void CpuCoreEnterInterrupt(Context_t* context)
 {
     (void)context;
-    (void)priority;
     g_active = 1;
 }
-Context_t* CpuCoreExitInterrupt(Context_t* context, int priority)
+Context_t* CpuCoreExitInterrupt(Context_t* context)
 {
-    (void)priority;
     g_active = 0;
     return context;
 }
-void InterruptsAcknowledge(int source, uint32_t index)
+void ArchInterruptAcknowledge(int source, uint32_t index)
 {
     (void)source;
 #ifdef INTERRUPT_MIP_HOST_TEST
@@ -998,8 +1169,8 @@ __TestLifecycle(void)
     CHECK(g_enableCalls == enables && g_disableCalls == disables);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_EXCLUSIVE, &rejected) == OS_EBUSY);
     CHECK(InterruptSetEnabled(first, 1) == OS_EINVALPARAMS);
-    CHECK(InterruptBind(first, &descriptor.ResourceTable) == OS_EOK);
-    CHECK(InterruptBind(first, &descriptor.ResourceTable) == OS_EBUSY);
+    CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_EOK);
+    CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_EBUSY);
     calls = g_handlerCalls;
     InterruptHandle(NULL, g_testIndex);
     CHECK(g_handlerCalls == calls);
@@ -1009,7 +1180,7 @@ __TestLifecycle(void)
     InterruptHandle(NULL, g_testIndex);
     CHECK(g_handlerCalls == calls + 1);
     CHECK(InterruptUnbind(first) == OS_EBUSY);
-    CHECK(InterruptBind(second, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(second, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(second, 1) == OS_EOK);
     CHECK(g_enableCalls == enables + 1);
     InterruptHandle(NULL, g_testIndex);
@@ -1035,13 +1206,13 @@ __TestLifecycle(void)
     CHECK(InterruptReserve(&descriptor, INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
     CHECK(InterruptReserve(&descriptor, 0, &rejected) == OS_EBUSY);
     g_currentSpace = 3;
-    CHECK(InterruptBind(first, &descriptor.ResourceTable) == OS_ENOENT);
+    CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_ENOENT);
     CHECK(InterruptSetEnabled(first, 1) == OS_ENOENT);
     CHECK(InterruptUnbind(first) == OS_ENOENT);
     CHECK(InterruptUnregister(first) == OS_ENOENT);
     g_currentSpace = 2;
     g_updateProbe = first;
-    CHECK(InterruptBind(first, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_EOK);
     g_updateProbe = UUID_INVALID;
     CHECK(InterruptSetEnabled(first, 1) == OS_EOK);
     InterruptReadEnter();
@@ -1060,7 +1231,7 @@ __TestLifecycle(void)
 
     // A release with failed mapping cleanup must keep a reachable reservation.
     CHECK(InterruptReserve(&descriptor, 0, &first) == OS_EOK);
-    CHECK(InterruptBind(first, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(first, 1) == OS_EOK);
     g_failUnmap = 1;
     CHECK(InterruptUnregister(first) == OS_EUNKNOWN);
@@ -1108,6 +1279,10 @@ __TestLifecycle(void)
 #define __TEST_LEAF_INDEX (MAX_SUPPORTED_INTERRUPTS - 1U)
 #endif
 
+// Gets a penalty that stays for the rest of the run. It is in the static leaf, and no
+// other test uses it.
+#define __TEST_PENALTY_INDEX 140
+
 // Reserves a kernel line interrupt at index with __CountHandler, bound and
 // enabled. Returns the reservation ID.
 static uuid_t
@@ -1121,7 +1296,7 @@ __ReserveCountingLine(
     descriptor.ResourceTable.Handler = __CountHandler;
     g_testResolveIndex = index;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
     return id;
 }
@@ -1205,7 +1380,11 @@ __TestTableLeaves(void)
     InterruptHandle(NULL, 255);
     CHECK(g_handlerCalls == calls + 1);
     CHECK(InterruptUnregister(id) == OS_EOK);
-    CHECK(InterruptIncreasePenalty(200) == OS_EOK && InterruptDecreasePenalty(200) == OS_EOK);
+    // A penalty stays for the rest of the run, so it goes to an index that no other
+    // test uses.
+    CHECK(InterruptGetPenalty(__TEST_PENALTY_INDEX) == 0);
+    CHECK(InterruptIncreasePenalty(__TEST_PENALTY_INDEX) == OS_EOK);
+    CHECK(InterruptGetPenalty(__TEST_PENALTY_INDEX) == INTERRUPT_NONE);
     CHECK(g_leafAllocations == leaves);
     CHECK(sparse_array_lookup(&g_interruptTable, MAX_SUPPORTED_INTERRUPTS) == NULL);
 
@@ -1294,16 +1473,22 @@ __TestTableLeaves(void)
         for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
             InterruptMessage_t message;
 
-            CHECK(InterruptGroupGetMessage(ids[i], 0, &message) == OS_ENOENT);
+            CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, ids[i], 0, &message) == OS_ENOENT);
         }
 
-        // A penalty on a new leaf allocates it, then reads like before.
+        // A penalty on a new leaf allocates it. The slot then has a penalty and no
+        // sharable reservation, so it can't be reserved. A second penalty finds the
+        // leaf. Both stay for the rest of the run, and no other test uses index 1300.
         CHECK(sparse_array_lookup(&g_interruptTable, 1300) == NULL);
         CHECK(InterruptIncreasePenalty(1300) == OS_EOK);
         CHECK(g_leafAllocations == leaves + 4);
         CHECK(InterruptGetPenalty(1300) == INTERRUPT_NONE);
-        CHECK(InterruptDecreasePenalty(1300) == OS_EOK);
-        CHECK(InterruptGetPenalty(1300) == 0);
+        CHECK(__TableEntry(1300)->Penalty == 1);
+        g_testResolveIndex = 1300;
+        descriptor.Line = 1300;
+        CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EBUSY && id == UUID_INVALID);
+        CHECK(InterruptIncreasePenalty(1300) == OS_EOK);
+        CHECK(__TableEntry(1300)->Penalty == 2 && InterruptGetPenalty(1300) == INTERRUPT_NONE);
         CHECK(g_leafAllocations == leaves + 4);
     }
 #endif
@@ -1324,7 +1509,7 @@ __TestTableLeaves(void)
             calls = g_handlerCalls;
             InterruptHandle(NULL, (int)indices[i]);
             CHECK(g_handlerCalls == calls + 1);
-            CHECK(InterruptGroupGetMessage(ids[i], 0, &message) == OS_ENOENT);
+            CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, ids[i], 0, &message) == OS_ENOENT);
         }
         CHECK(g_leafAllocations == leaves + 3);
         for (i = 0; i < sizeof(indices) / sizeof(indices[0]); i++) {
@@ -1371,7 +1556,7 @@ __TestDiagnostics(void)
 #else
     CHECK(g_traceDiagnostics == 0);
 #endif
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
     __CaptureDiagnostics(NULL, OSSYSLOGLEVEL_ERROR);
     InterruptHandle(NULL, g_testIndex);
@@ -1379,7 +1564,7 @@ __TestDiagnostics(void)
     CHECK(InterruptUnregister(id) == OS_EOK);
 
     snprintf(expected, sizeof(expected),
-             "InterruptControllerResolve: InterruptResolve line %u, flags 0x0 failed: %u",
+             "InterruptControllerResolve: ArchInterruptResolve line %u, flags 0x0 failed: %u",
              g_testIndex, OS_EUNKNOWN);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     g_failResolve = 1;
@@ -1396,7 +1581,7 @@ __TestDiagnostics(void)
     g_cloneCalls = 0;
     g_failClone = 2;
     g_failUnmap = 1;
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EUNKNOWN);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EUNKNOWN);
     CHECK(g_matchingDiagnostics == 1);
     CHECK(g_liveMappings == 1);
 
@@ -1410,11 +1595,11 @@ __TestDiagnostics(void)
     g_failUnmap = 0;
     g_failClone = 0;
     CHECK(InterruptUnbind(id) == OS_EOK);
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
 
     snprintf(expected, sizeof(expected),
-             "InterruptControllerSetEnabled: InterruptConfigure line %u, enable 1 failed: %u",
-             g_testIndex, OS_EUNKNOWN);
+             "InterruptControllerSetEnabled: SetEnabled line controller %u, line %u, enable 1 failed: %u",
+             __TEST_LINE_CONTROLLER, g_testIndex, OS_EUNKNOWN);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     g_failConfigure = 1;
     CHECK(InterruptSetEnabled(id, 1) == OS_EUNKNOWN);
@@ -1496,6 +1681,98 @@ __TestGate(void)
     puts("Interrupt syscall gate: copied requests, copy-out rollback, index and owner checks passed");
 }
 
+// The five calls on an existing group, made by the current process. Each one must
+// answer expected.
+static void
+__CheckGroupCalls(
+    _In_ uuid_t  handle,
+    _In_ oserr_t expected)
+{
+    InterruptBindRequest_t   bind = { .Resources.Handler = __CountHandler };
+    DeviceInterruptMessage_t message = { 1, 2, 3 };
+
+    CHECK(ScInterruptGetMessage(handle, 0, &message) == expected);
+    CHECK(message.AddressLow == 1 && message.AddressHigh == 2 && message.Data == 3);
+    CHECK(ScInterruptBind(handle, &bind) == expected);
+    CHECK(ScInterruptEnable(handle) == expected);
+    CHECK(ScInterruptDisable(handle) == expected);
+    CHECK(ScInterruptRelease(handle) == expected);
+}
+
+// A process may use only the groups it created. The answers come in the order
+// OS_ENOENT, OS_EPERMISSIONS and OS_EBUSY, and a refused call changes nothing.
+// The kernel may use every group.
+static void
+__TestGroupCaller(void)
+{
+    InterruptGroupRequest_t  request = {
+        .ControllerID = g_testMessageDomain, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
+    };
+    InterruptBindRequest_t   bind = { .Resources.Handler = __CountHandler };
+    InterruptGroupResult_t   user;
+    InterruptGroupResult_t   kernel;
+    struct __InterruptGroup* userGroup;
+    struct __InterruptGroup* kernelGroup;
+    InterruptMessage_t       message;
+    DeviceInterruptMessage_t copy;
+
+    g_identityClone = 1;
+    g_messageVectors = 2;
+    CHECK(ScInterruptAllocate(&request, &user) == OS_EOK);
+    CHECK(ScInterruptBind(user.Handle, &bind) == OS_EOK);
+    CHECK(ScInterruptEnable(user.Handle) == OS_EOK);
+
+    // The kernel makes this group while process 2 runs, so Owner alone would let
+    // process 2 use it.
+    CHECK(InterruptGroupCreate(&request, 1, &kernel) == OS_EOK);
+    userGroup = __FindGroup(user.Handle);
+    kernelGroup = __FindGroup(kernel.Handle);
+    CHECK(userGroup->Owner == 2 && kernelGroup->Owner == 2);
+
+    // The group of another process and a kernel group, also while they are busy.
+    // The refused calls neither take nor clear the Updating mark.
+    for (int updating = 0; updating < 2; updating++) {
+        userGroup->Updating = updating;
+        kernelGroup->Updating = updating;
+        g_currentSpace = 3;
+        __CheckGroupCalls(user.Handle, OS_EPERMISSIONS);
+        __CheckGroupCalls(kernel.Handle, OS_EPERMISSIONS);
+        CHECK(InterruptGroupUnbind(InterruptGroupCallerProcess, user.Handle) == OS_EPERMISSIONS);
+        g_currentSpace = 2;
+        __CheckGroupCalls(kernel.Handle, OS_EPERMISSIONS);
+        CHECK(InterruptGroupUnbind(InterruptGroupCallerProcess, kernel.Handle) == OS_EPERMISSIONS);
+        CHECK(userGroup->Updating == updating && kernelGroup->Updating == updating);
+    }
+
+    // The process that made the group gets OS_EBUSY, and an unknown handle is not
+    // found, whoever asks.
+    __CheckGroupCalls(user.Handle, OS_EBUSY);
+    userGroup->Updating = 0;
+    kernelGroup->Updating = 0;
+    __CheckGroupCalls(kernel.Handle + (1U << 16U), OS_ENOENT);
+    CHECK(__FindGroup(user.Handle) == userGroup && atomic_load(&userGroup->Enabled) && g_liveMappings == 1);
+    CHECK(__FindGroup(kernel.Handle) == kernelGroup && !atomic_load(&kernelGroup->Enabled));
+
+    // A missing user pointer is refused before the group is looked up.
+    CHECK(ScInterruptGetMessage(user.Handle, 0, NULL) == OS_EINVALPARAMS);
+    CHECK(ScInterruptGetMessage(kernel.Handle, 0, NULL) == OS_EINVALPARAMS);
+    CHECK(ScInterruptBind(kernel.Handle, NULL) == OS_EINVALPARAMS);
+
+    g_currentSpace = 3;
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, user.Handle, 0, &message) == OS_EOK);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, kernel.Handle, 0, &message) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, kernel.Handle) == OS_EOK);
+    g_currentSpace = 2;
+    CHECK(ScInterruptGetMessage(user.Handle, 0, &copy) == OS_EOK);
+    CHECK(ScInterruptDisable(user.Handle) == OS_EOK);
+    CHECK(ScInterruptRelease(user.Handle) == OS_EOK);
+    CHECK(InterruptUnregister(atomic_load(&__TableEntry(copy.Data)->Descriptor)->Id) == OS_EOK);
+    g_messageVectors = 0;
+    g_identityClone = 0;
+    __CheckEmpty();
+    puts("Group callers: other processes and kernel groups refused before the busy check in every call passed");
+}
+
 static void
 __TestDdkDisableRetry(void)
 {
@@ -1542,7 +1819,7 @@ __TestDdkDisableRetry(void)
     // Kernel callers may stop dispatch without unmapping. A failed stop still
     // requires cleanup rather than allowing an old descriptor bit to reopen it.
     g_failConfigure = 1;
-    CHECK(InterruptGroupSetEnabled(interrupt.State->Handle, 0) == OS_EUNKNOWN);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, interrupt.State->Handle, 0) == OS_EUNKNOWN);
     CHECK(ScInterruptEnable(interrupt.State->Handle) == OS_EBUSY);
     g_failConfigure = 0;
     CHECK(DeviceInterruptDisable(&interrupt) == OS_EOK);
@@ -1760,7 +2037,7 @@ __TestMessageQuery(void)
 
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
     CHECK(ScInterruptGetMessage(result.Handle, 0, &message) == OS_EPERMISSIONS);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     request.Minimum = 1;
     request.Kind = InterruptSourceLine;
     request.Optimal = 1;
@@ -1768,7 +2045,7 @@ __TestMessageQuery(void)
     request.Line.Line = g_testIndex;
     CHECK(InterruptGroupCreate(&request, 0, &result) == OS_EOK);
     CHECK(ScInterruptGetMessage(result.Handle, 0, &message) == OS_ENOTSUPPORTED);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     CHECK(memcmp(&message, &sentinel, sizeof(message)) == 0);
     __CheckEmpty();
     g_messageVectors = 0;
@@ -1808,18 +2085,18 @@ __TestGroups(void)
     CHECK(InterruptSetEnabled(result.Handle, 1) == OS_EINVALPARAMS);
     CHECK(ScInterruptEnable(result.Handle) == OS_EPERMISSIONS);
     CHECK(ScInterruptRelease(result.Handle) == OS_EPERMISSIONS);
-    CHECK(InterruptGroupGetMessage(result.Handle, 4, &sentinel) == OS_EINVALPARAMS);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, 4, &sentinel) == OS_EINVALPARAMS);
     CHECK(sentinel.Address == 123 && sentinel.Data == 456);
-    CHECK(InterruptGroupBind(result.Handle, 4, &resources) == OS_EINVALPARAMS);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 4, &resources) == OS_EINVALPARAMS);
     CHECK(InterruptGroupCreate(&request, 1, &second) == OS_EBUSY);
     CHECK(second.Handle == 0);
     for (uint32_t i = 0; i < result.Count; i++) {
-        CHECK(InterruptGroupGetMessage(result.Handle, i, &messages[i]) == OS_EOK);
+        CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, i, &messages[i]) == OS_EOK);
         CHECK(messages[i].Address == 0xFEE02000 && messages[i].Data == 224 + i);
-        CHECK(InterruptGroupBind(result.Handle, i, &resources) == OS_EOK);
+        CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, i, &resources) == OS_EOK);
         if (i + 1 < result.Count) {
             enables = g_enableCalls;
-            CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EINVALPARAMS);
+            CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EINVALPARAMS);
             CHECK(g_enableCalls == enables);
         }
     }
@@ -1832,28 +2109,28 @@ __TestGroups(void)
     // block it, even if a later enable fails and triggers rollback.
     g_dispatchOnConfigure = 1;
     g_failEnableCall = g_enableCalls + 2;
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EUNKNOWN);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EUNKNOWN);
     CHECK(g_handlerCalls == calls);
     for (uint32_t i = 0; i < result.Count; i++) {
         CHECK(__TableEntry(messages[i].Data)->EnabledCount == 0);
     }
     g_failEnableCall = 0;
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
     g_dispatchOnConfigure = 0;
-    CHECK(InterruptGroupUnbind(result.Handle) == OS_EBUSY);
-    CHECK(InterruptGroupBind(result.Handle, 0, &resources) == OS_EBUSY);
+    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, result.Handle) == OS_EBUSY);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 0, &resources) == OS_EBUSY);
     for (uint32_t i = 0; i < result.Count; i++) {
         InterruptHandle(NULL, messages[i].Data);
     }
     CHECK(g_handlerCalls == calls + 4);
-    CHECK(InterruptGroupSetEnabled(result.Handle, 0) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 0) == OS_EOK);
     for (uint32_t i = 0; i < result.Count; i++) {
         InterruptHandle(NULL, messages[i].Data);
     }
     CHECK(g_handlerCalls == calls + 4);
-    CHECK(InterruptGroupUnbind(result.Handle) == OS_EOK);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_ENOENT);
+    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_ENOENT);
     __CheckEmpty();
 
     // Single-message policy is expressed by an exact count, not a PCI mode.
@@ -1869,13 +2146,13 @@ __TestGroups(void)
     request.Kind = InterruptSourceMessage;
     CHECK(InterruptGroupCreate(&request, 1, &second) == OS_EOK);
     CHECK(second.Count == 3 && second.Handle != result.Handle);
-    CHECK(InterruptGroupGetMessage(second.Handle, 0, &sentinel) == OS_EOK);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, second.Handle, 0, &sentinel) == OS_EOK);
     CHECK(sentinel.Data == 225);
-    CHECK(InterruptGroupRelease(second.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, second.Handle) == OS_EOK);
     request.Minimum = 4;
     CHECK(InterruptGroupCreate(&request, 1, &second) == OS_EBUSY);
     CHECK(g_liveDescriptors == g_registryAllocations + 2); // Only the first group and its vector remain.
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     for (uint32_t i = 224; i < 228; i++) {
         CHECK(__TableEntry(i)->Penalty == 0);
         CHECK(atomic_load(&__TableEntry(i)->Descriptor) == NULL);
@@ -1888,16 +2165,16 @@ __TestGroups(void)
     CHECK(InterruptGroupCreate(&request, 0, &result) == OS_EOK);
     g_cloneCalls = 0;
     g_failClone = 2;
-    CHECK(InterruptGroupBind(result.Handle, 0, &resources) == OS_EOK);
-    CHECK(InterruptGroupBind(result.Handle, 1, &resources) == OS_EUNKNOWN);
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EINVALPARAMS);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 1, &resources) == OS_EUNKNOWN);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EINVALPARAMS);
     g_failClone = 0;
     g_failUnmap = 1;
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EUNKNOWN);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EUNKNOWN);
     CHECK(g_liveDescriptors == g_registryAllocations + 5 && g_liveMappings == 1);
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EBUSY);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EBUSY);
     g_failUnmap = 0;
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     request.ControllerID = UUID_INVALID;
     __CheckEmpty();
 
@@ -1911,8 +2188,8 @@ __TestGroups(void)
     request.Optimal = 1;
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
     CHECK(result.Kind == InterruptSourceLine && result.Count == 1);
-    CHECK(InterruptGroupGetMessage(result.Handle, 0, &sentinel) == OS_ENOTSUPPORTED);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, 0, &sentinel) == OS_ENOTSUPPORTED);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     request.Minimum = 2;
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EINVALPARAMS);
     __CheckEmpty();
@@ -1941,13 +2218,13 @@ __GroupWorker(void* context)
         CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
         CHECK(result.Count == (iteration % 2 ? 1U : 2U));
         for (uint32_t i = 0; i < result.Count; i++) {
-            CHECK(InterruptGroupGetMessage(result.Handle, i, &messages[i]) == OS_EOK);
+            CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, i, &messages[i]) == OS_EOK);
             CHECK(atomic_exchange(&g_claimedMessages[messages[i].Data - 224], 1) == 0);
         }
         for (uint32_t i = 0; i < result.Count; i++) {
             CHECK(atomic_exchange(&g_claimedMessages[messages[i].Data - 224], 0) == 1);
         }
-        CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+        CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     }
     return 0;
 }
@@ -1992,7 +2269,7 @@ __TestGroupGeneration(void)
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
     CHECK(result.Handle == 0xFFFFFFFFU && result.Handle != UUID_INVALID);
     CHECK(InterruptGet(result.Handle) == NULL);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     result.Handle = 0;
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOOM && result.Handle == 0);
     CHECK(g_groupGeneration == UINT16_MAX && g_groups == NULL);
@@ -2018,12 +2295,12 @@ static void __TestPciRetirement(void)
     CHECK(ScInterruptAllocate(&request, &first) == OS_EOK);
     CHECK(ScInterruptGetMessage(first.Handle, 0, &firstMessage) == OS_EOK);
     CHECK(firstMessage.AddressLow == 0xfee02000 && firstMessage.AddressHigh == 0);
-    CHECK(InterruptGroupBind(first.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, first.Handle, 0, &resources) == OS_EOK);
     CHECK(ScInterruptEnable(first.Handle) == OS_EOK);
     CHECK(ScInterruptRelease(first.Handle) == OS_EOK);
     CHECK(g_groups == NULL && g_liveMappings == 0);
     tombstone = atomic_load(&__TableEntry(firstMessage.Data)->Descriptor);
-    CHECK(tombstone != NULL && !tombstone->Bound && !atomic_load(&tombstone->Enabled));
+    CHECK(tombstone != NULL && tombstone->BindingState == InterruptBindingUnbound && !atomic_load(&tombstone->Enabled));
     CHECK(tombstone->GroupEnabled == &g_retiredGroupEnabled);
     retired = tombstone->Id;
     CHECK(ScInterruptAllocate(&request, &second) == OS_EOK);
@@ -2037,7 +2314,7 @@ static void __TestPciRetirement(void)
     CHECK(ScInterruptAllocate(&request, &second) == OS_EOK);
     CHECK(ScInterruptGetMessage(second.Handle, 0, &secondMessage) == OS_EOK);
     CHECK(secondMessage.Data != firstMessage.Data);
-    CHECK(InterruptGroupBind(second.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, second.Handle, 0, &resources) == OS_EOK);
     CHECK(ScInterruptEnable(second.Handle) == OS_EOK);
     CHECK(ScInterruptRelease(second.Handle) == OS_EOK);
     uuid_t secondRetired = atomic_load(&__TableEntry(secondMessage.Data)->Descriptor)->Id;
@@ -2082,7 +2359,7 @@ __TestPciMsixRetirement(void)
     calls = g_handlerCalls;
     for (i = 0; i < 2; i++) {
         tombstone = atomic_load(&__TableEntry(messages[i].Data)->Descriptor);
-        CHECK(tombstone != NULL && !tombstone->Bound && !atomic_load(&tombstone->Enabled));
+        CHECK(tombstone != NULL && tombstone->BindingState == InterruptBindingUnbound && !atomic_load(&tombstone->Enabled));
         CHECK(tombstone->GroupEnabled == &g_retiredGroupEnabled);
         retired[i] = tombstone->Id;
         InterruptHandle(NULL, messages[i].Data);
@@ -2202,6 +2479,7 @@ __TestInterruptHostCapability(void)
          "group calls refused without interrupt-control passed");
 }
 
+#include "interrupt_reserve_message.inc"
 #include "interrupt_controller_test.inc"
 
 #include "interrupt_completion_test.inc"
@@ -2221,12 +2499,15 @@ int main(void)
     // no published PCI devices. Tests vary capacity afterwards to model exhaustion.
     __TestLocalReservationBeforeDiscovery();
     CHECK(SystemInterruptsInitialize() == OS_EOK);
-    CHECK(GetMachine()->InterruptController == NULL);
+    CHECK(g_interruptControllers == NULL);
+    CHECK(InterruptIncreasePenalty(-1) == OS_EINVALPARAMS);
+    CHECK(InterruptIncreasePenalty(MAX_SUPPORTED_INTERRUPTS) == OS_EINVALPARAMS);
     g_messageVectors = 2;
     CHECK(SystemInterruptsInitialize() == OS_EOK);
     CHECK(InterruptMessageControllerResolve(&query, &g_testMessageDomain) == OS_EOK);
     g_registryAllocations = 1;
     g_messageVectors = 0;
+    __AddTestLines(0, INT_MAX);
     __TestIoMapSyscall();
     __TestRegistration();
     __TestLifecycle();
@@ -2234,13 +2515,18 @@ int main(void)
     __TestTableLeaves();
     __TestDiagnostics();
     __TestGate();
+    __TestGroupCaller();
     __TestDdk();
     __TestDdkDisableRetry();
+    __RemoveTestLines();
     __TestMixedControllerComponents();
+    __TestLineControllers();
+    __AddTestLines((int)g_testIndex, 8);
     __TestControllerBoundary();
     __TestInterruptHostCapability();
     __TestControllerBackends();
     __TestPciFunctionIdentity();
+    __TestPciFunctionRegistration();
     __TestPciFunctionHook();
     __TestMessageQuery();
     __TestGroups();
@@ -2249,12 +2535,16 @@ int main(void)
     __TestPciRetirement();
     __TestPciMsixRetirement();
     __TestLateWrites();
+    __TestDiscardFailure();
     __TestCompletionBindings();
     __TestGroupAttachment();
+    __TestBindBusHandler();
     __TestProcessExit();
     __TestBusProcessExit();
     __TestProcessExitWaits();
     __TestProcessExitFailures();
+    __RemoveTestLines();
+    // This creates controller 77 for the test line, and the later cases use it.
     __TestNativeInterrupts();
     __TestCascadeControllers();
     __TestInterruptEvents();
@@ -2263,9 +2553,9 @@ int main(void)
     __TestConcurrentGroups();
 #endif
     // Only the harness simulates shutdown; production domains live until reboot.
-    while (GetMachine()->InterruptController != NULL) {
-        controller = GetMachine()->InterruptController;
-        GetMachine()->InterruptController = controller->Link;
+    while (g_interruptControllers != NULL) {
+        controller = g_interruptControllers;
+        g_interruptControllers = controller->Link;
         kfree(controller);
     }
     g_registryAllocations = 0;

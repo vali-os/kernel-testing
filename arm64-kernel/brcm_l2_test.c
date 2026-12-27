@@ -334,12 +334,14 @@ __ExpectSnapshot(struct __Expected* expected, const struct __ModelController* mo
     __Expect(expected, ModelRead, __ModelMaskStatusOffset(model), mask);
 }
 
+static SystemInterruptController_t* g_gicController;
+
 // Removes every cascade controller with its parent interrupt, so a test can
 // start the controllers again.
 static void
 __ResetControllers(void)
 {
-    SystemInterruptController_t* controller = GetMachine()->InterruptController;
+    SystemInterruptController_t* controller = g_gicController->Link;
     SystemInterruptController_t* next;
     struct __BrcmL2Controller*   backend;
 
@@ -355,7 +357,7 @@ __ResetControllers(void)
         kfree(controller);
         controller = next;
     }
-    GetMachine()->InterruptController = NULL;
+    g_gicController->Link = NULL;
 }
 
 static void
@@ -595,7 +597,7 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
         CHECK(entry != NULL);
         entry->Context = child;
         InterruptPut(entry);
-        CHECK(InterruptBind(child->Id, &resources) == OS_EOK);
+        CHECK(InterruptBind(child->Id, &resources, NULL) == OS_EOK);
         CHECK(model->EventCount == 0);
 
         // Enabling unmasks the one line, nothing else.
@@ -750,7 +752,7 @@ __TestFailures(
         g_failAllocationCall = failure;
         Arm64BrcmL2Initialize(tree, gicId, 1020);
         g_failAllocationCall = 0;
-        if (GetMachine()->InterruptController != NULL) {
+        if (g_gicController->Link != NULL) {
             CHECK(failure > 3);
             __ResetControllers();
             CHECK(g_liveDescriptors == baseline);
@@ -765,7 +767,7 @@ __TestFailures(
     Arm64BrcmL2Initialize(tree, gicId, 1020);
     model->FailMap = 0;
     CHECK(model->Mapped == 1 && model->EventCount == 0);
-    CHECK(GetMachine()->InterruptController == NULL && g_liveDescriptors == baseline);
+    CHECK(g_gicController->Link == NULL && g_liveDescriptors == baseline);
 
     // The parent must be exclusive. A failed reservation leaves the owner.
     occupied.Line = (int)model->Parent;
@@ -774,7 +776,7 @@ __TestFailures(
     __ResetModels();
     Arm64BrcmL2Initialize(tree, gicId, 1020);
     CHECK(atomic_load(&__TableEntry(model->Parent)->Descriptor)->Id == occupiedId);
-    CHECK(GetMachine()->InterruptController == NULL);
+    CHECK(g_gicController->Link == NULL);
     CHECK(InterruptUnregister(occupiedId) == OS_EOK);
     CHECK(g_liveDescriptors == baseline);
 
@@ -782,7 +784,7 @@ __TestFailures(
     g_failEnableCall = g_enableCalls + 1;
     Arm64BrcmL2Initialize(tree, gicId, 1020);
     g_failEnableCall = 0;
-    CHECK(GetMachine()->InterruptController == NULL);
+    CHECK(g_gicController->Link == NULL);
     CHECK(atomic_load(&__TableEntry(model->Parent)->Descriptor) == NULL);
     CHECK(g_liveDescriptors == baseline);
 
@@ -792,7 +794,7 @@ __TestFailures(
     __ResetModels();
     Arm64BrcmL2Initialize(tree, gicId, 1020);
     CHECK(atomic_load(&__TableEntry(model->Parent)->Descriptor) == NULL);
-    CHECK(GetMachine()->InterruptController->Link == NULL);
+    CHECK(g_gicController->Link->Link == NULL);
     __ResetControllers();
     CHECK(g_liveDescriptors == baseline);
 }
@@ -866,6 +868,10 @@ main(int argc, char** argv)
         __ParseController(argv[i]);
     }
 
+    // The board has registered the GIC before the cascade controllers start.
+    // It has the parent lines and stays the first controller of the list.
+    CHECK(__CreateLineController(gic->Phandle, 0, 1020) == OS_EOK);
+    g_gicController = g_interruptControllers;
     baseline = g_liveDescriptors;
     if (!strcmp(argv[2], "failures")) {
         __TestFailures(tree, gic->Phandle, warnings);
@@ -881,6 +887,8 @@ main(int argc, char** argv)
     }
     __ResetControllers();
     CHECK(g_liveDescriptors == baseline);
+    kfree(g_gicController);
+    g_interruptControllers = NULL;
     DeviceTreeDestroy(tree);
     CHECK(g_liveDescriptors == 0);
     printf("BRCM L2 checks passed: %s, %u controllers started\n", argv[1], __StartedCount());

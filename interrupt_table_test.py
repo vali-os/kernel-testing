@@ -7,12 +7,32 @@ kernel's default handler."""
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "kernel/interrupts/interrupts.c"
-GROUP_SOURCE = ROOT / "kernel/interrupts/group.c"
+CORE_DIR = ROOT / "kernel/interrupts/core"
+CORE_SOURCES = {
+    "RESOURCES_SOURCE": ROOT / "kernel/interrupts/resources/resources.c",
+    "CORE_TABLE_SOURCE": CORE_DIR / "table.c",
+    "CORE_ONESHOT_SOURCE": CORE_DIR / "oneshot.c",
+    "CORE_LIFECYCLE_SOURCE": CORE_DIR / "lifecycle.c",
+    "CORE_DISPATCH_SOURCE": CORE_DIR / "dispatch.c",
+}
+CORE_INTERNAL = CORE_DIR / "internal.h"
+GROUP_DIR = ROOT / "kernel/interrupts/group"
+GROUP_SOURCES = {
+    "GROUP_SOURCE": GROUP_DIR / "group.c",
+    "GROUP_BUS_SOURCE": GROUP_DIR / "bus.c",
+    "GROUP_REAP_SOURCE": GROUP_DIR / "reap.c",
+}
+IC_DIR = ROOT / "kernel/interrupts/controller"
+IC_SOURCES = {
+    "CONTROLLER_LINE_SOURCE": IC_DIR / "line.c",
+    "CONTROLLER_MESSAGE_SOURCE": IC_DIR / "message.c",
+    "CONTROLLER_ROUTING_SOURCE": IC_DIR / "routing.c",
+}
 # 1280 is the Raspberry Pi table: GIC IDs, the Pi 4 messages and the cascade lines.
 SIZES = (256, 1280, 2048, 10240)
 MUTATION_SIZE = 10240
@@ -21,37 +41,37 @@ MUTATION_SIZE = 10240
 # K2 to K5 and K14). Each breaks one rule that interrupt_oneshot_test.inc checks.
 ONESHOT_MUTATIONS = (
     ("one-shot: unmask before the slot is idle",
-     "    atomic_store(&slot->HoldState, __HOLD_IDLE);\n    InterruptLineUnmask(&entry->Routing);\n"
+     "    atomic_store(&slot->HoldState, __HOLD_IDLE);\n    InterruptControllerUnmaskLine(&entry->Routing);\n"
      "    SpinlockReleaseIrq(&g_interruptTableLock);",
-     "    InterruptLineUnmask(&entry->Routing);\n    atomic_store(&slot->HoldState, __HOLD_IDLE);\n"
+     "    InterruptControllerUnmaskLine(&entry->Routing);\n    atomic_store(&slot->HoldState, __HOLD_IDLE);\n"
      "    SpinlockReleaseIrq(&g_interruptTableLock);"),
     ("one-shot: acknowledge does not wait for a running dispatch",
-     "    state = __WaitForDispatch(slot);\n    if (LOWORD(state) != __HoldHeld",
+     "    state = InterruptWaitForDispatch(slot);\n    if (LOWORD(state) != __HoldHeld",
      "    state = atomic_load(&slot->HoldState);\n    if (LOWORD(state) != __HoldHeld"),
     ("one-shot: enable and disable do not wait for a running dispatch",
-     "        state = __WaitForDispatch(slot);\n    } while",
+     "        state = InterruptWaitForDispatch(slot);\n    } while",
      "        state = atomic_load(&slot->HoldState);\n    } while"),
     ("one-shot: enable and disable run beside the dispatch",
-     "    holdState = __BeginHoldChange(slot);\n",
+     "    holdState = InterruptBeginHoldChange(slot);\n",
      "    holdState = atomic_load(&slot->HoldState);\n"),
     ("one-shot: no end of hold on disable", "    if (status != OS_EOK || !heldByEntry) {", "    if (1) {"),
     ("one-shot: a failed disable ends the hold", "    if (status != OS_EOK || !heldByEntry) {",
      "    if (!heldByEntry) {"),
     ("one-shot: unmask after the last disable",
-     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&entry->Routing);\n    }\n}",
-     "    InterruptLineUnmask(&entry->Routing);\n}"),
+     "    if (slot->EnabledCount != 0) {\n        InterruptControllerUnmaskLine(&entry->Routing);\n    }\n}",
+     "    InterruptControllerUnmaskLine(&entry->Routing);\n}"),
     ("one-shot: mask after the handlers",
-     "    InterruptLineMask(&first->Routing);\n    interruptSource = __RunHandlers(first, &holder);",
-     "    interruptSource = __RunHandlers(first, &holder);\n    InterruptLineMask(&first->Routing);"),
+     "    InterruptControllerMaskLine(&first->Routing);\n    interruptSource = InterruptRunHandlers(first, &holder);",
+     "    interruptSource = InterruptRunHandlers(first, &holder);\n    InterruptControllerMaskLine(&first->Routing);"),
     ("one-shot: a held slot runs handlers",
      "    if (!atomic_compare_exchange_strong(&slot->HoldState, &idle, __HOLD_RUNNING)) {\n"
      "        return first->Routing.Source;\n    }",
      "    atomic_store(&slot->HoldState, __HOLD_RUNNING);"),
     ("one-shot: a delivery nobody handled leaves the line masked",
-     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&first->Routing);\n    }\n", ""),
+     "    if (slot->EnabledCount != 0) {\n        InterruptControllerUnmaskLine(&first->Routing);\n    }\n", ""),
     ("one-shot: a delivery on a switched off line unmasks it",
-     "    if (slot->EnabledCount != 0) {\n        InterruptLineUnmask(&first->Routing);",
-     "    if (1) {\n        InterruptLineUnmask(&first->Routing);"),
+     "    if (slot->EnabledCount != 0) {\n        InterruptControllerUnmaskLine(&first->Routing);",
+     "    if (1) {\n        InterruptControllerUnmaskLine(&first->Routing);"),
     ("one-shot: the hold records no holder",
      "        atomic_store(&slot->HoldState, __HOLD_STATE(__HoldHeld, holder->Id));",
      "        atomic_store(&slot->HoldState, __HOLD_STATE(__HoldHeld, 0));"),
@@ -65,15 +85,10 @@ ONESHOT_MUTATIONS = (
     ("one-shot: the choice outlives the last reservation",
      "        atomic_store(&tableEntry->OneShot, 0);\n", ""),
     ("one-shot: the arch check is skipped",
-     "    if (flags & INTERRUPT_ONESHOT) {\n        status = __CheckOneShotLine(&entry->Routing, flags);",
-     "    if (0) {\n        status = __CheckOneShotLine(&entry->Routing, flags);"),
+     "    if (flags & INTERRUPT_ONESHOT) {\n        status = InterruptCheckOneShotLine(&entry->Routing, flags);",
+     "    if (0) {\n        status = InterruptCheckOneShotLine(&entry->Routing, flags);"),
     ("one-shot: kernel reservations accepted",
-     "    if (flags & INTERRUPT_KERNEL) {\n        WARNING(\"__CheckOneShotLine", "    if (0) {\n        WARNING(\"__CheckOneShotLine"),
-    # Software interrupts, messages and cascade lines are refused by the
-    # controller of their routing, which is no native line controller.
-    ("one-shot: cascade, software and message lines accepted",
-     "routing->Controller == NULL || routing->Controller->Type != SystemInterruptControllerLine) {",
-     "routing->Controller == NULL) {"),
+     "    if (flags & INTERRUPT_KERNEL) {\n        WARNING(\"InterruptCheckOneShotLine", "    if (0) {\n        WARNING(\"InterruptCheckOneShotLine"),
     ("one-shot: acknowledge skips the owner check",
      "    if ((entry->Flags & INTERRUPT_KERNEL) || entry->Owner != InterruptCurrentOwner()) {", "    if (0) {"),
     ("one-shot: acknowledge of a released reservation fails",
@@ -106,9 +121,9 @@ ONESHOT_MUTATIONS = (
     ("default handler signals nothing",
      "    status = table->EventSignal(resources->HandleResource);\n", "    status = OS_EOK;\n"),
     ("default handler answers not handled",
-     "    TRACE(\"__InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
+     "    TRACE(\"InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
      "    return IRQSTATUS_HANDLED;",
-     "    TRACE(\"__InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
+     "    TRACE(\"InterruptDefaultHandler: event %u signalled\", resources->HandleResource);\n"
      "    return IRQSTATUS_NOT_HANDLED;"),
     ("default handler's code window unmapped", "    if (entry->HandlerKind == InterruptHandlerDefault) {",
      "    if (0) {"),
@@ -122,21 +137,21 @@ ONESHOT_MUTATIONS = (
 # are allocated, and must fail.
 MUTATIONS = (
     ("reserve looks up instead of reserving",
-     "    status = __ReserveTableEntry(index, &slot);\n    if (status != OS_EOK) {\n        goto rollback;\n    }\n",
+     "    status = InterruptReserveTableEntry(index, &slot);\n    if (status != OS_EOK) {\n        goto rollback;\n    }\n",
      "    slot = sparse_array_lookup(&g_interruptTable, index);\n    status = OS_EOK;\n"),
     ("reserve after the table lock is taken",
-     "    status = __ReserveTableEntry(index, &slot);\n    if (status != OS_EOK) {\n        goto rollback;\n    }\n",
+     "    status = InterruptReserveTableEntry(index, &slot);\n    if (status != OS_EOK) {\n        goto rollback;\n    }\n",
      ""),
     ("penalty increase looks up instead of reserving",
-     "        WARNING(\"InterruptIncreasePenalty: invalid source %d\", Source);\n        return INTERRUPT_NONE;\n    }\n\n"
-     "    status = __ReserveTableEntry((uuid_t)Source, &slot);",
-     "        WARNING(\"InterruptIncreasePenalty: invalid source %d\", Source);\n        return INTERRUPT_NONE;\n    }\n\n"
-     "    slot = sparse_array_lookup(&g_interruptTable, (size_t)Source);\n    status = OS_EOK;"),
+     "        WARNING(\"InterruptIncreasePenalty: invalid table index %d\", tableIndex);\n        return OS_EINVALPARAMS;\n    }\n\n"
+     "    status = InterruptReserveTableEntry((uuid_t)tableIndex, &slot);",
+     "        WARNING(\"InterruptIncreasePenalty: invalid table index %d\", tableIndex);\n        return OS_EINVALPARAMS;\n    }\n\n"
+     "    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);\n    status = OS_EOK;"),
     ("penalty read treats a missing leaf as present",
      "    if (slot != NULL) {\n        penalty = slot->Penalty;", "    {\n        penalty = slot->Penalty;"),
     ("dispatch treats a missing leaf as present",
-     "    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);\n    if (slot != NULL) {",
-     "    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);\n    if (1) {"),
+     "    InterruptReadEnter();\n    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);\n    if (slot != NULL) {",
+     "    InterruptReadEnter();\n    slot = sparse_array_lookup(&g_interruptTable, (size_t)tableIndex);\n    if (1) {"),
     ("update lookup treats a missing leaf as present",
      "    slot = sparse_array_lookup(&g_interruptTable, index);\n    if (slot != NULL) {",
      "    slot = sparse_array_lookup(&g_interruptTable, index);\n    if (1) {"),
@@ -149,8 +164,8 @@ MUTATIONS = (
      "    if (sparse_array_set(&g_interruptTable, 0, g_interruptTableFirstLeaf) != 0) {",
      "    if (0) {"),
     ("table index bound checked in the reserve helper",
-     "    if (index >= MAX_SUPPORTED_INTERRUPTS) {\n        ERROR(\"__ReserveTableEntry: invalid",
-     "    if (0) {\n        ERROR(\"__ReserveTableEntry: invalid"),
+     "    if (index >= MAX_SUPPORTED_INTERRUPTS) {\n        ERROR(\"InterruptReserveTableEntry: invalid",
+     "    if (0) {\n        ERROR(\"InterruptReserveTableEntry: invalid"),
     # The cleanup after a process ended runs in the janitor thread, which holds
     # no reservation, and must stop, wait and detach before the pages go.
     ("exit cleanup checks the caller's process",
@@ -168,6 +183,24 @@ MUTATIONS = (
      "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);"),
     ("bus detach reports nothing changed after a controller error",
      "    *detachedOut = 1;\n    __EndInterruptUpdate(entry);", "    __EndInterruptUpdate(entry);"),
+    # The bus callback is stored by the bind, together with the handler.
+    ("bus callback not stored by the bind", "    entry->BusHandler = busHandler;\n", ""),
+    ("bus callback stored after the update ended",
+     "    entry->BusHandler = busHandler;\n    entry->BindingState = InterruptBindingBound;\n\n"
+     "    // Record the whole handler and the bus callback before ending the update.\n"
+     "    // Delivery stays disabled until the caller enables the interrupt.\n    __EndInterruptUpdate(entry);\n",
+     "    entry->BindingState = InterruptBindingBound;\n    __EndInterruptUpdate(entry);\n"
+     "    entry->BusHandler = busHandler;\n"),
+    ("bus callback stored before the resources are mapped",
+     "        status = InterruptResolveResources(id, resources, &mapped);\n",
+     "        entry->BusHandler = busHandler;\n"
+     "        status = InterruptResolveResources(id, resources, &mapped);\n"),
+    ("bus callback stored when the cleanup is pending",
+     "                entry->BindingState = InterruptBindingCleanupPending;\n                WARNING(\"InterruptBind:",
+     "                entry->BusHandler = busHandler;\n"
+     "                entry->BindingState = InterruptBindingCleanupPending;\n                WARNING(\"InterruptBind:"),
+    ("unbind keeps the bus callback",
+     "    // A later bind may use the same callback.\n    entry->BusHandler = NULL;\n", ""),
     # A release outside interrupt context returns only after a reclaim ran.
     # The reclaim never waits, and neither do the reservation and InterruptPut.
     ("release reclaims once and returns when it backs off",
@@ -187,6 +220,7 @@ MUTATIONS = (
      "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"__ReserveInterrupt:"),
     ("InterruptPut waits for running handlers",
      "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:",
+     "    extern void ArchThreadYield(void);\n"
      "    while (atomic_load(&g_interruptReaders) != 0) {\n        ArchThreadYield();\n    }\n"
      "    status = InterruptReclaimRetired();\n    if (status != OS_EOK) {\n        TRACE(\"InterruptPut:"),
 ) + ONESHOT_MUTATIONS
@@ -199,6 +233,13 @@ GROUP_MUTATIONS = (
      "(++g_groupGeneration << 10U) | 1023U"),
     ("group generation limit", "if (g_groupGeneration == (UINT32_MAX >> 16U)) {",
      "if (g_groupGeneration == (UINT32_MAX >> 10U)) {"),
+    ("failed release of a discarded group not logged",
+     "        if (status != OS_EOK) {\n            ERROR(\"__DiscardReservedGroup", "        if (0) {\n            ERROR(\"__DiscardReservedGroup"),
+    ("discard stops at a failed release", "            }\n        }\n    }\n    kfree(group);",
+     "            }\n            break;\n        }\n    }\n    kfree(group);"),
+    ("discarded vector keeps the flag of the freed group",
+     "            status = InterruptAttachGroupFlag(group->Vectors[i].Id, NULL);\n",
+     "            status = InterruptAttachGroupFlag(group->Vectors[i].Id, &group->Enabled);\n"),
     ("Dropped controller keeps its slots",
      "        group->Kind == InterruptSourceMessage &&\n        group->LateWrites == InterruptMessageLateWritesArrive;",
      "        group->Kind == InterruptSourceMessage;"),
@@ -246,27 +287,57 @@ GROUP_MUTATIONS = (
     ("bus detach keeps the callback reference",
      "        InterruptBusHandlerPut(group->Vectors[i].BusHandler);\n        group->Vectors[i].BusHandler = NULL;\n"
      "    }\n\n    // Close the attachment", "    }\n\n    // Close the attachment"),
-    ("bus detach leaves the attachment open", "    group->Bus.Closed = 1;\n    return status;", "    return status;"),
-    ("closed attachment can be enabled", "    if (group->Bus.Closed) {\n        return OS_EPERMISSIONS;\n    }\n", ""),
+    ("bus detach leaves the attachment open", "    group->Bus.State = __InterruptBusLeaseClosed;\n    return status;", "    return status;"),
+    ("closed attachment can be enabled", "    if (group->Bus.State == __InterruptBusLeaseClosed) {\n        return OS_EPERMISSIONS;\n    }\n", ""),
     # The one-shot group (docs/interrupt-oneshot-design.md, K1 and K5).
-    ("one-shot flag refused for a line group",
+    ("allocation refuses the one-shot flag",
      "    if ((request->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) != 0) {",
      "    if ((request->Flags & ~INTERRUPT_EXCLUSIVE) != 0) {"),
     ("one-shot flag accepted for a message group",
      "    if (request->Kind == InterruptSourceMessage && (request->Flags & INTERRUPT_ONESHOT)) {", "    if (0) {"),
     ("one-shot not recorded in the group", "    group->OneShot = (request->Flags & INTERRUPT_ONESHOT) != 0;\n", ""),
     ("acknowledge takes the Updating mark",
-     "    if (enable && __FindHeldVector(handle, &heldVector)) {\n        return InterruptEndHold(heldVector);\n    }",
-     "    if (enable && __FindHeldVector(handle, &heldVector)) {\n        status = __BeginGroup(handle, &group);\n"
+     "    if (enable && __FindHeldVector(caller, handle, &heldVector)) {\n        return InterruptEndHold(heldVector);\n    }",
+     "    if (enable && __FindHeldVector(caller, handle, &heldVector)) {\n        status = __BeginGroup(caller, handle, &group);\n"
      "        if (status != OS_EOK) {\n            return status;\n        }\n        __EndGroup(group);\n"
      "        return InterruptEndHold(heldVector);\n    }"),
     ("acknowledge path for a disabled one-shot group",
      "group->OneShot && atomic_load(&group->Enabled)) {", "group->OneShot) {"),
     ("acknowledge path for a group that is not one-shot",
-     "!group->KernelHandlers && group->OneShot && atomic_load(&group->Enabled)) {",
-     "!group->KernelHandlers && atomic_load(&group->Enabled)) {"),
-    ("acknowledge path for a disable", "    if (enable && __FindHeldVector(handle, &heldVector)) {",
-     "    if (__FindHeldVector(handle, &heldVector)) {"),
+     "        group->OneShot && atomic_load(&group->Enabled)) {", "        atomic_load(&group->Enabled)) {"),
+    ("acknowledge path for a disable", "    if (enable && __FindHeldVector(caller, handle, &heldVector)) {",
+     "    if (__FindHeldVector(caller, handle, &heldVector)) {"),
+    # Who may use a group (__CheckGroupCaller), and the order of the answers.
+    ("a process may use every group",
+     "    if (caller == InterruptGroupCallerKernel) {\n        return OS_EOK;",
+     "    if (1) {\n        return OS_EOK;"),
+    ("the kernel is held to the owner",
+     "    if (caller == InterruptGroupCallerKernel) {\n        return OS_EOK;",
+     "    if (0) {\n        return OS_EOK;"),
+    ("a process may use its kernel handler groups",
+     "    if (group->KernelHandlers || group->Owner != InterruptCurrentOwner()) {",
+     "    if (group->Owner != InterruptCurrentOwner()) {"),
+    ("a process may use groups of other processes",
+     "    if (group->KernelHandlers || group->Owner != InterruptCurrentOwner()) {",
+     "    if (group->KernelHandlers) {"),
+    ("a busy group is reported before the caller check",
+     "    status = __CheckGroupCaller(group, caller);\n    if (status != OS_EOK) {\n"
+     "        SpinlockReleaseIrq(&g_groupLock);\n        return status;\n    }\n    \n"
+     "    if (group->Updating) {\n        SpinlockReleaseIrq(&g_groupLock);\n"
+     "        return OS_EBUSY;\n    }\n",
+     "    if (group->Updating) {\n        SpinlockReleaseIrq(&g_groupLock);\n"
+     "        return OS_EBUSY;\n    }\n    \n    status = __CheckGroupCaller(group, caller);\n"
+     "    if (status != OS_EOK) {\n        SpinlockReleaseIrq(&g_groupLock);\n"
+     "        return status;\n    }\n"),
+    ("another process reaches the acknowledge",
+     "    if (group != NULL && __CheckGroupCaller(group, caller) == OS_EOK && !group->KernelHandlers &&",
+     "    if (group != NULL && !group->KernelHandlers &&"),
+    ("the bus works on groups as a process",
+     "    status = __BeginGroup(InterruptGroupCallerKernel, handle, &group);",
+     "    status = __BeginGroup(InterruptGroupCallerProcess, handle, &group);"),
+    ("bus callback not passed to the bind",
+     "            group->Vectors[index].BusHandler\n        );",
+     "            NULL\n        );"),
     # The order of __EnableGroup: the flag first for one line, last for the rest.
     ("one line gets its flag after it is on",
      "    if (status == OS_EOK && __IsSingleLineGroup(group)) {\n", "    if (0) {\n"),
@@ -286,7 +357,7 @@ GROUP_MUTATIONS = (
 )
 
 # Mutations of chain.c: the release of the bus callbacks of a process that ended.
-CHAIN_SOURCE = ROOT / "kernel/interrupts/chain.c"
+CHAIN_SOURCE = ROOT / "kernel/interrupts/chain/chain.c"
 CHAIN_MUTATIONS = (
     ("exit skips a callback that is being changed",
      "        if (status == OS_EBUSY) {\n            ArchThreadYield();\n            continue;\n        }",
@@ -297,9 +368,8 @@ CHAIN_MUTATIONS = (
      "        if (handler->Owner == process && handler->Handle > cursor &&", "        if (handler->Handle > cursor &&"),
 )
 
-# Mutations of ic.c: the identity of a message controller. The PciFunction
+# Mutations of controller/*.c: the identity of a message controller. The PciFunction
 # kind names one PCI function by segment and requester ID.
-IC_SOURCE = ROOT / "kernel/components/ic.c"
 IC_MUTATIONS = (
     ("PciFunction kind refused", "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n"
      "        return query->FirmwareNode <= UINT16_MAX && query->RequesterId <= UINT16_MAX;",
@@ -320,7 +390,28 @@ IC_MUTATIONS = (
      ") {"),
     ("segment not compared", "controller->Message.Source.FirmwareNode == identity->FirmwareNode &&",
      "1 &&"),
-    # The architecture hook that creates the controller of a PCI function.
+    # The platform's calls for PCI functions and their registration. The hook is
+    # the CreateController call.
+    ("incomplete table without CreateController accepted", "    if (operations == NULL || operations->CreateController == NULL ||",
+     "    if (operations == NULL ||"),
+    ("incomplete table without GetDoorbellPage accepted", " || operations->GetDoorbellPage == NULL) {", ") {"),
+    ("missing table accepted", "    if (operations == NULL || operations->CreateController == NULL || operations->GetDoorbellPage == NULL) {",
+     "    if (operations != NULL && (operations->CreateController == NULL || operations->GetDoorbellPage == NULL)) {"),
+    ("second registration accepted", "    if (g_pciMessageOperations.CreateController != NULL) {", "    if (0) {"),
+    ("second registration answers OS_EOK", "the platform has registered its operations already\");\n        return OS_EEXISTS;",
+     "the platform has registered its operations already\");\n        return OS_EOK;"),
+    ("registration keeps nothing", "    g_pciMessageOperations = *operations;\n", ""),
+    ("controller created without a registration", "    if (g_pciMessageOperations.CreateController == NULL) {", "    if (0) {"),
+    ("doorbell asked without a registration", "    if (g_pciMessageOperations.GetDoorbellPage == NULL) {", "    if (0) {"),
+    ("no registration answers another error for a controller", "has no controller of its own on this platform\",\n"
+     "              query->FirmwareNode, query->RequesterId);\n        return OS_ENOTSUPPORTED;",
+     "has no controller of its own on this platform\",\n"
+     "              query->FirmwareNode, query->RequesterId);\n        return OS_ENOENT;"),
+    ("no registration answers another error for a doorbell", "has no doorbell to map on this platform\",\n"
+     "              segment, requesterId);\n        return OS_ENOTSUPPORTED;",
+     "has no doorbell to map on this platform\",\n              segment, requesterId);\n        return OS_ENOENT;"),
+    ("doorbell of another function", "GetDoorbellPage(segment, requesterId, doorbellPageOut);",
+     "GetDoorbellPage(segment, 0, doorbellPageOut);"),
     ("hook never asked", "    if (query->Kind == InterruptMessageControllerKindPciFunction) {\n"
      "        return __CreatePciFunctionController(query, idOut);",
      "    if (0) {\n        return __CreatePciFunctionController(query, idOut);"),
@@ -335,9 +426,9 @@ IC_MUTATIONS = (
      "        0,\n        (uint16_t)query->RequesterId,"),
     ("hook given another requester ID", "        query->FirmwareNode,\n        (uint16_t)query->RequesterId,",
      "        query->FirmwareNode,\n        (uint16_t)query->FirmwareNode,"),
-    ("hook error hidden", "ArchInterruptCreatePciMessageController %u:%04x failed: %u\",\n"
+    ("hook error hidden", "CreateController for PCI function %u:%04x failed: %u\",\n"
      "              query->FirmwareNode, query->RequesterId, status);\n        return status;",
-     "ArchInterruptCreatePciMessageController %u:%04x failed: %u\",\n"
+     "CreateController for PCI function %u:%04x failed: %u\",\n"
      "              query->FirmwareNode, query->RequesterId, status);\n        return OS_ENOTSUPPORTED;"),
     ("race answers OS_EEXISTS", "    if (status != OS_EEXISTS) {", "    if (status != OS_EOK) {"),
     ("race not looked up again", "    if (!__CopyMessageControllerId(query, idOut)) {", "    if (1) {"),
@@ -408,7 +499,7 @@ IC_MUTATIONS = (
      "    if (line >= controller->Cascade.NumberOfInterruptLines) {"),
     ("architecture check runs for cascade lines",
      "    if (cascade != NULL) {\n        return __ValidateCascadeLine(cascade, line, systemLineOut);",
-     "    if (cascade != NULL && InterruptValidateFixedLine(line) == OS_EOK) {\n"
+     "    if (cascade != NULL && ArchInterruptValidateFixedLine(line) == OS_EOK) {\n"
      "        return __ValidateCascadeLine(cascade, line, systemLineOut);"),
     ("line controller check accepts a cascade line", "controller->Type != SystemInterruptControllerLine || ", ""),
     ("cascade line resolved by the architecture",
@@ -431,6 +522,43 @@ IC_MUTATIONS = (
     ("failed cascade release hidden", "              resource->Controller->Id, __CascadeLine(resource), status);\n"
      "    }\n    return status;", "              resource->Controller->Id, __CascadeLine(resource), status);\n"
      "    }\n    return OS_EOK;"),
+    # Line controllers: the four operations, their context, and the interrupts
+    # that have no controller.
+    ("line controller without SetEnabled accepted", "    if (operations == NULL || operations->SetEnabled == NULL ||",
+     "    if (operations == NULL ||"),
+    ("line controller without CheckOneShot accepted", " || operations->CheckOneShot == NULL ||\n", " ||\n"),
+    ("line controller without Mask accepted", "        operations->Mask == NULL || ", "        "),
+    ("line controller without Unmask accepted", " || operations->Unmask == NULL) {", ") {"),
+    ("line controller without a table accepted", "    if (operations == NULL || operations->SetEnabled == NULL ||",
+     "    if (operations != NULL && operations->SetEnabled == NULL ||"),
+    ("line controller loses its context", "    controller->Line.Context = context;\n", ""),
+    ("line without a controller accepted", "            if (controller == NULL) {\n                ERROR(\"InterruptControllerResolve: no",
+     "            if (0) {\n                ERROR(\"InterruptControllerResolve: no"),
+    ("moved line keeps the controller of its old line",
+     "            controller = GetInterruptControllerByLine(descriptor->Line);\n            if", "            if"),
+    ("software interrupt gets a line controller", "        if (!(flags & INTERRUPT_SOFT)) {\n            controller",
+     "        if (1) {\n            controller"),
+    ("software interrupt can't be enabled", "    if (resource->Controller == NULL) {\n        return OS_EOK;",
+     "    if (resource->Controller == NULL) {\n        return OS_ENOTSUPPORTED;"),
+    ("software interrupt released at a controller",
+     "    if (resource->Controller == NULL || resource->Controller->Type == SystemInterruptControllerLine) {\n        return OS_EOK;",
+     "    if (resource->Controller->Type == SystemInterruptControllerLine) {\n        return OS_EOK;"),
+    ("one-shot: software interrupt accepted", "    if (resource == NULL || resource->Controller == NULL ||\n",
+     "    if (resource != NULL && resource->Controller == NULL) {\n        return OS_EOK;\n    }\n    if (resource == NULL ||\n"),
+    ("SetEnabled of a line without its context", "Operations.SetEnabled(controller->Context, resource, enable);",
+     "Operations.SetEnabled(NULL, resource, enable);"),
+    ("CheckOneShot without its context", "Operations.CheckOneShot(controller->Context, resource);",
+     "Operations.CheckOneShot(NULL, resource);"),
+    ("Mask without its context", "Operations.Mask(controller->Context, resource);", "Operations.Mask(NULL, resource);"),
+    ("Unmask without its context", "Operations.Unmask(controller->Context, resource);", "Operations.Unmask(NULL, resource);"),
+    ("failed line enable hidden", "              resource->Controller->Id, resource->Line, enable, status);\n    }\n    return status;",
+     "              resource->Controller->Id, resource->Line, enable, status);\n    }\n    return OS_EOK;"),
+    # Software interrupts, messages and cascade lines are refused by the
+    # controller layer, which only accepts native line controllers.
+    ("one-shot: cascade, software and message lines accepted",
+     "    if (resource == NULL || resource->Controller == NULL ||\n"
+     "        resource->Controller->Type != SystemInterruptControllerLine) {",
+     "    if (resource == NULL || resource->Controller == NULL) {"),
 )
 
 # Mutations of priv.c: the capability each interrupt system call checks. Each
@@ -458,12 +586,10 @@ PRIV_MUTATIONS = tuple(
         "    oserr = CapabilityVerify(CAPABILITY_INTERRUPT_HOST);\n")
        for function in GROUP_CALLS]
     + [(function + " checks no capability", function, CONTROL_REMOVED, "") for function in GROUP_CALLS]
-    # The acknowledge of a one-shot line goes through the owner check of row
-    # 19, and the system call accepts the flag (docs/interrupt-oneshot-design.md).
-    + [("ScInterruptEnable skips the owner check", "ScInterruptEnable",
-        "    oserr = __CheckInterruptOwner(handle);\n    if (oserr != OS_EOK) {\n        return oserr;\n    }\n", ""),
-       ("allocation refuses the one-shot flag", "__CopyAndVerifyGroupRequest",
-        "~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)", "~INTERRUPT_EXCLUSIVE")]
+    # Each call on a group must say that a process asks. ScInterruptEnable is also
+    # the acknowledge of a one-shot line (docs/interrupt-oneshot-design.md).
+    + [(function + " skips the owner check", function, "InterruptGroupCallerProcess", "InterruptGroupCallerKernel")
+       for function in GROUP_CALLS[1:]]
 )
 
 # Mutations of libddk's interrupt.c: the flag and DeviceInterruptAcknowledge.
@@ -497,7 +623,7 @@ def mutate_function(source, function, before, after):
 
 # The step that must be moved for "reserve after the table lock is taken".
 LOCKED_ANCHOR = "    SpinlockAcquireIrq(&g_interruptTableLock);\n    \n    // Retired handlers"
-LOCKED_RESERVE = ("    SpinlockAcquireIrq(&g_interruptTableLock);\n    status = __ReserveTableEntry(index, &slot);\n"
+LOCKED_RESERVE = ("    SpinlockAcquireIrq(&g_interruptTableLock);\n    status = InterruptReserveTableEntry(index, &slot);\n"
                   "    if (status != OS_EOK) {\n        SpinlockReleaseIrq(&g_interruptTableLock);\n"
                   "        goto rollback;\n    }\n    \n    // Retired handlers")
 
@@ -508,7 +634,15 @@ def flags(size):
               "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
               "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
               "-DINTERRUPT_TEST_TABLE_SIZE=" + str(size)]
-    for include in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
+    for include in ("kernel/include",
+                    "kernel/interrupts/resources/include",
+                    "kernel/interrupts/controller/include",
+                    "kernel/interrupts/chain/include",
+                    "kernel/interrupts/core/include",
+                    "kernel/interrupts/controller",
+                    "kernel/interrupts/group",
+                    "boot/include",
+                    "librt/libc/include", "librt/libos/include",
                     "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
                     "librt/libacpi/source/include"):
         result += ["-I", str(ROOT / include)]
@@ -516,18 +650,22 @@ def flags(size):
 
 
 def build_and_run(output, name, size, source=None, capture=False, group_source=None, ic_source=None,
-                  chain_source=None, priv_source=None, ddk_source=None):
+                  chain_source=None, priv_source=None, ddk_source=None, core_macro=None,
+                  extra_include=None, group_macro=None, ic_macro=None):
     binary = output / name
     command = flags(size)
+    if extra_include is not None:
+        command += ["-I", str(extra_include)]
+    command += ["-I", str(CORE_DIR)]
     if ddk_source is not None:
         # The copy includes "private.h" from the folder of the original.
         command += ["-I", str(DDK_SOURCE.parent), '-DDDK_INTERRUPT_SOURCE="' + ddk_source.as_posix() + '"']
-    if source is not None:
-        command.append('-DINTERRUPTS_SOURCE="' + source.as_posix() + '"')
+    if source is not None and core_macro is not None:
+        command.append(f'-D{core_macro}="' + source.as_posix() + '"')
     if group_source is not None:
-        command.append('-DGROUP_SOURCE="' + group_source.as_posix() + '"')
+        command.append(f'-D{group_macro or "GROUP_SOURCE"}="' + group_source.as_posix() + '"')
     if ic_source is not None:
-        command.append('-DIC_SOURCE="' + ic_source.as_posix() + '"')
+        command.append(f'-D{ic_macro or "CONTROLLER_LINE_SOURCE"}="' + ic_source.as_posix() + '"')
     if chain_source is not None:
         command.append('-DCHAIN_SOURCE="' + chain_source.as_posix() + '"')
     if priv_source is not None:
@@ -539,10 +677,45 @@ def build_and_run(output, name, size, source=None, capture=False, group_source=N
     return subprocess.run([str(binary)], capture_output=capture, text=True, env=environment, timeout=120)
 
 
+def check_routing(text):
+    """Returns the first rule that routing.c breaks, or None. It holds no code of a
+    controller: the only architecture call is ArchInterruptResolve, and every
+    other hardware step goes through an operations table."""
+    code = re.sub(r"//[^\n]*", "", re.sub(r"/\*.*?\*/", "", text, flags=re.S))
+    code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', code)
+    for name in sorted(set(re.findall(r"\bArch\w+", code)) - {"ArchInterruptResolve"}):
+        return "calls " + name
+    match = re.search(r"\b(\w*(?:Apic|Pic[A-Z]|Gic|X86|Arm64)\w*)|^#if.*$", code, re.M)
+    if match:
+        return "holds controller or architecture code: " + match[0]
+    return None
+
+
+# Changes of routing.c that check_routing must refuse.
+ROUTING_CHECK_MUTATIONS = (
+    ("line enabled by the architecture", "controller->Operations.SetEnabled(controller->Context, resource, enable);",
+     "ArchInterruptConfigure(resource, enable);"),
+    ("line masked by the GIC code", "controller->Operations.Mask(controller->Context, resource);",
+     "Arm64GicMaskLine(resource);"),
+    ("architecture condition", "#include \"internal.h\"\n", "#include \"internal.h\"\n#if defined(__aarch64__)\n#endif\n"),
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mutation-check", action="store_true")
     args = parser.parse_args()
+    routing = IC_SOURCES["CONTROLLER_ROUTING_SOURCE"].read_text()
+    failure = check_routing(routing)
+    if failure is not None:
+        raise RuntimeError("routing.c " + failure)
+    print("Interrupt routing: only the operations of the controllers touch hardware")
+    if args.mutation_check:
+        for name, before, after in ROUTING_CHECK_MUTATIONS:
+            assert routing.count(before) == 1, name
+            if check_routing(routing.replace(before, after)) is None:
+                raise RuntimeError("Mutation was not detected: " + name)
+            print("Interrupt routing: " + name + " mutation rejected")
     with tempfile.TemporaryDirectory(prefix="vali-interrupt-table-") as directory:
         output = Path(directory)
         for size in SIZES:
@@ -553,35 +726,71 @@ def main():
             print("Interrupt table: " + str(size) + " entries passed")
         if not args.mutation_check:
             return
-        original = SOURCE.read_text()
+        core_texts = {macro: path.read_text() for macro, path in CORE_SOURCES.items()}
+        internal_text = CORE_INTERNAL.read_text()
         for name, before, after in MUTATIONS:
-            assert original.count(before) == 1, name
-            mutant = original.replace(before, after, 1)
-            if name == "reserve after the table lock is taken":
-                assert mutant.count(LOCKED_ANCHOR) == 1, name
-                mutant = mutant.replace(LOCKED_ANCHOR, LOCKED_RESERVE, 1)
-            path = output / "interrupts_mutant.c"
-            path.write_text(mutant)
-            result = build_and_run(output, "interrupt-table-mutant", MUTATION_SIZE, path, capture=True)
+            matches = [macro for macro, text in core_texts.items() if text.count(before) == 1]
+            if len(matches) == 1:
+                macro = matches[0]
+                mutant = core_texts[macro].replace(before, after, 1)
+                if name == "reserve after the table lock is taken":
+                    assert mutant.count(LOCKED_ANCHOR) == 1, name
+                    mutant = mutant.replace(LOCKED_ANCHOR, LOCKED_RESERVE, 1)
+                path = output / (macro.lower() + "_mutant.c")
+                mutant = mutant.replace('#include "internal.h"', f'#include "{(CORE_SOURCES[macro].parent / "internal.h").as_posix()}"')
+                path.write_text(mutant)
+                result = build_and_run(output, "interrupt-table-mutant", MUTATION_SIZE, path,
+                                       capture=True, core_macro=macro)
+            elif len(matches) == 0 and internal_text.count(before) == 1:
+                inc_dir = output / "internal_mutant"
+                inc_dir.mkdir(exist_ok=True)
+                mutant_internal = inc_dir / "internal.h"
+                mutant_internal.write_text(internal_text.replace(before, after, 1))
+                overrides = {}
+                for c_macro, c_path in CORE_SOURCES.items():
+                    c_mutant = inc_dir / c_path.name
+                    c_mutant.write_text(core_texts[c_macro].replace(
+                        '#include "internal.h"', f'#include "{mutant_internal.as_posix()}"'))
+                    overrides[c_macro] = c_mutant
+                binary = output / "interrupt-table-mutant"
+                command = flags(MUTATION_SIZE) + ["-I", str(CORE_DIR)]
+                for c_macro, c_mutant in overrides.items():
+                    command.append(f'-D{c_macro}="{c_mutant.as_posix()}"')
+                subprocess.run(command + [str(ROOT / "testing/interrupt_registration_test.c"), "-o", str(binary)],
+                               check=True)
+                environment = dict(os.environ)
+                environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
+                result = subprocess.run([str(binary)], capture_output=True, text=True, env=environment, timeout=120)
+            else:
+                raise AssertionError(f"Mutation {name!r} matched {matches} core files and internal.h={internal_text.count(before)}")
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Interrupt table: " + name + " mutation rejected")
-        original = GROUP_SOURCE.read_text()
+        group_texts = {macro: path.read_text() for macro, path in GROUP_SOURCES.items()}
         for name, before, after in GROUP_MUTATIONS:
-            assert original.count(before) == 1, name
-            path = output / "group_mutant.c"
-            path.write_text(original.replace(before, after, 1))
+            matches = [macro for macro, text in group_texts.items() if text.count(before) == 1]
+            assert len(matches) == 1, f"{name}: matched {matches}"
+            macro = matches[0]
+            path = output / (macro.lower() + "_mutant.c")
+            mutant = group_texts[macro].replace(before, after, 1).replace(
+                '#include "internal.h"', f'#include "{(GROUP_DIR / "internal.h").as_posix()}"')
+            path.write_text(mutant)
             result = build_and_run(output, "interrupt-group-mutant", MUTATION_SIZE, capture=True,
-                                   group_source=path)
+                                   group_source=path, group_macro=macro)
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Interrupt groups: " + name + " mutation rejected")
-        original = IC_SOURCE.read_text()
+        ic_texts = {macro: path.read_text() for macro, path in IC_SOURCES.items()}
         for name, before, after in IC_MUTATIONS:
-            assert original.count(before) == 1, name
-            path = output / "ic_mutant.c"
-            path.write_text(original.replace(before, after, 1))
-            result = build_and_run(output, "interrupt-ic-mutant", MUTATION_SIZE, capture=True, ic_source=path)
+            matches = [macro for macro, text in ic_texts.items() if text.count(before) == 1]
+            assert len(matches) == 1, f"{name}: matched {matches}"
+            macro = matches[0]
+            path = output / (macro.lower() + "_mutant.c")
+            mutant = ic_texts[macro].replace(before, after, 1).replace(
+                '#include "internal.h"', f'#include "{(IC_DIR / "internal.h").as_posix()}"')
+            path.write_text(mutant)
+            result = build_and_run(output, "interrupt-ic-mutant", MUTATION_SIZE, capture=True,
+                                   ic_source=path, ic_macro=macro)
             if result.returncode == 0:
                 raise RuntimeError("Mutation was not detected: " + name)
             print("Interrupt controllers: " + name + " mutation rejected")

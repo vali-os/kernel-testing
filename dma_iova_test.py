@@ -14,7 +14,7 @@ def compile_targets(output):
         "kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include")]
     header = output / "iova_header.c"
-    header.write_text('#include "' + str(ROOT / "kernel/memory/dma/iova.h") + '"\n')
+    header.write_text('#include "' + str(ROOT / "kernel/memory/dma/space/iova.h") + '"\n')
     for arch in ("i386", "amd64", "aarch64"):
         flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
                  "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",
@@ -22,7 +22,7 @@ def compile_targets(output):
         if arch == "aarch64":
             flags += ["-march=armv8-a", "-mno-outline-atomics"]
         subprocess.run(flags + includes + ["-fsyntax-only", str(header)], check=True)
-        subprocess.run(flags + includes + ["-c", str(ROOT / "kernel/memory/dma/iova.c"),
+        subprocess.run(flags + includes + ["-c", str(ROOT / "kernel/memory/dma/space/iova.c"),
                        "-o", str(output / (arch + "-iova.obj"))], check=True)
         print("DMA IOVA production compilation passed:", arch, flush=True)
 
@@ -32,7 +32,7 @@ def main():
     parser.add_argument("--mutation-check", action="store_true")
     args = parser.parse_args()
     sources = ("testing/dma_iova_test.c", "librt/libds/rbtree.c")
-    header = str(ROOT / "kernel/memory/dma/iova.h")
+    header = str(ROOT / "kernel/memory/dma/space/iova.h")
     flags = ("-D__LIBDS_KERNEL__", "-D_POSIX_C_SOURCE=200809L",
              "-Wl,--wrap=rb_tree_append", "-Wl,--wrap=rb_tree_remove")
     run_host_test("dma-iova-test", header, sources, flags)
@@ -41,7 +41,7 @@ def main():
         compile_targets(output)
         if not args.mutation_check:
             return
-        original = (ROOT / "kernel/memory/dma/iova.c").read_text()
+        original = (ROOT / "kernel/memory/dma/space/iova.c").read_text()
         mutations = (
             ("exclude the inclusive limit", "request->Length - 1 > last - candidate",
              "request->Length > last - candidate"),
@@ -93,7 +93,7 @@ def main():
             mutant = output / "iova_mutant.c"
             mutant.write_text(original.replace(before, after))
             extra = flags + ('-DDMA_IOVA_SOURCE="' + str(mutant) + '"',
-                             "-I" + str(ROOT / "kernel/memory/dma"))
+                             "-I" + str(ROOT / "kernel/memory/dma/space"))
             run_host_test("dma-iova-mutant", header, sources, extra, mutation=name)
             print("Rejected DMA IOVA mutation:", name, flush=True)
 

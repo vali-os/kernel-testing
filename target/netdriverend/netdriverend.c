@@ -80,7 +80,8 @@ __Now(
 }
 
 // Asks netd until its first interface is in the wanted state. netd may not be
-// started yet, which is OS_ENOENT. waitedOut receives the time it took.
+// started yet, which is OS_ENOENT. The time until netd starts counts towards
+// limitMs. waitedOut receives the time it took.
 static oserr_t
 __WaitForState(
     _In_  enum TestInterfaceState state,
@@ -88,9 +89,11 @@ __WaitForState(
     _Out_ TestInterface_t*        interfaceOut,
     _Out_ uint64_t*               waitedOut)
 {
-    uint64_t start;
-    uint64_t now;
-    oserr_t  oserr;
+    unsigned int queries = 0;
+    uint64_t     start;
+    uint64_t     now;
+    oserr_t      queryStatus;
+    oserr_t      oserr;
 
     oserr = __Now(&start);
     if (oserr != OS_EOK) {
@@ -98,19 +101,28 @@ __WaitForState(
     }
 
     for (;;) {
-        oserr = TestInterfaceQuery(interfaceOut);
-        if (oserr != OS_EOK && oserr != OS_ENOENT) {
-            return oserr;
+        queryStatus = TestInterfaceQuery(interfaceOut);
+        if (queryStatus != OS_EOK && queryStatus != OS_ENOENT) {
+            return queryStatus;
         }
-        if (oserr == OS_EOK && interfaceOut->State == state) {
+        if (queryStatus == OS_EOK && interfaceOut->State == state) {
             break;
         }
+        if (queryStatus == OS_ENOENT && queries == 0) {
+            DEBUG("netdriverend: netd is not started yet, asking again every %u ms", __POLL_MS);
+        }
+        queries++;
 
         oserr = __Now(&now);
         if (oserr != OS_EOK) {
             return oserr;
         }
         if (now - start >= limitMs) {
+            // Once netd is found it stays found, so it was never there.
+            if (queryStatus == OS_ENOENT) {
+                ERROR("netdriverend: netd did not start within %llu ms and never answered",
+                      (unsigned long long)limitMs);
+            }
             return OS_ETIMEOUT;
         }
         __Sleep();

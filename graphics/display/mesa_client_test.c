@@ -128,6 +128,24 @@ __Start(
     g_v3dValiLogErrors = 0;
 }
 
+/**
+ * Starts a display that cannot wait on rendering and shows a copy of the images, as
+ * fb-display does. Its Features have bit 1 alone.
+ */
+static void
+__StartPlain(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite)
+{
+    struct DisplayDeviceInfo info = DisplayTestDeviceInfo();
+
+    DisplayTestStartCopying(fixture, suite, &info);
+    fixture->Backend.PendingRule = DisplayTestPendingRefused;
+    DisplayOsHostStart(fixture);
+    g_deviceReply = __DeviceReplyAsSent;
+    g_v3dValiLogErrors = 0;
+}
+
 /** Opens the display, which must succeed. */
 static struct vali_display*
 __Open(
@@ -398,18 +416,42 @@ __TestOpenAndClose(void)
     __Stop(&fixture);
 }
 
-/** A display module that cannot wait on rendering: open sends no open. */
+/**
+ * A display module that cannot wait on rendering is opened too, and the client tells
+ * it apart from one that can. Bit 1 of Features is another feature and says nothing
+ * about it. The two calls of the wait are refused by the service.
+ */
 static void
 __TestOpenWithoutRenderWait(void)
 {
-    struct DisplayTestFixture fixture;
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    const struct GrantToken*       token = NULL;
+    uint32_t                       image;
 
-    DisplayTestStartWithoutRender(&fixture, "mesa-no-render");
-    fixture.Backend.PendingRule = DisplayTestPendingRefused;
-    DisplayOsHostStart(&fixture);
-    g_deviceReply = __DeviceReplyAsSent;
-    __OpenFails(&fixture, OS_ENOTSUPPORTED);
-    assert(fixture.Handles.CreateCalls == 0);
+    __Start(&fixture, "mesa-render");
+    display = __Open(&fixture);
+    assert(vali_display_can_wait_on_rendering(display));
+    __Close(&fixture, display);
+    __Stop(&fixture);
+
+    __StartPlain(&fixture, "mesa-no-render");
+    display = __Open(&fixture);
+    assert(display->features == DISPLAY_FEATURE_UPDATE_ROWS);
+    assert(!vali_display_can_wait_on_rendering(display));
+    assert(vali_display_device_id(display) == DisplayTestDeviceInfo().DeviceId);
+    assert(g_v3dValiLogErrors == 0);
+
+    image = __Create(display, &info);
+    assert(vali_display_share_image(display, image, __After(__ANSWER_NS), &token) == OS_EOK);
+    assert(vali_display_attach_render_source(display, image, __GRAPHICS_DEVICE, __After(__ANSWER_NS)) ==
+           OS_ENOTSUPPORTED);
+    __Apply(display, image);
+    __TakeList(&fixture, NULL);
+    assert(vali_display_present_rendered(display, image, 0, __After(__ANSWER_NS)) == OS_ENOTSUPPORTED);
+    assert(fixture.Backend.PresentCalls == 0);
+    __Close(&fixture, display);
     __Stop(&fixture);
 }
 
@@ -818,6 +860,197 @@ __TestPresentRefused(void)
     assert(fixture.Backend.PresentCalls == 2);
 
     __TakeList(&fixture, NULL);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** Two images without a token or a render source. The first one is on the screen. */
+static struct __Shown
+__ShowFirstPlain(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct vali_display*       display)
+{
+    struct vali_display_image_info info;
+    struct __Shown                 shown;
+
+    shown.First = __Create(display, &info);
+    shown.Second = __Create(display, &info);
+    __Apply(display, shown.First);
+    __TakeList(fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.First);
+    __ExpectNoEvent(display);
+    return shown;
+}
+
+/**
+ * The plain present shows an image that was never shared or attached, on a display that
+ * cannot wait on rendering. The events are those of present_rendered.
+ */
+static void
+__TestPlainPresentOrder(void)
+{
+    struct DisplayTestFixture     fixture;
+    struct vali_display*          display;
+    struct vali_display_event     event;
+    const struct DisplayTestList* list;
+    struct __Shown                shown;
+    uint64_t                      sequence;
+
+    __StartPlain(&fixture, "mesa-plain");
+    display = __Open(&fixture);
+    shown = __ShowFirstPlain(&fixture, display);
+    sequence = fixture.Backend.Hardware[0].TakenSequence;
+
+    assert(vali_display_present(display, shown.Second, __After(__ANSWER_NS)) == OS_EOK);
+    assert(fixture.Backend.PresentCalls == 1);
+    assert(fixture.Backend.AttachCalls == 0 && __NewestStorage(&fixture)->ShareCalls == 0);
+    list = DisplayTestBackendNewest(&fixture.Backend, 0);
+    assert(list != NULL && list->Storage == __NewestStorage(&fixture));
+    __ExpectNoEvent(display);
+    __TakeList(&fixture, NULL);
+
+    assert(vali_display_read_event(display, __After(__ANSWER_NS), &event) == OS_EOK);
+    assert(event.kind == VALI_DISPLAY_EVENT_PRESENTED && event.image == shown.Second);
+    assert(event.sequence == sequence + 1 && event.time != 0);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.First);
+    __ExpectNoEvent(display);
+
+    // The first image is free again and is presented in its turn.
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.First);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.Second);
+    assert(display->next_request_id == 3 && g_v3dValiLogErrors == 0);
+
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/**
+ * Every answer of the service reaches the caller unchanged, with one error line. A refused
+ * present uses no request ID.
+ */
+static void
+__TestPlainPresentRefused(void)
+{
+    struct DisplayTestFixture      fixture;
+    struct vali_display*           display;
+    struct vali_display_image_info info;
+    struct __Shown                 shown;
+    uint32_t                       prepares;
+    uint32_t                       image;
+
+    __StartPlain(&fixture, "mesa-plain-no");
+    display = __Open(&fixture);
+
+    // A number that names no image is not sent.
+    prepares = g_displayMesa.Prepares;
+    assert(vali_display_present(display, 0, __After(__ANSWER_NS)) == OS_EINVALPARAMS);
+    assert(vali_display_present(display, 1, __After(__ANSWER_NS)) == OS_EINVALPARAMS);
+    assert(g_displayMesa.Prepares == prepares && g_v3dValiLogErrors == 2);
+
+    // The output is off. The service refuses that, as it needs an apply_state first.
+    image = __Create(display, &info);
+    assert(vali_display_present(display, image, __After(__ANSWER_NS)) != OS_EOK);
+    assert(g_v3dValiLogErrors == 3 && display->next_request_id == 1);
+    assert(vali_display_release_image(display, image, __After(__ANSWER_NS)) == OS_EOK);
+
+    // The list before is pending.
+    shown = __ShowFirstPlain(&fixture, display);
+    assert(vali_display_present(display, shown.Second, __After(__ANSWER_NS)) == OS_EOK);
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EBUSY);
+    assert(g_v3dValiLogErrors == 4 && fixture.Backend.PresentCalls == 1 && display->next_request_id == 2);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.Second);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.First);
+
+    // The hardware refuses the list.
+    fixture.Backend.FailPresent = OS_EDEVFAULT;
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EDEVFAULT);
+    fixture.Backend.FailPresent = OS_EOK;
+    assert(g_v3dValiLogErrors == 5 && display->next_request_id == 2);
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.First);
+
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/**
+ * An answer that does not come. A lost one is asked for again with the same request ID, which
+ * shows nothing more. After two lost ones, and after a late one, the ID is not used again, and
+ * the events tell whether the service took the present.
+ */
+static void
+__TestPlainPresentUnanswered(void)
+{
+    struct DisplayTestFixture fixture;
+    struct vali_display*      display;
+    struct __Shown            shown;
+    uint32_t                  awaits;
+    uint32_t                  prepares;
+
+    __StartPlain(&fixture, "mesa-plain-lost");
+    display = __Open(&fixture);
+    shown = __ShowFirstPlain(&fixture, display);
+
+    g_displayMesa.LostAwaits = UINT64_C(1) << (g_displayMesa.Awaits + 1);
+    assert(vali_display_present(display, shown.Second, __After(__ANSWER_NS)) == OS_EOK);
+    assert(fixture.Backend.PresentCalls == 1 && display->next_request_id == 2);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.Second);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.First);
+
+    g_displayMesa.LostAwaits = (UINT64_C(1) << (g_displayMesa.Awaits + 1)) |
+                               (UINT64_C(1) << (g_displayMesa.Awaits + 2));
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_ECONNABORTED);
+    assert(fixture.Backend.PresentCalls == 2 && display->next_request_id == 3);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.First);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.Second);
+
+    // Late: one attempt, and the service carries it out afterwards.
+    awaits = g_displayMesa.Awaits;
+    g_displayMesa.LateCalls = 1;
+    assert(vali_display_present(display, shown.Second, __After(__SHORT_NS)) == OS_ETIMEOUT);
+    assert(g_displayMesa.Awaits == awaits + 1 && display->next_request_id == 4);
+    DisplayMesaPumpServer(0);
+    assert(fixture.Backend.PresentCalls == 3);
+    __TakeList(&fixture, NULL);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_PRESENTED, shown.Second);
+    __ExpectEvent(display, VALI_DISPLAY_EVENT_RELEASED, shown.First);
+
+    // A deadline that has passed: the call is not sent.
+    prepares = g_displayMesa.Prepares;
+    assert(vali_display_present(display, shown.First, 0) == OS_ETIMEOUT);
+    assert(g_displayMesa.Prepares == prepares);
+
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EOK);
+    assert(fixture.Backend.PresentCalls == 4);
+    __TakeList(&fixture, NULL);
+    __Close(&fixture, display);
+    __Stop(&fixture);
+}
+
+/** Both presents on one display take their request IDs from one sequence. */
+static void
+__TestBothPresents(void)
+{
+    struct DisplayTestFixture fixture;
+    struct vali_display*      display;
+    struct __Shown            shown;
+
+    __Start(&fixture, "mesa-both");
+    display = __Open(&fixture);
+    shown = __ShowFirst(&fixture, display);
+    assert(vali_display_present_rendered(display, shown.Second, __RENDER_POINT, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    assert(vali_display_present(display, shown.First, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    assert(vali_display_present_rendered(display, shown.Second, __RENDER_POINT, __After(__ANSWER_NS)) == OS_EOK);
+    __TakeList(&fixture, NULL);
+    assert(fixture.Backend.PresentCalls == 3 && display->next_request_id == 4 && g_v3dValiLogErrors == 0);
     __Close(&fixture, display);
     __Stop(&fixture);
 }
@@ -1859,6 +2092,10 @@ main(void)
     __TestAttachRepeatAfterFailure();
     __TestPresentOrder();
     __TestPresentRefused();
+    __TestPlainPresentOrder();
+    __TestPlainPresentRefused();
+    __TestPlainPresentUnanswered();
+    __TestBothPresents();
     __TestEventsDuringReply();
     __TestEventDeadline();
     __TestEventsLost();

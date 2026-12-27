@@ -13,6 +13,7 @@ notice each change. Run from anywhere.
 import argparse
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -256,6 +257,8 @@ def mutation_check():
             testing = Path(directory) / 'testing'
             testing.mkdir()
             (testing / 'virtio_boot.py').write_text(source.replace(before, after))
+            # The boot runner imports this module.
+            shutil.copy(ROOT / 'testing/qemu_pci_registers.py', testing)
             (testing / Path(__file__).name).write_text(test)
             (testing / 'iommu-testdev').symlink_to(EXCERPTS)
             result = subprocess.run([sys.executable, str(testing / Path(__file__).name)], capture_output=True,

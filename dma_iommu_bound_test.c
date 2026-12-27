@@ -21,33 +21,15 @@
 #include "dma_bound_test.c"
 #undef main
 #include "dma_iommu_sim.h"
-#include "../kernel/memory/dma/private.h"
+#include "../kernel/memory/dma/iommu/unit_internal.h"
+#include "../kernel/memory/dma/domain_internal.h"
+#include "../kernel/memory/dma/recovery_internal.h"
+#include "../kernel/memory/dma/space/private.h"
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define __IOVA_FIRST 0x10000ULL
 #define __IOVA_LAST  0x1fffffULL
-
-// This suite turns kernel warnings into calls here, so translated bounce cases
-// can check what was reported and how often. Like errors, the history starts
-// over when full, and tests clear it before the calls they check.
-static char g_boundWarningHistory[16384];
-void TestDmaWarning(const char* format, ...)
-{
-    char    message[512];
-    va_list arguments;
-    size_t  used = strlen(g_boundWarningHistory);
-    int     length;
-
-    va_start(arguments, format);
-    length = vsnprintf(message, sizeof(message), format, arguments);
-    va_end(arguments);
-    assert(length >= 0 && (size_t)length < sizeof(message));
-    if (used + (size_t)length + 2 > sizeof(g_boundWarningHistory)) {
-        used = 0;
-    }
-    snprintf(g_boundWarningHistory + used, sizeof(g_boundWarningHistory) - used, "%s\n", message);
-}
 
 // The debug lines work like the warnings. The lines of a created domain are
 // written at this level.
@@ -284,11 +266,11 @@ __wrap_DMAConnectionPrepare(DMATranslatedDomain_t* domain)
     return status;
 }
 
-oserr_t __real_DMAAddressSpaceCheck(const struct DMAAddressSpace*);
+oserr_t __real_DMATranslatedSpaceConnectHardwareIDs(struct DMAAddressSpace*, void*);
 oserr_t
-__wrap_DMAAddressSpaceCheck(const struct DMAAddressSpace* space)
+__wrap_DMATranslatedSpaceConnectHardwareIDs(struct DMAAddressSpace* space, void* connection)
 {
-    oserr_t status = __real_DMAAddressSpaceCheck(space);
+    oserr_t status = __real_DMATranslatedSpaceConnectHardwareIDs(space, connection);
 
     if (status == OS_EOK) {
         __RunHook(&g_connectionCheckHook);
@@ -351,7 +333,7 @@ __wrap_DMARecoveryGroupAcquire(DMARecoveryGroup_t* group)
 
             if (attachment->Configuration.Device != 1605) {
                 assert(attachment->RecoveryGroup->Access.State == DMARecoveryBlocked);
-                assert(attachment->Event.Queued);
+                assert(attachment->Event.QueueState == DMAAttachmentEventQueued);
             }
         }
         return OS_EOVERFLOW;
@@ -503,7 +485,7 @@ __RegisterDomainMember(DMAManager_t* manager, DMATranslatedDomain_t* domain,
     OSDmaAttachmentId_t                 id;
     DMATranslatedAttachmentParameters_t parameters = { device, reset, __IOVA_LAST };
 
-    assert(DMAManagerPrepareTranslatedAttachment(manager, domain, &parameters, &registration, &id) == OS_EOK);
+    assert(DMAManagerPrepareDomainAttachment(manager, domain, &parameters, &registration, &id) == OS_EOK);
     assert(DMAManagerPublishAttachment(&registration) == OS_EOK && registration == NULL);
     return id.Value;
 }
@@ -705,14 +687,14 @@ __TestDomainMembership(MSContextSecurity_t* service, MSContextSecurity_t* driver
     request.Attachment = first;
     assert(DMAManagerPrepareBinding(manager, &request, &registration, &result) == OS_EBUSY);
     assert(domain->Members == 1 && domain->OwnerSecurityID == 0);
-    assert(DMAManagerPrepareTranslatedAttachment(manager, domain, &parameters, &member, &memberID) == OS_EOK);
+    assert(DMAManagerPrepareDomainAttachment(manager, domain, &parameters, &member, &memberID) == OS_EOK);
     assert(domain->Members == 1);
     DMAManagerCancelAttachment(&member);
     assert(domain->Members == 1);
     second = __RegisterDomainMember(manager, domain, 1401, 200);
     assert(__RegisterDomainMember(manager, domain, 1401, 200) == second && domain->Members == 2);
     parameters.ResetGroup++;
-    assert(DMAManagerPrepareTranslatedAttachment(manager, domain, &parameters, &member, &memberID) == OS_EBUSY);
+    assert(DMAManagerPrepareDomainAttachment(manager, domain, &parameters, &member, &memberID) == OS_EBUSY);
     assert(DMATranslatedDomainDestroy(&domain) == OS_EBUSY && domain->State == DMATranslatedDomainReady);
     assert(DMAManagerPrepareBinding(manager, &request, &registration, &result) == OS_EOK);
     DMAManagerCancelBinding(&registration);
@@ -1337,11 +1319,11 @@ __CheckFailureGroups(struct __FailureFixture* fixture, bool confirmed)
         DMAAttachment_t*    attachment = __FindTestAttachment(fixture->Manager, fixture->Attachments[i]);
 
         assert(group->Access.State == DMARecoveryBlocked || (confirmed && group->Access.State == DMARecoveryStopConfirmed));
-        assert(attachment->Event.Queued);
+        assert(attachment->Event.QueueState == DMAAttachmentEventQueued);
         assert(fixture->Contexts[i]->Binding->State == DMABindingClosed);
     }
     assert(fixture->Contexts[5]->Binding->Group->Access.State == DMARecoveryLive);
-    assert(!__FindTestAttachment(fixture->Manager, fixture->Attachments[5])->Event.Queued);
+    assert(__FindTestAttachment(fixture->Manager, fixture->Attachments[5])->Event.QueueState != DMAAttachmentEventQueued);
 }
 
 static void
@@ -1370,7 +1352,7 @@ __TestFailurePropagation(MSContextSecurity_t* service, MSContextSecurity_t* driv
     assert(ScDmaMapShm(fixture.ContextHandles[2], g_buffer->ID, &parameters, &peer) == OS_EOK);
     record = LookupHandle(mapping.Handle, HandleTypeSHMAccess);
     SHMAccessInitialize(&cpu, g_buffer, 0, 4096);
-    assert(SHMAccessBegin(&cpu, 0, 4096, SHMAccessHolderCpu, true, NULL) == OS_EOK);
+    assert(SHMAccessBegin(&cpu, 0, 4096, SHMAccessHolderCpu, SHMAccessModeWrite, NULL) == OS_EOK);
     begin.Deadline = *OS_DEADLINE_INFINITE;
     atomic_store(&g_rangeWaitError, OS_EFORKED);
     assert(ScShmAccessBegin(NULL, peer.Handle, &begin) == OS_EFORKED);
@@ -1384,12 +1366,12 @@ __TestFailurePropagation(MSContextSecurity_t* service, MSContextSecurity_t* driv
         assert(g_buffer->Access.Waiting == 1);
         g_snapshotFailureManager = NULL;
     } else {
-        bool peerStopped = false;
+        enum DMABindingStopState peerStopped = DMABindingStopNone;
 
         assert(SHMRecordBegin(mapping.Handle, &g_mappingOps, &record) == OS_EOK);
         assert(SHMDeviceMappingBeginOperation(record, record->Object, SHMDeviceOperationSubmit, &operation) == OS_EOK);
         if (trigger == 1) {
-            assert(DMABindingBeginOperation(fixture.Contexts[3]->Binding, false, &peerStopped) == OS_EOK);
+            assert(DMABindingBeginOperation(fixture.Contexts[3]->Binding, DMABindingOperationStart, &peerStopped) == OS_EOK);
         }
         __LatchFailure();
         // IRQ latches must be discovered even when the next operation belongs
@@ -1681,7 +1663,7 @@ __TestPublicationFault(MSContextSecurity_t* service, MSContextSecurity_t* driver
                 g_callbackFault = __FaultDestroy;
                 assert(DMATranslatedDomainDestroy(&domain) == OS_EOK && domain == NULL);
             } else {
-                assert(DMAManagerPrepareTranslatedAttachment(fixture.Manager, domain, &member,
+                assert(DMAManagerPrepareDomainAttachment(fixture.Manager, domain, &member,
                     &attachmentRegistration, &attachment) == OS_EOK);
                 if (point == __PublishAttachment) {
                     __LatchFailure();
@@ -1775,7 +1757,7 @@ __TestPublicationFault(MSContextSecurity_t* service, MSContextSecurity_t* driver
     if (point == __PublishStopDestroy || point == __PublishMappingLink) {
         assert(fixture.Contexts[0]->Binding->Group->Access.State == DMARecoveryStopCleaned);
         assert(fixture.Contexts[2]->Binding->Group->Access.State == DMARecoveryBlocked);
-        assert(__FindTestAttachment(fixture.Manager, fixture.Attachments[2])->Event.Queued);
+        assert(__FindTestAttachment(fixture.Manager, fixture.Attachments[2])->Event.QueueState == DMAAttachmentEventQueued);
     } else {
         __CheckFailureGroups(&fixture, point == __PublishStopRemove);
     }
@@ -1856,10 +1838,10 @@ __CheckFaultEvents(struct __FailureFixture* fixture, unsigned int queuedMask, ui
         DMAAttachment_t* attachment = __FindTestAttachment(fixture->Manager, fixture->Attachments[i]);
 
         if ((queuedMask & (1U << i)) == 0) {
-            assert(!attachment->Event.Queued);
+            assert(attachment->Event.QueueState != DMAAttachmentEventQueued);
             continue;
         }
-        assert(attachment->Event.Queued && attachment->Event.Value.Reasons == reasons);
+        assert(attachment->Event.QueueState == DMAAttachmentEventQueued && attachment->Event.Value.Reasons == reasons);
         assert(attachment->Event.Value.Generation == attachment->Binding.Generation);
         assert(attachment->Event.Value.StopEpoch == stopRound);
     }
@@ -1941,7 +1923,7 @@ __TestFaultReportLimit(struct __FailureFixture* fixture, MSContextSecurity_t* se
         g_boundWarningHistory[0] = '\0';
         assert(DMAManagerReportFault(fixture->Manager, unit, &fault) == OS_EOK);
         assert(fixture->Domains[3]->FaultCount == faultNumber);
-        assert(attachment->Event.Queued == reported);
+        assert((attachment->Event.QueueState == DMAAttachmentEventQueued) == reported);
         snprintf(expected, sizeof(expected), "(code 0x10, fault %llu of this domain)",
                  (unsigned long long)faultNumber);
         assert(__CountText(g_boundWarningHistory, "hardware ID 55 permission fault") == (reported ? 1 : 0));
@@ -1965,7 +1947,7 @@ __TestFaultReportLimit(struct __FailureFixture* fixture, MSContextSecurity_t* se
     fixture->Domains[3]->FaultCount = UINT64_MAX - 1;
     assert(DMAManagerReportFault(fixture->Manager, unit, &fault) == OS_EOK);
     assert(DMAManagerReportFault(fixture->Manager, unit, &fault) == OS_EOK);
-    assert(fixture->Domains[3]->FaultCount == UINT64_MAX && !attachment->Event.Queued);
+    assert(fixture->Domains[3]->FaultCount == UINT64_MAX && attachment->Event.QueueState != DMAAttachmentEventQueued);
     fixture->Domains[3]->FaultCount = 0;
 }
 
@@ -1997,7 +1979,7 @@ __TestFaultOnBlockedGroup(struct __FailureFixture* fixture)
     // With the stop event read, a second fault queues a new event of its own
     // in the same stop round.
     assert(DMAManagerReportFault(fixture->Manager, unit, &fault) == OS_EOK);
-    assert(attachment->Event.Queued && attachment->Event.Value.Reasons == DMA_ATTACHMENT_DEVICE_FAULT);
+    assert(attachment->Event.QueueState == DMAAttachmentEventQueued && attachment->Event.Value.Reasons == DMA_ATTACHMENT_DEVICE_FAULT);
     assert(attachment->Event.Value.StopEpoch == ticket.Epoch);
     assert(group->Access.State == DMARecoveryBlocked && group->Stop.Round == ticket.Epoch);
     assert(DMAManagerCompleteStop(fixture->Manager, &ticket) == OS_EOK);
@@ -2037,7 +2019,7 @@ __TestStopAfterDeviceFault(struct __FailureFixture* fixture, MSContextSecurity_t
         if (members[i] != 4) {
             reasons |= DMA_ATTACHMENT_DEVICE_FAULT;
         }
-        assert(attachment->Event.Queued && attachment->Event.Value.Reasons == reasons);
+        assert(attachment->Event.QueueState == DMAAttachmentEventQueued && attachment->Event.Value.Reasons == reasons);
         assert(attachment->Event.Value.StopEpoch == ticket.Epoch);
     }
     assert(DMAManagerCompleteStop(fixture->Manager, &ticket) == OS_EOK);
@@ -2109,7 +2091,7 @@ __TestDeviceFaultReport(MSContextSecurity_t* service, MSContextSecurity_t* drive
     struct OSDmaMappingResult peer;
     SHMSG_t                   span;
     uint32_t                  count;
-    bool                      stopped = false;
+    enum DMABindingStopState  stopped = DMABindingStopNone;
 
     __CreateBuffer(pages, 2, 0, 8192, SHM_COMMIT);
     __RegisterTestBuffer();
@@ -2140,7 +2122,8 @@ __TestDeviceFaultReport(MSContextSecurity_t* service, MSContextSecurity_t* drive
             4096, DMAToDevice, &span, 1, &count) == OS_EOK);
         assert(count == 1 && span.Address == pages[i]);
     }
-    assert(DMABindingBeginOperation(fixture.Contexts[0]->Binding, false, &stopped) == OS_EOK && !stopped);
+    assert(DMABindingBeginOperation(fixture.Contexts[0]->Binding, DMABindingOperationStart, &stopped) == OS_EOK &&
+           stopped == DMABindingStopNone);
     DMABindingEndOperation(fixture.Contexts[0]->Binding);
     assert(ScDmaMapShm(fixture.ContextHandles[2], g_buffer->ID, &parameters, &peer) == OS_EOK);
     assert(ScResourceRelease(peer.Handle) == OS_EOK);

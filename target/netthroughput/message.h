@@ -62,7 +62,9 @@ enum MessageType {
     // A datagram of the load, in either direction.
     MESSAGE_DATA = 4,
     // Peer to guest. Ends a run. Values: datagrams the peer sent, microseconds
-    // it took, datagrams the peer received.
+    // it took, datagrams the peer received. The peer sends it twice: first to the
+    // data port, where it stands behind every datagram that arrived before it and
+    // stops the counting, and then to the control port, which asks for the result.
     MESSAGE_END = 5,
     // Guest to peer, the answer to MESSAGE_END. Values: datagrams received, gaps,
     // late datagrams, bad datagrams, datagrams sent, microseconds it took,

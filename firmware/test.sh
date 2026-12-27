@@ -19,6 +19,7 @@ for include in librt/libfdt/include kernel/include boot/include librt/libc/inclu
 done
 bash "$root/testing/firmware/pci-assignment-test.sh"
 bash "$root/testing/firmware/pci-link-scan-test.sh"
+bash "$root/testing/firmware/boot-framebuffer-test.sh"
 bash "$root/testing/firmware/pci-isolation-test.sh"
 # Each header must provide its own types without depending on include order.
 # Only the service root and its public include directory are on the search path.
@@ -36,7 +37,7 @@ for header in bus/pci/*.h bus/pci/hosts/*.h bus/pci/hosts/broadcom/*.h bus/rp1/*
 done
 # Compile the driver files independently too; the test below includes them in
 # one translation unit, which can otherwise hide missing headers/declarations.
-for source in host host-windows discovery discovery-acpi discovery-dt discovery-ecam discovery-legacy dma hosts/ecam hosts/legacy bars bar-assignment bar-resources hosts/broadcom/host hosts/broadcom/bcm hosts/broadcom/bcm2711 hosts/broadcom/bcm2712 ../legacy/fixed scan function-handlers config device publish interrupts strings; do
+for source in host host-windows discovery discovery-acpi discovery-dt discovery-ecam discovery-legacy dma firmware-setup kept-out-ranges hosts/ecam hosts/legacy bars bar-assignment bar-placement bridge-windows bar-resources hosts/broadcom/host hosts/broadcom/bcm hosts/broadcom/bcm2711 hosts/broadcom/bcm2712 ../legacy/fixed ../legacy/framebuffer scan function-handlers config device publish interrupts strings; do
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI -c \
         "$root/services/deviced/bus/pci/$source.c" -o "$temporary/${source//\//_}.o"
     clang "${flags[@]}" -Wno-unused-command-line-argument -DVALI \

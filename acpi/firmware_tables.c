@@ -28,7 +28,7 @@
 // Exit status 1 means a table the boot path cannot do without was refused.
 #include <arch/acpi.h>
 #include <component/cpu.h>
-#include <component/ic.h>
+#include <interrupts/controller.h>
 #include <machine.h>
 #include "../../kernel/components/cpu_private.h"
 #include <arm64/acpi.h>
@@ -58,7 +58,6 @@ static SystemCpuCore_t  g_cores[ARM64_CPU_COUNT];
 static struct LoadedTable g_tables[MAX_TABLES];
 static unsigned int     g_tableCount;
 static unsigned int     g_registered;
-static uint64_t         g_controllerAddress;
 
 void*
 kmalloc(
@@ -141,20 +140,6 @@ CpuCoreRegister(
     (void)state;
     (void)external;
     g_registered++;
-}
-
-oserr_t
-CreateInterruptController(
-    _In_ uuid_t    id,
-    _In_ int       base,
-    _In_ int       count,
-    _In_ uintptr_t address)
-{
-    (void)id;
-    (void)base;
-    (void)count;
-    g_controllerAddress = address;
-    return OS_EOK;
 }
 
 static struct LoadedTable*
@@ -508,8 +493,8 @@ main(
     status = ArchAcpiInitialize();
     printf("ArchAcpiInitialize: %s (%u)", status == OS_EOK ? "accepted" : "REFUSED", status);
     if (status == OS_EOK) {
-        printf(", %u CPUs registered besides the boot CPU, controller at 0x%llx", g_registered,
-            (unsigned long long)g_controllerAddress);
+        printf(", %u CPUs registered besides the boot CPU, controller %u at 0x%llx", g_registered,
+            g_arm64Platform.Gic.GicId, (unsigned long long)g_arm64Platform.Gic.Distributor);
     }
     printf("\n");
     return refused || status != OS_EOK ? 1 : 0;

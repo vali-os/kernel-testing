@@ -91,8 +91,7 @@ foreach(FUNCTION dri2_create_from_texture dri2GalliumConfigQueryi dri2_query_com
         dri_interop_export_object dri_interop_flush_objects dri_interop_query_device_info
         dri_query_compatible_render_only_device_fd dri_server_wait_sync dri_set_blob_cache_funcs
         dri_set_damage_region dri_set_tex_buffer2 loader_get_driver_for_fd loader_is_device_render_capable
-        _mesa_glapi_get_dispatch _mesa_glapi_get_proc_address os_dupfd_cloexec os_get_page_size
-        util_format_description)
+        _mesa_glapi_get_dispatch _mesa_glapi_get_proc_address os_dupfd_cloexec os_get_page_size)
     target_link_options(egl-vali INTERFACE -Wl,--defsym=${FUNCTION}=DriFrontendUnreached)
 endforeach()
 
@@ -109,7 +108,8 @@ target_link_libraries(egl-window-machine PUBLIC display-test-fixture egl-vali)
 foreach(FUNCTION gracht_control_subscribe_invocation gracht_control_unsubscribe_invocation
         gracht_server_send_event DisplayProtocolDisconnected ctt_display_event_released_single
         vali_clock_now vali_display_read_event vali_display_create_image vali_display_share_image
-        vali_display_attach_render_source vali_display_apply_state vali_display_present_rendered
+        vali_display_attach_render_source vali_display_apply_state vali_display_present
+        vali_display_present_rendered
         vali_display_release_image vali_display_close mesa_log)
     target_link_options(egl-window-machine INTERFACE -Wl,--wrap=${FUNCTION})
 endforeach()

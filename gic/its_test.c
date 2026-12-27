@@ -52,7 +52,7 @@ __Boot(
     if (lpisOn) {
         __ModelLpisOn();
     }
-    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(0, 64) == OS_EOK);
     assert(g_lockDepth == 0);
 }
 
@@ -832,7 +832,7 @@ __TestNoRecords(void)
     __ModelLpisOn();
     assert(Arm64ItsInitialize() == OS_EOOM);
     assert(g_itsUnits == NULL && g_recordCount == 0);
-    assert(Arm64BoardInterruptInitialize(64) == OS_EOK);
+    assert(Arm64BoardInterruptInitialize(0, 64) == OS_EOK);
     assert(__LogCount(OSSYSLOGLEVEL_WARNING, "no GICv3 ITS can be used") == 1);
 }
 

@@ -129,6 +129,18 @@ void timespec_diff(const struct timespec* a, const struct timespec* b, struct ti
     (void)a; (void)b; (void)d; __builtin_trap();
 }
 
+void
+__usched_stack_release(
+    _In_ void*                     stackBase,
+    _In_ unsigned int              stackSize,
+    _In_ enum usched_stack_release mode)
+{
+    (void)stackBase;
+    (void)stackSize;
+    (void)mode;
+    __builtin_trap();
+}
+
 struct execution_unit_tls* __usched_xunit_tls_current(void) { return (void*)__get_reserved(2); }
 oserr_t OSNotificationQueuePost(OSHandle_t* h, unsigned int flags) { (void)h; (void)flags; return OS_EOK; }
 // The asynchronous queue is not part of the TLS paths. Its ring has no entries.

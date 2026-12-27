@@ -665,7 +665,7 @@ match the preceding interrupt refactor.
 ## Common interrupt reservation path
 
 Standalone callers use `interrupts.h`; group callers use `interrupts_group.h`.
-Both reserve through the same interrupt core, which calls `component/ic.h`
+Both reserve through the same interrupt core, which calls `interrupts/controller.h`
 for controller resources and routing. Only the controller implementation calls
 the architecture resolution/configuration operations. CPU interrupt-state,
 priority and acknowledgement primitives remain architecture operations.
@@ -678,9 +678,10 @@ the core locks; its enable/disable callbacks must not re-enter the core.
 The core owns IDs, mappings, atomic
 dispatch claims, shared-line enable counts, synchronization and tombstones.
 The message allocation and line/local resolution paths converge before claiming
-the dispatch table. `InterruptReserveMessage` reserves a candidate in a selected
-domain; `InterruptReserve` also supports standalone platform MSI, including
-fixed-vector and candidate-list requests. Both use the same message encoding.
+the dispatch table. `InterruptReserveMessageController` reserves a candidate
+in a controller that the caller looked up. `InterruptReserve` also supports
+standalone platform MSI, including fixed-vector and candidate-list requests.
+Both use the same message encoding.
 
 Backend allocation runs outside the dispatch and controller registry locks.
 If the core cannot claim a slot, it returns the backend resource before returning
@@ -1406,7 +1407,7 @@ EDU/Rocker drivers removed from its deploy directory.
 
 ## Kernel-owned interrupt message domains (2026-10-22)
 
-`kernel/components/ic.c` owns permanent line controllers and message domains in
+`kernel/interrupts/controller/controller.c` owns permanent line controllers and message domains in
 the machine's component list. The `Line` and `Message` members keep their state
 separate. Line iteration and lookup ignore message components, including when
 their numeric IDs overlap. Message domains and backend contexts live until

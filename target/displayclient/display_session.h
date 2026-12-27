@@ -25,6 +25,7 @@
 #define __DISPLAY_CLIENT_SESSION_H__
 
 #include <ctt_display_service_client.h>
+#include <gracht/link/vali.h>
 #include <os/osdefs.h>
 #include <os/types/handle.h>
 
@@ -53,6 +54,21 @@ struct DisplayClientSession {
     struct ctt_displaysessionref Reference;
     OSHandle_t                   Handle;
 };
+
+/**
+ * @brief Waits for the answer of a call to the display service, DISPLAY_CLIENT_ANSWER_MS at
+ * most. A call without an answer is dropped, so the IPC client forgets it. The calls below
+ * use it, and a program uses it for the calls it sends itself.
+ * @param message The message of the call.
+ * @param sent What the send of the call returned.
+ * @param name The name of the call, for the log.
+ * @return OS_EOK when the answer can be read, or OS_EPROTOCOL (logged).
+ */
+oserr_t
+DisplayClientAwait(
+    _In_ struct vali_link_message* message,
+    _In_ int                       sent,
+    _In_ const char*               name);
 
 /**
  * @brief Opens a session and imports its session handle. A session whose handle cannot be

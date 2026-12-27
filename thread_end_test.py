@@ -8,8 +8,10 @@ switched out in the middle of kernel code goes on there.
 
 A thread in state TERMINATING is ended in user code, before its first run, or when
 it is STOPPED. In kernel code it is saved, queued and entered again, and its wait is
-broken at every switch. SyscallHandle ends it before and after the handler, without
-a result or a signal. The runner also reads the kernel sources: only one place may
+broken at every switch. A thread is saved before the scheduler gets it back, as another
+core may run it then. SyscallHandle ends it before and after the handler, without
+a result or a signal. A signal that cannot be added at the end of a call, because
+another thread holds the mapping lock, is tried again until it is added. The runner also reads the kernel sources: only one place may
 set STOPPED.
 
 Set CC to the compiler (clang by default). --mutation-check breaks each rule in
@@ -58,7 +60,11 @@ BEFORE = CALL + '\n    if (index >= SYSTEM_CALL_COUNT) {\n'
 AFTER = CALL + '\n    // Set the return code'
 FORKED = '    if (ThreadFlags(thread) & THREADING_FORKED) {\n'
 RESULT = '    CONTEXT_SC_RET0(context) = returnValue;\n'
-SIGNALS = '    SignalProcessQueued(thread, context);\n'
+SIGNAL_TRY = 'SignalProcessQueued(thread, context)'
+YIELD = '        ArchThreadYield();\n'
+RETRY_EXIT = '        ThreadExitIfRequested();\n'
+SIGNALS = f'    while ({SIGNAL_TRY} == OS_EBUSY) {{\n{YIELD}{RETRY_EXIT}    }}\n'
+SWITCH_SIGNALS = '        (void)SignalProcessQueued(nextThread, nextThread->ContextActive);\n'
 NO_AFTER = (AFTER, '    // Set the return code')
 
 # Each mutation breaks one rule and must make the test or the source check fail:
@@ -83,6 +89,10 @@ MUTATIONS = [
                       '            ArchThreadLeave(currentThread);\n        }\n')],
      'a marked thread in kernel code is not saved'),
     (THREADS, [(SAVE, SAVE.replace('!canFinish', '1'))], 'an ended thread is saved'),
+    (THREADS, [(SAVE, '    if (!canFinish) {\n'),
+               ('    // Set next active thread\n', '    if (currentThread != NULL) {\n        ArchThreadLeave(currentThread);\n    }\n'
+                                                   '    // Set next active thread\n')],
+     'a thread is saved after the scheduler has queued it'),
     (THREADS, [(EXPEDITE, '        if (signalsPending) {\n')], 'the wait of a marked thread is not broken at the switch'),
     (THREADS, [(EXPEDITE, '        if (!(currentThread->Flags & THREADING_IDLE)) {\n')], 'the wait of every thread is broken at the switch'),
     (THREADS, [(EXIT_CHECK, EXIT_CHECK.replace('== ThreadState_TERMINATING', '!= ThreadState_STOPPED'))],
@@ -114,6 +124,19 @@ MUTATIONS = [
     (ENTRY, [NO_AFTER, (RESULT, SIGNALS + CALL + RESULT), (SIGNALS + '    return', '    return')],
      'the signals are added before the thread is checked'),
     (ENTRY, [NO_AFTER, (FORKED, CALL + FORKED)], 'a marked forked thread does not report its completion'),
+    (ENTRY, [(SIGNALS, f'    (void){SIGNAL_TRY};\n')],
+     'a call returns before its signal is added (the code from before 2026-12-27)'),
+    (ENTRY, [(SIGNALS, SIGNALS.replace('while (', 'if ('))], 'a signal is tried once more only'),
+    (ENTRY, [(YIELD, '')], 'the thread tries again without giving the core away'),
+    (ENTRY, [(RETRY_EXIT, '')], 'a marked thread keeps trying'),
+    (ENTRY, [(YIELD + RETRY_EXIT, RETRY_EXIT + YIELD)], 'a thread that was marked during the yield tries again'),
+    (ENTRY, [(RESULT, ''), (SIGNALS, SIGNALS + RESULT)], 'the result is stored after the signals are added'),
+    (ENTRY, [(YIELD, YIELD + '        CONTEXT_SC_RET0(context) = OS_EBUSY;\n')], 'a retry changes the result'),
+    (ENTRY, [(SIGNALS, '    irqstate_t irqState = InterruptDisable();\n' + SIGNALS + '    InterruptRestoreState(irqState);\n')],
+     'the signals are added with interrupts off'),
+    (ENTRY, [(SIGNALS, '    ArchThreadYield();\n' + SIGNALS)], 'a call without a signal gives the core away'),
+    (THREADS, [(SWITCH_SIGNALS, SWITCH_SIGNALS.replace('(void)', 'while (').replace(');', ') == OS_EBUSY) { }'))],
+     'the switch tries again'),
 ]
 
 

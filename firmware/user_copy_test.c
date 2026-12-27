@@ -16,34 +16,41 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+// Pages of the test buffer. The array is the user heap, and g_attributes is its page table.
+#define PAGE_BYTES 4096
+#define PAGE_COUNT 8
+
+// What the page table holds for a page that a user copy can read and write.
+#define USED_PAGE (MAPPING_USERSPACE | MAPPING_COMMIT)
+
+// Marks a page whose lookup fails with OS_ENOENT, as on x86 without a page table. A
+// page with no attributes is what AArch64 reports for the same thing.
+#define NO_TABLE 0x80000000U
+
 #define CHECK(value) do { if (!(value)) { printf("line %d: %s\n", __LINE__, #value); exit(1); } } while (0)
 
 static SystemMachine_t g_machine = { .MemoryGranularity = 4096 };
 static struct MSContext g_context;
 static MemorySpace_t g_space = { .GroupGlobalHandleID = 1 };
-static uint32_t g_freed;
-static struct MSAllocation g_allocation = {
-    .Length = 8192,
-    .Flags = MAPPING_USERSPACE,
-    .References = 1,
-    .Pages = { .total = 2, .data = &g_freed }
-};
-static _Alignas(4096) uint8_t g_bytes[8192];
+static _Alignas(4096) uint8_t g_bytes[PAGE_COUNT * PAGE_BYTES];
 #define USER_BASE ((uintptr_t)g_bytes)
 #define USER_END (USER_BASE + sizeof(g_bytes))
 #define USER(offset) ((void*)(g_bytes + (offset)))
-static unsigned int g_attributes[2];
+static unsigned int g_attributes[PAGE_COUNT];
 static int g_failAlloc;
 static unsigned int g_copyCalls;
+static unsigned int g_toUserCalls; // The part of g_copyCalls that wrote to user memory
 static unsigned int g_attributeCalls;
 static unsigned int g_syncCalls;
 static int g_addressOnly;
 static int g_userMappings;
 static int g_locked;
 static int g_lockBusy;
-static int g_protecting;
 static unsigned int g_logCalls;
-static int g_untracked;
+static unsigned int g_lockCalls;
+static unsigned int g_tryCalls;
+static unsigned int g_unlockCalls;
+static int g_mustNotSleep; // Set while a caller runs that must not block
 static oserr_t g_attributeStatus;
 static unsigned int g_codeSyncCalls;
 static uintptr_t g_codeSyncAddress;
@@ -55,7 +62,13 @@ SystemDomain_t* GetCurrentDomain(void) { return NULL; }
 uuid_t ArchGetProcessorCoreId(void) { return 0; }
 Thread_t* ThreadCurrentForCore(uuid_t core) { (void)core; return (Thread_t*)1; }
 MemorySpace_t* ThreadMemorySpace(Thread_t* thread) { (void)thread; return &g_space; }
-void* kmalloc(size_t length) { return g_failAlloc ? NULL : malloc(length); }
+
+void* kmalloc(size_t length)
+{
+    CHECK(!g_mustNotSleep);
+    return g_failAlloc ? NULL : malloc(length);
+}
+
 void kfree(void* memory) { free(memory); }
 
 void*
@@ -77,13 +90,16 @@ CapabilityVerify(
 
 void MutexLock(Mutex_t* mutex)
 {
-    CHECK(mutex == &g_context.UserCopyLock && !g_locked);
+    // The lock of the allocation list is refused here too.
+    CHECK(mutex == &g_context.UserCopyLock && !g_locked && !g_mustNotSleep);
+    g_lockCalls++;
     g_locked = 1;
 }
 
 oserr_t MutexTryLock(Mutex_t* mutex)
 {
     CHECK(mutex == &g_context.UserCopyLock && !g_locked);
+    g_tryCalls++;
     if (g_lockBusy) {
         return OS_EBUSY;
     }
@@ -104,33 +120,37 @@ LogAppendMessage(
 void MutexUnlock(Mutex_t* mutex)
 {
     CHECK(mutex == &g_context.UserCopyLock && g_locked);
+    g_unlockCalls++;
     g_locked = 0;
-    g_protecting = 0;
+}
+
+// A copy decides by the page table alone. It must not ask for an allocation record, so
+// each of these three calls fails the test.
+struct MSAllocation*
+MSAllocationAcquire(
+    _In_ struct MSContext* context,
+    _In_ vaddr_t           address)
+{
+    CHECK(!"a user copy does not reference an allocation record");
+    return NULL;
 }
 
 struct MSAllocation*
-MSAllocationAcquire(
-        struct MSContext* context,
-        vaddr_t address)
+MSAllocationLookup(
+    _In_ struct MSContext* context,
+    _In_ vaddr_t           address)
 {
-    CHECK(context == &g_context);
-    CHECK(g_locked);
-    if (g_untracked || address < USER_BASE || address >= USER_END) {
-        return NULL;
-    }
-    g_allocation.References++;
-    return &g_allocation;
+    CHECK(!"a user copy does not look up an allocation record");
+    return NULL;
 }
 
 oserr_t
 MSAllocationRelease(
-        struct MSContext* context,
-        struct MSAllocation* allocation)
+    _In_ struct MSContext*    context,
+    _In_ struct MSAllocation* allocation)
 {
-    CHECK(context == &g_context && allocation == &g_allocation);
-    CHECK(allocation->References == 2);
-    allocation->References--;
-    return OS_EOK;
+    CHECK(!"a user copy does not release an allocation record");
+    return OS_EUNKNOWN;
 }
 
 oserr_t
@@ -155,9 +175,10 @@ ArchMmuGetPageAttributes(
         *retrieved = 0;
         return OS_ENOENT;
     }
-    // Copies hold the allocation while they look up pages. Protection changes
-    // do not look up an allocation.
-    CHECK(g_allocation.References == ((g_untracked || g_protecting) ? 1 : 2));
+    if (g_attributes[(address - USER_BASE) / PAGE_BYTES] == NO_TABLE) {
+        *retrieved = 0;
+        return OS_ENOENT;
+    }
     *attributes = g_attributes[(address - USER_BASE) / 4096];
     *retrieved = 1;
     return OS_EOK;
@@ -169,7 +190,7 @@ ArchCopyFromUser(
     _In_  const void* source,
     _In_  size_t      length)
 {
-    CHECK(g_locked && g_allocation.References == (g_untracked ? 1 : 2));
+    CHECK(g_locked);
     g_copyCalls++;
     if (!g_addressOnly) {
         memcpy(destination, source, length);
@@ -182,6 +203,8 @@ ArchCopyToUser(
     _In_  const void* source,
     _In_  size_t      length)
 {
+    // The kernel has two routines, as each one uses its own access checks.
+    g_toUserCalls++;
     ArchCopyFromUser(destination, source, length);
 }
 
@@ -196,10 +219,10 @@ ArchMmuSyncCode(
     unsigned int required = MAPPING_USERSPACE | MAPPING_COMMIT;
     uintptr_t    page;
 
-    CHECK(g_locked && space == &g_space && g_allocation.References == (g_untracked ? 1 : 2));
+    CHECK(g_locked && space == &g_space);
     CHECK(length != 0 && address >= USER_BASE && address < USER_END && length <= USER_END - address);
     for (page = (address - USER_BASE) / 4096; page <= (address + length - 1 - USER_BASE) / 4096; page++) {
-        CHECK((g_attributes[page] & required) == required && !(g_freed & (1U << page)));
+        CHECK((g_attributes[page] & required) == required);
         CHECK(!(g_attributes[page] & (MAPPING_DEVICE | MAPPING_TRAPPAGE)));
     }
     g_codeSyncCalls++;
@@ -221,7 +244,7 @@ MemorySpaceMap(
     _In_  struct MemorySpaceMapOptions* options,
     _Out_ vaddr_t*                      mappingOut)
 {
-    CHECK(!g_locked && space == &g_space && g_allocation.References == 1);
+    CHECK(!g_locked && space == &g_space);
     CHECK(options->Flags & MAPPING_USERSPACE);
     *mappingOut = USER_BASE + 4096;
     g_userMappings++;
@@ -236,7 +259,7 @@ MemorySpaceUnmap(
     _In_ size_t         length)
 {
     CHECK(!g_locked && space == &g_space && address == USER_BASE + 4096);
-    CHECK(g_allocation.References == 1 && length == sizeof(g_table));
+    CHECK(length == sizeof(g_table));
     g_userMappings--;
     g_attributes[1] = 0;
     return OS_EOK;
@@ -252,7 +275,6 @@ MSAllocationFindSHM(
 {
     CHECK(context == &g_context && g_locked && !allowFreedPages);
     CHECK(address >= USER_BASE && length != 0);
-    g_protecting = 1;
     *allocationOut = NULL;
     return OS_EOK;
 }
@@ -324,7 +346,7 @@ __TestCopies(void)
     size_t       length;
 
     CHECK(MemorySpaceCopyToUser(USER(4095), copy, sizeof(copy)) == OS_EOK);
-    CHECK(g_bytes[4095] == 7 && g_allocation.References == 1);
+    CHECK(g_bytes[4095] == 7);
     memset(copy, 0, sizeof(copy));
     CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EOK && copy[0] == 7);
     CHECK(MemorySpaceCopyToUser((void*)UINTPTR_MAX, copy, sizeof(copy)) == OS_EINVALPARAMS);
@@ -340,7 +362,7 @@ __TestCopies(void)
     g_attributeStatus = OS_ENOENT;
     CHECK(MemorySpaceCopyFromUser(copy, USER(0), sizeof(copy)) == OS_EINVALPARAMS);
     g_attributeStatus = OS_EOK;
-    CHECK(MemorySpaceCopyToUser(USER(8191), copy, sizeof(copy)) == OS_EINVALPARAMS);
+    CHECK(MemorySpaceCopyToUser(USER(sizeof(g_bytes) - 1), copy, sizeof(copy)) == OS_EINVALPARAMS);
 
     // The second page is rejected before the valid first byte is changed.
     calls = g_copyCalls;
@@ -364,15 +386,6 @@ __TestCopies(void)
     CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EOK);
     CHECK(MemorySpaceCopyToUser(USER(4095), copy, sizeof(copy)) == OS_EOK);
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
-    g_freed = 2;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_freed = 0;
-    g_allocation.Flags = 0;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(0), sizeof(copy)) == OS_EINVALPARAMS);
-    g_allocation.Flags = MAPPING_USERSPACE;
-    g_allocation.Length = 4096;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_allocation.Length = sizeof(g_bytes);
 
     // Small and unaligned copies must work even when the heap cannot allocate.
     g_failAlloc = 1;
@@ -381,24 +394,237 @@ __TestCopies(void)
         CHECK(MemorySpaceCopyFromUser(copy, USER(4095), length) == OS_EOK);
     }
     g_failAlloc = 0;
-    g_untracked = 1;
-    CHECK(MemorySpaceCopyToUser(USER(2048), copy, sizeof(copy)) == OS_EOK);
-    CHECK(MemorySpaceCopyFromUser(copy, USER(2048), sizeof(copy)) == OS_EOK);
-    g_untracked = 0;
-    CHECK(!g_locked && g_allocation.References == 1 && g_syncCalls == 0);
+    CHECK(!g_locked && g_syncCalls == 0);
+}
+
+static void
+__ResetWork(void)
+{
+    g_lockCalls = 0;
+    g_tryCalls = 0;
+    g_unlockCalls = 0;
+    g_attributeCalls = 0;
+    g_copyCalls = 0;
+    g_toUserCalls = 0;
+}
+
+// Checks the work of one copy: the lock is taken and given back once, and each page of
+// the range is looked up once. The stand-ins refuse a call into the allocation records.
+// The bytes go through the arch routine for the direction of the copy.
+static void
+__ExpectWork(
+    _In_ size_t       offset,
+    _In_ size_t       length,
+    _In_ unsigned int lockCalls,
+    _In_ unsigned int tryCalls,
+    _In_ unsigned int toUserCalls)
+{
+    CHECK(g_lockCalls == lockCalls && g_tryCalls == tryCalls && g_unlockCalls == 1);
+    CHECK(g_attributeCalls == (offset + length - 1) / PAGE_BYTES - offset / PAGE_BYTES + 1);
+    CHECK(g_copyCalls == 1 && g_toUserCalls == toUserCalls && !g_locked);
+}
+
+static uint8_t g_kernelBytes[PAGE_COUNT * PAGE_BYTES];
+
+static void
+__FillKernelBytes(
+    _In_ uint8_t seed)
+{
+    for (size_t i = 0; i < sizeof(g_kernelBytes); i++) {
+        g_kernelBytes[i] = (uint8_t)(i * 7 + i / PAGE_BYTES + seed);
+    }
+}
+
+// Checks that the range of the user buffer holds what was copied and that every byte
+// around it still has the value 0xEE.
+static void
+__ExpectUserBytes(
+    _In_ size_t offset,
+    _In_ size_t length)
+{
+    for (size_t i = 0; i < sizeof(g_bytes); i++) {
+        if (i >= offset && i < offset + length) {
+            CHECK(g_bytes[i] == g_kernelBytes[i - offset]);
+        } else {
+            CHECK(g_bytes[i] == 0xEE);
+        }
+    }
+}
+
+// Copies a range to the user buffer, with and without waiting, and back again.
+static void
+__ExpectCopied(
+    _In_ size_t offset,
+    _In_ size_t length)
+{
+    static uint8_t copy[sizeof(g_kernelBytes)];
+
+    memset(g_bytes, 0xEE, sizeof(g_bytes));
+    __FillKernelBytes(1);
+    __ResetWork();
+    CHECK(MemorySpaceCopyToUser(USER(offset), g_kernelBytes, length) == OS_EOK);
+    __ExpectWork(offset, length, 1, 0, 1);
+    __ExpectUserBytes(offset, length);
+
+    memset(g_bytes, 0xEE, sizeof(g_bytes));
+    __FillKernelBytes(2);
+    __ResetWork();
+    g_mustNotSleep = 1;
+    CHECK(MemorySpaceTryCopyToUser(USER(offset), g_kernelBytes, length) == OS_EOK);
+    g_mustNotSleep = 0;
+    __ExpectWork(offset, length, 0, 1, 1);
+    __ExpectUserBytes(offset, length);
+
+    memset(copy, 0, sizeof(copy));
+    __ResetWork();
+    CHECK(MemorySpaceCopyFromUser(copy, USER(offset), length) == OS_EOK);
+    __ExpectWork(offset, length, 1, 0, 0);
+    CHECK(memcmp(copy, g_kernelBytes, length) == 0);
+    for (size_t i = length; i < sizeof(copy); i++) {
+        CHECK(copy[i] == 0);
+    }
+}
+
+// Expects both copies to user memory to refuse a range before they write a byte.
+static void
+__ExpectRefusedWrite(
+    _In_ size_t offset,
+    _In_ size_t length)
+{
+    memset(g_bytes, 0xEE, sizeof(g_bytes));
+    __ResetWork();
+    CHECK(MemorySpaceCopyToUser(USER(offset), g_kernelBytes, length) == OS_EINVALPARAMS);
+    CHECK(g_copyCalls == 0 && !g_locked && g_lockCalls == 1 && g_unlockCalls == 1);
+
+    __ResetWork();
+    g_mustNotSleep = 1;
+    CHECK(MemorySpaceTryCopyToUser(USER(offset), g_kernelBytes, length) == OS_EINVALPARAMS);
+    g_mustNotSleep = 0;
+    CHECK(g_copyCalls == 0 && !g_locked && g_tryCalls == 1 && g_unlockCalls == 1);
+    __ExpectUserBytes(0, 0);
+}
+
+static void
+__ExpectRefusedRead(
+    _In_ size_t offset,
+    _In_ size_t length)
+{
+    uint8_t copy[PAGE_COUNT * PAGE_BYTES];
+
+    memset(copy, 0x33, sizeof(copy));
+    __ResetWork();
+    CHECK(MemorySpaceCopyFromUser(copy, USER(offset), length) == OS_EINVALPARAMS);
+    CHECK(g_copyCalls == 0 && !g_locked && g_lockCalls == 1 && g_unlockCalls == 1);
+    for (size_t i = 0; i < sizeof(copy); i++) {
+        CHECK(copy[i] == 0x33);
+    }
+}
+
+// Three mappings lie next to each other: pages 0 and 1, pages 2 to 4, and pages 5 and 6.
+// Page 7 is not mapped. The mappings differ in attributes that do not matter to a copy.
+static void
+__SetNeighbours(void)
+{
+    static const unsigned int pages[PAGE_COUNT] = {
+        USED_PAGE, USED_PAGE,
+        USED_PAGE | MAPPING_NOCACHE, USED_PAGE | MAPPING_NOCACHE, USED_PAGE | MAPPING_NOCACHE,
+        USED_PAGE | MAPPING_PERSISTENT, USED_PAGE | MAPPING_PERSISTENT,
+        0
+    };
+    memcpy(g_attributes, pages, sizeof(g_attributes));
+}
+
+static void
+__TestNeighbours(void)
+{
+    static const struct {
+        size_t Offset;
+        size_t Length;
+    } ranges[] = {
+        { 100, 16 },                                  // Inside one page
+        { PAGE_BYTES - 1, 1 },                        // The last byte of a page
+        { 0, PAGE_BYTES },                            // One whole page
+        { PAGE_BYTES - 1, 2 },                        // Two pages of one mapping
+        { 0, 2 * PAGE_BYTES },                        // One whole mapping
+        { 2 * PAGE_BYTES - 1, 2 },                    // The border of two mappings
+        { 2 * PAGE_BYTES - 40, 56 },                  // A small structure across the border
+        { PAGE_BYTES + 5, 3 * PAGE_BYTES },           // Two mappings
+        { 2 * PAGE_BYTES - 3, 3 * PAGE_BYTES + 6 },   // Three mappings, all of the middle one
+        { 0, 7 * PAGE_BYTES }                         // Every mapped page
+    };
+
+    __SetNeighbours();
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        __ExpectCopied(ranges[i].Offset, ranges[i].Length);
+    }
+
+    // The code sync checks its range in the same way.
+    __ResetWork();
+    CHECK(MemorySpaceSyncUserCode(USER(PAGE_BYTES + 5), 5 * PAGE_BYTES) == OS_EOK);
+    CHECK(g_codeSyncAddress == USER_BASE + PAGE_BYTES + 5 && g_codeSyncLength == 5 * PAGE_BYTES);
+    CHECK(g_lockCalls == 1 && g_unlockCalls == 1 && g_attributeCalls == 6 && !g_locked);
+}
+
+static void
+__TestRefusedPages(void)
+{
+    static const unsigned int refused[] = {
+        0,                             // A hole
+        NO_TABLE,                      // A hole without a page table
+        MAPPING_USERSPACE,             // Reserved, never touched
+        MAPPING_COMMIT,                // Kernel page
+        USED_PAGE | MAPPING_TRAPPAGE,  // Trap page
+        USED_PAGE | MAPPING_DEVICE     // Device registers
+    };
+    static const size_t positions[] = { 1, 2, 3, 4, 5 };
+    const size_t        offset = PAGE_BYTES + 9;
+    const size_t        length = 4 * PAGE_BYTES;
+
+    // The range covers pages 1 to 5, so this puts the bad page first, in the middle and
+    // last, and on both sides of a border between two mappings.
+    for (size_t i = 0; i < sizeof(positions) / sizeof(positions[0]); i++) {
+        for (size_t j = 0; j < sizeof(refused) / sizeof(refused[0]); j++) {
+            __SetNeighbours();
+            g_attributes[positions[i]] = refused[j];
+            __ExpectRefusedWrite(offset, length);
+            __ExpectRefusedRead(offset, length);
+        }
+
+        // A read-only page can be the source of a copy and never its target.
+        __SetNeighbours();
+        g_attributes[positions[i]] |= MAPPING_READONLY;
+        __ExpectRefusedWrite(offset, length);
+        __ResetWork();
+        CHECK(MemorySpaceCopyFromUser(g_kernelBytes, USER(offset), length) == OS_EOK);
+        __ExpectWork(offset, length, 1, 0, 0);
+    }
+
+    // A bad page next to the range does not matter.
+    __SetNeighbours();
+    g_attributes[0] = 0;
+    g_attributes[6] = 0;
+    __ExpectCopied(offset, length);
+    g_attributes[0] = USED_PAGE;
+    g_attributes[1] = USED_PAGE;
+    g_attributes[2] = 0;
 }
 
 static void
 __TestTryCopy(void)
 {
     uint8_t      copy[16] = { 9 };
-    unsigned int calls = g_copyCalls;
+    unsigned int calls;
 
     // A busy mapping lock is reported instead of waited on, and nothing is copied.
     g_bytes[100] = 0x11;
     g_lockBusy = 1;
+    g_mustNotSleep = 1;
+    __ResetWork();
+    calls = g_copyCalls;
     CHECK(MemorySpaceTryCopyToUser(USER(100), copy, sizeof(copy)) == OS_EBUSY);
     CHECK(g_bytes[100] == 0x11 && g_copyCalls == calls && !g_locked);
+    CHECK(g_tryCalls == 1 && g_lockCalls == 0 && g_unlockCalls == 0 && g_attributeCalls == 0);
+    g_mustNotSleep = 0;
     g_lockBusy = 0;
 
     // Without contention it behaves like the blocking copy.
@@ -409,7 +635,7 @@ __TestTryCopy(void)
     g_attributes[0] |= MAPPING_READONLY;
     CHECK(MemorySpaceTryCopyToUser(USER(100), copy, sizeof(copy)) == OS_EINVALPARAMS);
     g_attributes[0] &= ~MAPPING_READONLY;
-    CHECK(!g_locked && g_allocation.References == 1);
+    CHECK(!g_locked);
 }
 
 static void
@@ -476,7 +702,6 @@ __TestAddressRanges(void)
 
     // These checks exercise range arithmetic without dereferencing synthetic addresses.
     g_addressOnly = 1;
-    g_untracked = 1;
     g_machine.MemoryMap.UserCode = (SystemMemoryRange_t) { 0x1000, 4096 };
     g_machine.MemoryMap.UserHeap = (SystemMemoryRange_t) { 0x2000, 4096 };
     g_machine.MemoryMap.ThreadLocal = (SystemMemoryRange_t) { UINTPTR_MAX - 4095, 4095 };
@@ -493,7 +718,6 @@ __TestAddressRanges(void)
     g_machine.MemoryMap.UserHeap.Start = 0x3000;
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x1fff, 4098) == OS_EINVALPARAMS);
     g_addressOnly = 0;
-    g_untracked = 0;
     g_machine.MemoryMap = saved;
 }
 
@@ -508,7 +732,7 @@ __ExpectRefusedSync(
 
     CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, start, length) == OS_EINVALPARAMS);
     CHECK(g_codeSyncCalls == calls && g_logCalls == logs + 1);
-    CHECK(!g_locked && g_allocation.References == 1);
+    CHECK(!g_locked);
 }
 
 // The flush of the instruction cache only accepts mapped memory of the caller.
@@ -533,13 +757,11 @@ __TestCodeSync(void)
     CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, USER(4000), 200) == OS_EOK);
     CHECK(g_codeSyncCalls == calls + 1);
     CHECK(g_codeSyncAddress == USER_BASE + 4000 && g_codeSyncLength == 200);
-    CHECK(!g_locked && g_allocation.References == 1);
+    CHECK(!g_locked);
 
-    // Code that the loader placed has no allocation record.
-    g_untracked = 1;
-    CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, USER(0), sizeof(g_bytes)) == OS_EOK);
-    CHECK(g_codeSyncCalls == calls + 2 && g_codeSyncLength == sizeof(g_bytes));
-    g_untracked = 0;
+    // Two whole pages.
+    CHECK(ScFlushHardwareCache(CACHE_INSTRUCTION, USER(0), 2 * PAGE_BYTES) == OS_EOK);
+    CHECK(g_codeSyncCalls == calls + 2 && g_codeSyncLength == 2 * PAGE_BYTES);
 
     // Kernel memory, a missing address, an empty range, and ranges that leave
     // user memory at the end or wrap around.
@@ -547,7 +769,7 @@ __TestCodeSync(void)
     __ExpectRefusedSync(NULL, 0);
     __ExpectRefusedSync(NULL, 16);
     __ExpectRefusedSync(USER(0), 0);
-    __ExpectRefusedSync(USER(8191), 2);
+    __ExpectRefusedSync(USER(sizeof(g_bytes) - 1), 2);
     __ExpectRefusedSync(USER(0), SIZE_MAX);
     __ExpectRefusedSync((void*)UINTPTR_MAX, 16);
 
@@ -557,9 +779,6 @@ __TestCodeSync(void)
         __ExpectRefusedSync(USER(0), 4097);
     }
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
-    g_freed = 2;
-    __ExpectRefusedSync(USER(0), 4097);
-    g_freed = 0;
 
     CHECK(ScFlushHardwareCache(3, USER(0), 16) == OS_EUNKNOWN);
     CHECK(g_copyCalls == copies && g_codeSyncCalls == calls + 2);
@@ -573,11 +792,12 @@ main(void)
     size_t              length;
     const void*         mapping;
 
-    g_allocation.Address = USER_BASE;
     g_machine.MemoryMap.UserHeap = (SystemMemoryRange_t) { USER_BASE, sizeof(g_bytes) };
     g_attributes[0] = MAPPING_USERSPACE | MAPPING_COMMIT;
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
     __TestCopies();
+    __TestNeighbours();
+    __TestRefusedPages();
     __TestAddressRanges();
     __TestTryCopy();
     __TestProtection();
@@ -595,7 +815,6 @@ main(void)
     CHECK(ScFirmwareTableRead(USER(0x100), USER(0x300), 4, (void*)&key) == OS_EINVALPARAMS);
     CHECK(ScFirmwareTableRead(USER(0x100), USER(0x300), 4, USER(0x200)) == OS_EOK);
     CHECK(memcmp(g_bytes + 0x300, g_table, sizeof(g_table)) == 0);
-    CHECK(g_allocation.References == 1);
     CHECK(ScFirmwareTableMap(USER(0x100), (void*)&key, USER(0x250)) == OS_EINVALPARAMS);
     CHECK(g_userMappings == 0);
     CHECK(ScFirmwareTableMap(USER(0x100), USER(0x200), (void*)&key) == OS_EINVALPARAMS);
@@ -607,7 +826,6 @@ main(void)
     CHECK(memcmp(g_bytes + 4096, g_table, sizeof(g_table)) == 0);
     CHECK(g_attributes[1] & MAPPING_READONLY);
     CHECK(MemorySpaceUnmap(&g_space, USER_BASE + 4096, length) == OS_EOK && g_userMappings == 0);
-    CHECK(g_allocation.References == 1);
     puts("Checked user copies and firmware syscall boundaries: passed");
     return 0;
 }

@@ -41,6 +41,13 @@ The stand-ins refuse what the real parts refuse:
 - A graphics context holds the last image it drew into, after the window is gone
   too, until it is made current again or destroyed.
 
+The software driver is a part of the same stand-in. It keeps one buffer over the swaps, and
+`driSwapBuffers` calls `putImage` with the length of its rows as the width, as
+`dri_sw_winsys.c` does. The memory it passes holds exactly what the call names, so ASan sees a
+read past it. Its screen is refused after a graphics driver was found, and a window must not
+offer an image loader. llvmpipe itself, `drisw.c` and the time that drawing takes are not in
+these tests.
+
 A test can make a part fail in a way that the real part can fail:
 
 - The display driver hangs: it answers nothing until it runs again, and then
@@ -77,6 +84,16 @@ for longer than its 3 seconds, a mode switch of 1.6 seconds, and a new list of m
 window that exists keeps its mode, and the next one has the new mode. A window has the mode
 that the monitor prefers, also when it is not the first of the list.
 
+The software mode, on a display that cannot wait on rendering and copies the images, as
+`fb-display` does, in a mode of 100x20 whose rows have a gap: the start with one search, a
+graphics driver that was found and is never replaced, the order of a frame, 100 paced frames
+with every pixel compared, a driver buffer that is larger and smaller than the window, parts
+of a window, a swap without a frame, presents that are refused and tried again, a lost answer
+with `OS_EBUSY` after it, no free buffer, the deadline, a new window, two lost windows, and a
+display that could wait. Last, the searches of the surfaceless platform. The error of each try
+of `eglInitialize` is read through `EGL_KHR_debug`, as `eglGetError` gives the same one for
+all.
+
 `egl-window-program` (`program_test.c`): the board program's own sources. A
 pass of both rounds, with the new window of round 1 and the `eglTerminate` of a
 current window in round 2. Then runs with a picture that is upside down, has red
@@ -86,7 +103,9 @@ and with a program that is held up inside a swap. The refresh rate: passes at 60
 Hz with their number of frames, a GPU that is too slow at each of them, two modes of one
 size with either or none preferred, a window's mode that is no longer mode 0, and the
 warning when no mode has the size, no display service is found, the output cannot be read
-or the service has no session left.
+or the service has no session left. The software renderer: 60 frames in each timed round, slow
+frames that pass, and frames that come too fast, which fail with each renderer. The machine with
+the V3D and the one with the software driver each run with both names of the renderer.
 
 ## What only a board shows
 

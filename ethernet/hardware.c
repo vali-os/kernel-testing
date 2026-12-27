@@ -129,7 +129,7 @@ __Run(
             }
             continue;
         }
-        status = NetworkAdapterRegistrySnapshot(device, 0, &snapshot);
+        status = NetTestRegistrySnapshot(device, 0, &snapshot);
         if (status != OS_EOK) {
             ERROR("ETHERNET HW adapter unavailable: %u", status);
             return -1;
@@ -195,11 +195,19 @@ NetworkAdapterRegistryRunHardwareTests(void)
         .Link = __Link
     };
     thrd_t thread;
+    oserr_t status;
 
-    NetworkAdapterRegistrySetHooks(&callbacks);
+    status = NetTestRegistrySetHooks(&callbacks);
+    if (status != OS_EOK) {
+        ERROR("ETHERNET HW cannot install the adapter hooks: %u", status);
+        return;
+    }
     if (thrd_create(&thread, __Run, NULL) != thrd_success) {
         ERROR("ETHERNET HW cannot start test thread");
-        NetworkAdapterRegistrySetHooks(NULL);
+        status = NetTestRegistrySetHooks(NULL);
+        if (status != OS_EOK) {
+            ERROR("ETHERNET HW cannot remove the adapter hooks: %u", status);
+        }
         return;
     }
     thrd_detach(thread);

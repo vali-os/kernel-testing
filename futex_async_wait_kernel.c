@@ -39,6 +39,7 @@ void               ArchThreadYield(void) { assert(!"no thread sleeps in this tes
 Thread_t*          CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
 SystemCpuCore_t*   GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }
 SchedulerObject_t* ThreadSchedulerHandle(Thread_t* thread) { (void)thread; return (SchedulerObject_t*)1; }
+uuid_t             ThreadCurrentHandle(void) { return 1; }
 MemorySpace_t*     GetCurrentMemorySpace(void) { return &g_space; }
 oserr_t            SchedulerGetTimeoutReason(void) { return OS_EOK; }
 
@@ -53,8 +54,17 @@ SchedulerBlock(
     return OS_EUNKNOWN;
 }
 
+enum SchedulerReadyResult
+SchedulerMakeReady(
+    _In_ SchedulerObject_t* object)
+{
+    (void)object;
+    assert(!"no thread sleeps in this test");
+    return SchedulerReadyResult_NOT_BLOCKED;
+}
+
 oserr_t
-SchedulerQueueObject(
+SchedulerSendReadyObject(
     _In_ SchedulerObject_t* object)
 {
     (void)object;

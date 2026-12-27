@@ -1,7 +1,8 @@
 # displaytest
 
 Board test service for the native Raspberry Pi 4 and 5 display driver (`bcm-display`).
-It is never part of normal OS images. Build an image containing it with:
+The color-bars-end mode runs on QEMU with `fb-display`, the module for the framebuffer that
+the firmware set up. The program is never part of normal OS images. Build an image containing it with:
 
 ```sh
 python3 testing/sdtransfer_image.py --program displaytest \
@@ -9,11 +10,11 @@ python3 testing/sdtransfer_image.py --program displaytest \
 ```
 
 A service gets no command line, so `--arguments` builds the mode into the
-program as the text `DISPLAYTEST_ARGUMENTS`. There are seven modes.
+program as the text `DISPLAYTEST_ARGUMENTS`. There are nine modes.
 
 The program reads the mode list of the output and names its number in every
-`apply_state`. All modes but `modes` use mode 0 of the list, which is the mode the
-monitor prefers. The lines below are those of a monitor that prefers 1920x1080.
+`apply_state`. All modes but `modes` and `console-back` use mode 0 of the list,
+which is the mode the monitor prefers. The lines below are those of a monitor that prefers 1920x1080.
 
 In every mode the reply of `open` carries the token of the session handle
 (`docs/display-session-end-design.md`). The program imports it at once and
@@ -32,7 +33,8 @@ cases the program then closes the session again.
 
 The search for the drivers and the calls of a display session (`open`, `get_output`,
 `get_mode` and `close`) are in `testing/target/displayclient`. `gleswindow` builds the same
-files. Each of these four calls has 10 seconds for its answer.
+files. Each of these four calls has 10 seconds for its answer, and so have `create_image`,
+`apply_state` and `release_image`.
 
 Every mode tries `apply_state` again while it answers `OS_EBUSY` (`apply.c`). The display
 module gives that answer while the scaler has not taken an earlier list of the output, for
@@ -59,13 +61,33 @@ handle <id> imported`. A handle that cannot be imported fails the run at
 
 `--arguments color-bars`, or no `--arguments` at all.
 
-On boot, `displaytest` finds the `display` protocol through `deviced`, opens a control session, creates two 1920x1080 `XRGB8888` images, paints image 0 solid red and image 1 with 8-bar SMPTE color bars, applies image 0, flips to image 1, waits for `presented` and `released` events, and keeps the color bars visible on HDMI0.
+On boot, `displaytest` finds the `display` protocol through `deviced`, opens a control session, creates two `XRGB8888` images of the size of the output's mode, paints image 0 solid red and image 1 with 8-bar SMPTE color bars, applies image 0, flips to image 1, waits for `presented` and `released` events, and keeps the color bars visible on HDMI0.
 
 Expected serial log line on success:
 
 ```text
 displaytest: PASS color bars active on HDMI0
 ```
+
+The program does not end, so the bars stay on the screen. The line names HDMI0 on every
+machine.
+
+## color-bars-end
+
+`--arguments color-bars-end`. The steps and the lines of the color-bars mode. 10 seconds after
+the PASS line the process ends without close. The last line of the program is one that syslogd
+draws:
+
+```text
+displaytest: color-bars-end: ending without close, the log should come back to the screen
+```
+
+The session ends because its process ends. So this mode covers a client that is gone. It does
+not cover an orderly close. The log of syslogd then comes back to the screen.
+
+`testing/fb_display_boot.py` runs the mode on QEMU on the module `fb-display` and checks the
+pictures. It stops the machine for its picture of the bars, and the 10 seconds give it the time
+for that. The mode has not run on a Raspberry Pi.
 
 ## gpu-present
 
@@ -274,7 +296,8 @@ The program starts a second process of itself, the child, from
 gives a capability to a child only when the spawner holds `grant-control`
 (`PmAuthorizeSpawn` in `services/processd/process.c`), so the image of this
 mode holds `displaytest-session-end.yaml` as the program's manifest, which
-gives both. The other modes keep `displaytest.yaml`.
+gives both. The console-back mode uses that manifest too. The other modes keep
+`displaytest.yaml`.
 
 Two cases run one after the other:
 
@@ -610,3 +633,123 @@ The host test `graphics-displaytest-hotplug` (`testing/graphics`) runs `hotplug.
 unchanged against a model of the display module and of the cable: the good run line by
 line, another monitor, a cable that bounces, each call that can fail, and both waits that
 run out. It cannot show that a board sees the cable or that a screen shows the picture.
+
+## console-back
+
+```sh
+python3 testing/sdtransfer_image.py --program displaytest --arguments console-back \
+    --build build/rpi4 --output build/rpi4-displaytest-console-back.img
+```
+
+This mode checks that the log of syslogd comes back to the screen (stage 7c of
+`docs/display-console-design.md`). It runs on the Raspberry Pi 4 and on the Compute Module
+5, and not in QEMU. Start the board with a monitor connected and watch the screen:
+
+1. The program finds the display and opens no session for 6 seconds. The log of the boot is
+   on the screen.
+2. It opens the control session and shows a picture with one yellow block. It takes the first
+   mode whose size is not 1920x1080, which is the size of the console, and passes over a mode
+   whose image cannot be made. When none is left it says so and takes mode 0.
+3. The picture stays for 4 seconds. After 2 of them the program writes the lines 1 to 3 to
+   the log.
+4. It closes its session. The log is back for 6 seconds, with the lines 1 to 3. An old frame
+   of the console would not have them.
+5. It starts a second process of itself, the child. The child shows a picture with two yellow
+   blocks in the same way, writes the lines 4 to 6 and ends with `abort()` while the picture
+   is on the screen. The program waits up to 40 seconds for processd to report the end. The
+   log is back for 6 seconds, with the lines 4 to 6 and the crash report of the child.
+
+The log stays on the screen at the end. The pictures are those of the `modes` mode.
+
+The child needs `display-control`, so the image of this mode holds
+`displaytest-session-end.yaml` as its manifest, as in the session-end mode. The program starts
+it with the arguments `--api-path /service/displaytest-console-back-child
+--console-back-child`.
+
+syslogd draws the levels debug, warning and error, and no trace lines. `NOTICE` writes trace
+lines. So the numbered lines, the lines that say where the log should be, and the PASS line
+have the debug level and are on the screen as well. The others are only on the serial port.
+
+Expected lines on success, for a monitor whose mode 0 is 1920x1080 at 60 Hz and whose mode 1
+is 3840x2160 at 30 Hz. Times and numbers vary. The lines of syslogd and `bcm-display` come
+from other processes, so they can come a little earlier or later:
+
+```text
+displaytest: starting, arguments "console-back"
+displaytest: found device <id> on driver <id>
+displaytest: console-back: the log should be on the screen now, for 6 s, no client has opened the display
+syslogd: drawing the log on display <id> (driver <id>)
+syslogd: made console image 1 of 1920x1080
+bcm-display: starting the output in 1920x1080 @ 60000 mHz, 148500 kHz, HDMI
+syslogd: console image 1 is on the screen
+syslogd: applied console image 1 in mode 0 of list 2, 1920x1080 at 60000 mHz
+bcm-display: first frame interrupt <n> ms after the output start
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+bcm-display: starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, HDMI
+syslogd: console image 1 is off the screen
+displaytest: console-back: picture 1 shown in mode 1, 3840x2160 @ 30000 mHz, after <n> ms
+bcm-display: first frame interrupt <n> ms after the output start
+displaytest: console-back: line 1, written while picture 1 is on the screen
+displaytest: console-back: line 2, written while picture 1 is on the screen
+displaytest: console-back: line 3, written while picture 1 is on the screen
+bcm-display: starting the output in 1920x1080 @ 60000 mHz, 148500 kHz, HDMI
+displaytest: control session closed, and its handle
+displaytest: console-back: the log should be BACK on the screen now with the lines 1 to 3, for 6 s
+syslogd: console image 1 is on the screen
+bcm-display: first frame interrupt <n> ms after the output start
+displaytest: started the child as process <id>, group <id>
+displaytest: found device <id> on driver <id>
+displaytest-child: console-back: starting
+displaytest: session handle <id> imported, the session ends with this process
+displaytest: output 0 mode 0 is 1920x1080 @ 60000 mHz
+bcm-display: starting the output in 3840x2160 @ 30000 mHz, 297000 kHz, HDMI
+syslogd: console image 1 is off the screen
+displaytest: console-back: picture 2 shown in mode 1, 3840x2160 @ 30000 mHz, after <n> ms
+bcm-display: first frame interrupt <n> ms after the output start
+displaytest: console-back: line 4, written while picture 2 is on the screen
+displaytest: console-back: line 5, written while picture 2 is on the screen
+displaytest: console-back: line 6, written while picture 2 is on the screen
+displaytest-child: console-back: ending with abort() and without close, picture 2 is on the screen
+(the crash report of processd, about 20 error lines)
+displaytest: console-back: processd reported the crash of the child, exit code -1
+displaytest: console-back: the log should be BACK on the screen now with the lines 4 to 6, for 6 s
+display: session <n> ends, its client closed the session handle
+bcm-display: starting the output in 1920x1080 @ 60000 mHz, 148500 kHz, HDMI
+syslogd: console image 1 is on the screen
+bcm-display: first frame interrupt <n> ms after the output start
+displaytest: PASS console-back: the steps of the test went as expected, the screen and the lines of syslogd are the check for the console itself
+```
+
+**The PASS line is not enough.** The program cannot see the console. The run is good when the
+log has `syslogd: console image 1 is on the screen` three times, and when the screen showed
+the log three times, the second time with the lines 1 to 3 and the third time with the lines
+4 to 6.
+
+Other lines:
+
+- `displaytest: FAIL console-back: step <n> (<name>) failed: <status>`. The lines before it
+  say which call failed. The steps are `console before any client`, `picture in another mode`,
+  `lines while the picture is shown`, `close the session` and `client that dies`. An `open` or
+  `close` that failed also has a line with `displaytest: FAIL` of its own before that, as in
+  the session-end mode. A session that is open stays open after a failure.
+- `displaytest: console-back: mode <n>: <size> is passed over, its image could not be made:
+  <status>`. No failure, the next mode is tried.
+- `displaytest: console-back: no usable mode of another size than 1920x1080, mode 0 is shown`.
+  The test goes on, but it does not show the return from another mode.
+- `displaytest: console-back: the child ended with exit code <n> and no crash report`. With
+  exit code 1 the child failed before its end, and its `displaytest-child: FAIL console-back`
+  line says so.
+- `displaytest: console-back: the child crashed after <n> ms, before it can have held its
+  picture`. It crashed by itself, and not at its last step.
+
+On a monitor without a mode of 1920x1080 at 60 Hz, or with a smaller preferred mode, the
+console can have another size. Compare the size in the `applied console image` line of syslogd
+with the one in the `picture 1 shown` line. When they are equal, the run did not cover the
+return from another mode.
+
+The host test `graphics-displaytest-console-back` (`testing/graphics`) runs `console_back.c`
+unchanged, with `modes.c` and `apply.c`, against a model of the display module with a console:
+the good run line by line, the choice of the mode, a busy `apply_state`, each call that can
+fail in both processes, and a child that ends too late, cleanly or too early. It cannot show
+that a board has the log on the screen, or that the end of a process ends its session.

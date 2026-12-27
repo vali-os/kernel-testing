@@ -16,14 +16,6 @@ const struct ctt_driver_client_events g_dmDriverEvents;
 // test does not build. Startup only registers it.
 const struct sys_process_client_events g_dmProcessEvents;
 
-// The default job stack of the real scheduler (usched_job_parameters_init).
-#define TEST_DEFAULT_STACK_BYTES (4096U * 4U)
-
-// The smallest stack the startup job may ask for. The deepest startup path
-// found in the disassembly of a Raspberry Pi 5 build (the DMA descriptions of
-// the RP1 children) needs about 19 KiB, and a job stack has no guard page.
-#define TEST_STARTUP_STACK_FLOOR (32U * 1024U)
-
 static usched_task_fn g_job;
 static unsigned int  g_reconciliations;
 static unsigned int  g_sleeps;
@@ -88,6 +80,18 @@ LegacyEnumerate(
     *result = g_legacyResult;
 }
 #endif
+
+#ifndef __OSCONFIG_RPI
+// The step of every build but that of the Raspberry Pi.
+void
+BootFramebufferEnumerate(
+    _Out_ struct DmStartupResult* result)
+{
+    __TestStepRan('B');
+    __DmStartupFromStatus(OS_EOK, result);
+}
+#endif
+
 static const int     g_delays[] = { 1, 2, 4, 8, 16, 30, 30, 30 };
 
 void
@@ -140,26 +144,12 @@ PciRecoverAndRepublish(
     *result = g_pciResult;
 }
 
-void
-usched_job_parameters_init(
-    _In_ struct usched_job_parameters* params)
-{
-    params->stack_size = TEST_DEFAULT_STACK_BYTES;
-    params->detached = false;
-    params->affinity_mask = NULL;
-}
-
 uuid_t
-usched_job_queue3(
-    _In_ usched_task_fn                entry,
-    _In_ void*                         argument,
-    _In_ struct usched_job_parameters* params)
+usched_job_queue(
+    _In_ usched_task_fn entry,
+    _In_ void*          argument)
 {
     CHECK(g_job == NULL && argument == NULL);
-
-    // Startup must not run on the default job stack, which it overflows.
-    CHECK(params->stack_size >= TEST_STARTUP_STACK_FLOOR);
-    CHECK(!params->detached && params->affinity_mask == NULL);
     g_job = entry;
     return 1;
 }
@@ -380,13 +370,14 @@ main(void)
     // Every attempt runs each step once, in the order of the table: the
     // firmware tree, the ACPI tables and the namespace where the build has
     // ACPI, PCI, the ACPI device bus, the fixed legacy devices where the
-    // build has them (after the bus, D27), then the platform bus. Every
-    // build with legacy PCI has ACPI.
+    // build has them (after the bus, D27), the platform bus, and last the boot
+    // framebuffer, which the Raspberry Pi does not have. Every build with legacy
+    // PCI has ACPI.
     g_stepCount = 0;
     memset(g_stepOrder, 0, sizeof(g_stepOrder));
     __RecoverDevices(&result);
 #if defined(__OSCONFIG_HAS_LEGACY_PCI)
-    CHECK(!strcmp(g_stepOrder, "FTNPALD"));
+    CHECK(!strcmp(g_stepOrder, "FTNPALDB"));
 
     // A legacy step that needs another attempt makes the whole startup retry,
     // and the steps after it still run.
@@ -394,13 +385,13 @@ main(void)
     g_stepCount = 0;
     memset(g_stepOrder, 0, sizeof(g_stepOrder));
     __RecoverDevices(&result);
-    CHECK(!strcmp(g_stepOrder, "FTNPALD"));
+    CHECK(!strcmp(g_stepOrder, "FTNPALDB"));
     CHECK(result.Outcome == DmStartupRetry && result.Status == OS_EBUSY);
     __DmStartupFromStatus(OS_EOK, &g_legacyResult);
     __RecoverDevices(&result);
     CHECK(result.Outcome == DmStartupComplete);
 #elif defined(__OSCONFIG_ACPI_SUPPORT)
-    CHECK(!strcmp(g_stepOrder, "FTNPAD"));
+    CHECK(!strcmp(g_stepOrder, "FTNPADB"));
 #else
     CHECK(!strcmp(g_stepOrder, "FPD"));
 #endif

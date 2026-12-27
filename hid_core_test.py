@@ -47,22 +47,19 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
     print('HID core: the sources build without USB headers')
 
     flags = base + ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g', '-D__TRACE']
-    binary = str(Path(directory) / 'hid_core_test')
 
     def build_and_run(sources):
         """Builds hid_core_test.c with the core sources, the given ones (file
-        name to text) in place of the real ones, and runs it. Returns the
-        result, or None on a timeout."""
-        copy = Path(directory) / 'core'
-        copy.mkdir(exist_ok=True)
+        name to text) in place of the real ones, and runs it. Each call works
+        in a directory of its own. A build that fails and a test that does
+        not end stop the runner."""
+        copy = Path(tempfile.mkdtemp(prefix='core-', dir=directory))
+        binary = str(copy / 'hid_core_test')
         for path in CORE.iterdir():
             (copy / path.name).write_text(sources.get(path.name, path.read_text()))
         subprocess.run(flags + ['-I' + str(copy), str(ROOT / 'testing/hid_core_test.c')] +
                        [str(copy / source) for source in SOURCES] + ['-o', binary], check=True)
-        try:
-            return subprocess.run([binary], capture_output=True, text=True, timeout=30)
-        except subprocess.TimeoutExpired:
-            return None
+        return subprocess.run([binary], capture_output=True, text=True, timeout=300)
 
     result = build_and_run({})
     print(result.stdout, end='')
@@ -80,7 +77,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
         subprocess.run([parser_binary], check=True, timeout=30)
 
     if args.mutation_check:
-        sources = {name: (CORE / name).read_text() for name in SOURCES}
+        sources = {name: (CORE / name).read_text() for name in SOURCES + ('report.h',)}
 
         def change(name, before, after):
             assert sources[name].count(before) == 1, before
@@ -115,9 +112,76 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
             'report without inputs handled': change(
                 'report_handler.c', '    if (state->Collection == NULL || state->ReportLength == 0) {',
                 '    if (state->Collection == NULL) {'),
+            # The old constant, which is the usage of a slider.
+            'wheel with the usage of a slider': change(
+                'report.h', '#define HID_REPORT_USAGE_WHEEL              0x38',
+                '#define HID_REPORT_USAGE_WHEEL              0x36'),
+            'wheel not handled': change(
+                'report_handler.c', '        case HID_REPORT_USAGE_Z_AXIS:\n        case HID_REPORT_USAGE_WHEEL: {',
+                '        case HID_REPORT_USAGE_Z_AXIS: {'),
+            'Z axis not handled': change(
+                'report_handler.c', '        case HID_REPORT_USAGE_Z_AXIS:\n', ''),
+            'sign of the wheel lost': change(
+                'report_handler.c', '                relativeValue = __SignExtend(value, numberOfValueBits);\n',
+                '                relativeValue = usage == HID_REPORT_USAGE_WHEEL ? (int64_t)value :\n'
+                '                    __SignExtend(value, numberOfValueBits);\n'),
+            'wheel turned around': change(
+                'report_handler.c', '                relativeValue = __SignExtend(value, numberOfValueBits);\n',
+                '                relativeValue = __SignExtend(value, numberOfValueBits);\n'
+                '                if (usage == HID_REPORT_USAGE_WHEEL) relativeValue = -relativeValue;\n'),
+            # The wheel of 8 bits gets the 16 bits of X and Y.
+            'wheel with the bit count of another field': change(
+                'report_handler.c', '                relativeValue = __SignExtend(value, numberOfValueBits);\n',
+                '                relativeValue = __SignExtend(value,\n'
+                '                    usage == HID_REPORT_USAGE_WHEEL ? 16 : numberOfValueBits);\n'),
+            'wheel sign extended one bit short': change(
+                'report_handler.c', '                relativeValue = __SignExtend(value, numberOfValueBits);\n',
+                '                relativeValue = __SignExtend(value,\n'
+                '                    usage == HID_REPORT_USAGE_WHEEL ? numberOfValueBits - 1 : numberOfValueBits);\n'),
+            'wheel written to Y': change(
+                'report_handler.c', '                else if (usage == HID_REPORT_USAGE_Y_AXIS) {',
+                '                else if (usage == HID_REPORT_USAGE_Y_AXIS || usage == HID_REPORT_USAGE_WHEEL) {'),
+            'wheel written to X': change(
+                'report_handler.c', '                if (usage == HID_REPORT_USAGE_X_AXIS) {',
+                '                if (usage == HID_REPORT_USAGE_X_AXIS || usage == HID_REPORT_USAGE_WHEEL) {'),
+            'same wheel value sent once': change(
+                'report_handler.c', '            if (relativeValue != 0) {',
+                '            if (relativeValue != 0 && (usage != HID_REPORT_USAGE_WHEEL || value != oldValue)) {'),
+            'wheel without movement not sent': change(
+                'report_handler.c', ' || context.EventData.PointerEvent.rel_y ||\n'
+                '         context.EventData.PointerEvent.rel_z)) {',
+                ' || context.EventData.PointerEvent.rel_y)) {'),
+            'Z counts before the wheel': change(
+                'report_handler.c',
+                '                    context->EventData.PointerEvent.rel_z = (int16_t)(relativeValue & 0xFFFF);\n',
+                '                    if (context->EventData.PointerEvent.rel_z == 0)\n'
+                '                        context->EventData.PointerEvent.rel_z = (int16_t)(relativeValue & 0xFFFF);\n'),
+            'wheel at rest replaces Z': change(
+                'report_handler.c', '            if (relativeValue != 0) {',
+                '            if (relativeValue != 0 || usage == HID_REPORT_USAGE_WHEEL) {'),
+            'wheel line repeats': change(
+                'report_handler.c', '        if (state->FirstWheelValue == 0 && ', '        if ('),
+            'wheel line again after a move': change(
+                'report_handler.c', '        if (state->FirstWheelValue == 0 && ',
+                '        if (context.EventData.PointerEvent.rel_z == 0) {\n'
+                '            state->FirstWheelValue = 0;\n'
+                '        }\n'
+                '        if (state->FirstWheelValue == 0 && '),
+            'wheel line with the value of Y': change(
+                'report_handler.c', '            state->FirstWheelValue = context.EventData.PointerEvent.rel_z;\n',
+                '            state->FirstWheelValue = context.EventData.PointerEvent.rel_y != 0 ?\n'
+                '                context.EventData.PointerEvent.rel_y : context.EventData.PointerEvent.rel_z;\n'),
+            'wheel line without the wheel': change(
+                'report_handler.c', 'state->FirstWheelValue == 0 && context.EventData.PointerEvent.rel_z != 0',
+                'state->FirstWheelValue == 0'),
+            'first wheel value kept after the end': change(
+                'hid.c', '    state->FirstWheelValue  = 0;\n', ''),
         }
         for name, changed in mutations.items():
             result = build_and_run(changed)
-            if result is not None and result.returncode == 0:
+            if result.returncode == 0:
                 raise RuntimeError('Undetected mutation: ' + name)
+            # A crash or a sanitizer report says nothing about the rule.
+            if not result.stdout.startswith(('line ', 'event ')):
+                raise RuntimeError('Mutation failed no check: ' + name + '\n' + result.stderr)
             print('Rejected mutation: ' + name)

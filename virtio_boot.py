@@ -17,6 +17,8 @@ import subprocess
 import threading
 import time
 
+import qemu_pci_registers
+
 def capture_acpi(qmp, serial, output):
     """Copy the actual ARM64 firmware tables from the loader's reported RSDP."""
     match = re.search(r"ARM64 ACPI ([0-9A-Fa-f]+),", serial)
@@ -78,14 +80,19 @@ def capture_acpi(qmp, serial, output):
 
 
 # QEMU monitor commands for --ps2-input, each with the guest trace lines it must
-# produce and how many. QEMU sends the Y axis of a PS/2 mouse packet with the
-# opposite sign of mouse_move. sendkey presses and then releases the key.
+# produce and how many. The event has the signs of mouse_move: y is negative for a
+# move up, and the third value is positive for a step of the wheel up. QEMU turns
+# both around for the PS/2 packet, and the driver turns them back. sendkey presses
+# and then releases the key.
 PS2_INPUT_STEPS = [
-    ('mouse_move 10 5', r'PS2MouseInterrupt: cursor x=10, y=-5, z=0', 1),
-    ('mouse_move -7 3', r'PS2MouseInterrupt: cursor x=-7, y=-3, z=0', 1),
+    ('mouse_move 10 5', r'PS2MouseInterrupt: cursor x=10, y=5, z=0', 1),
+    ('mouse_move -7 3', r'PS2MouseInterrupt: cursor x=-7, y=3, z=0', 1),
     ('mouse_button 1', r'PS2MouseInterrupt: button 0, modifiers 0x0', 1),
     ('mouse_button 0', r'PS2MouseInterrupt: button 0, modifiers 0x1000', 1),
-    ('mouse_move 4 -6', r'PS2MouseInterrupt: cursor x=4, y=6, z=0', 1),
+    ('mouse_move 4 -6', r'PS2MouseInterrupt: cursor x=4, y=-6, z=0', 1),
+    ('mouse_move 0 0 1', r'PS2MouseInterrupt: cursor x=0, y=0, z=1\b', 1),
+    ('mouse_move 0 0 -1', r'PS2MouseInterrupt: cursor x=0, y=0, z=-1\b', 1),
+    ('mouse_move 6 -2 1', r'PS2MouseInterrupt: cursor x=6, y=-2, z=1\b', 1),
     ('sendkey a', r'PS2KeyboardInterrupt: key 0x11, modifiers', 2),
     ('sendkey b', r'PS2KeyboardInterrupt: key 0x12, modifiers', 2),
     ('sendkey c', r'PS2KeyboardInterrupt: key 0x13, modifiers', 2),
@@ -137,15 +144,17 @@ def wait_for_line(serial, pattern, seconds):
 
 
 def exercise_usb_input(qmp, serial):
-    """Press keys on the USB keyboard and move the USB mouse of --xhci-devices,
-    and check the lines of the HID driver in a normal build.
+    """Press keys on the USB keyboard, move the USB mouse of --xhci-devices and
+    turn its wheel, and check the lines of the HID driver in a normal build.
 
     Each device must log its start line, and its first-report line when its
-    first input arrives: for the keyboard with usage 0x4 (the key a). After
-    that a device logs nothing above trace level. No line of the HID driver's
-    threads may be a warning or an error. The threads are the ones that log
-    HID lines and the main thread of each hid.dll. In a build with __TRACE in
-    report_handler.c the key lines are counted too.
+    first input arrives: for the keyboard with usage 0x4 (the key a). The mouse
+    must also log its first wheel event, a step up with z 1. After that a device
+    logs nothing above trace level. No line of the HID driver's threads may be a
+    warning or an error. The threads are the ones that log HID lines and the main
+    thread of each hid.dll. In a build with __TRACE in report_handler.c the key
+    lines are counted too, and both steps of the wheel must have their line. A
+    normal build has no line for the step down.
     """
     problems = []
     keyboard = wait_for_line(serial, USB_INPUT_START % 'keyboard', 30)
@@ -174,6 +183,16 @@ def exercise_usb_input(qmp, serial):
     first_motion = wait_for_line(serial, rf'HID {pointer_id}: first input report, \d+ bytes$', 5)
     if first_motion is None:
         problems.append('the USB mouse logged no first-report line')
+    # A step of the wheel is a button in QEMU. Its mouse reports 1 for a step up.
+    for button in ('wheel-up', 'wheel-down'):
+        for down in (True, False):
+            qmp('input-send-event', {'events': [{'type': 'btn', 'data': {'down': down, 'button': button}}]})
+        time.sleep(0.5)
+    first_wheel = wait_for_line(serial, rf'HID {pointer_id}: first wheel event, z (-?\d+)$', 5)
+    if first_wheel is None:
+        problems.append('the USB mouse logged no wheel line')
+    elif first_wheel[1] != '1':
+        problems.append(f'the first wheel event of the USB mouse has z {first_wheel[1]}, expected 1')
     time.sleep(2)
 
     text = serial.read_text(errors='replace')
@@ -182,19 +201,23 @@ def exercise_usb_input(qmp, serial):
     threads |= set(re.findall(r'PmCreateProcess\(path=\S*/modules/hid\.dll[^\n]*\n'
                               r'(?:[^\n]*\n){0,3}?[^\n]*registering process \d+/(\d+)', text))
     shown = {}
-    for device in (keyboard_id, pointer_id):
+    for device, expected in ((keyboard_id, 2), (pointer_id, 3)):
         shown[device] = [message for level, thread, message in lines
                          if level != 'trace' and message.startswith(f'HID {device}: ')]
-        if len(shown[device]) != 2:
-            problems.append(f'HID {device} logged {len(shown[device])} lines above trace level, expected 2')
+        if len(shown[device]) != expected:
+            problems.append(f'HID {device} logged {len(shown[device])} lines above trace level, expected {expected}')
     warnings = [message for level, thread, message in lines
                 if level in ('warn', 'error') and (thread in threads or re.match(r'HID \d+: ', message))]
     if warnings:
         problems.append('the HID driver logged warnings or errors: ' + '; '.join(warnings[:5]))
     key_traces = [message for level, thread, message in lines
                   if level == 'trace' and re.match(rf'HID {keyboard_id}: key 0x[0-9a-f]+ (?:down|up)', message)]
+    wheel_traces = [int(match[1]) for level, thread, message in lines if level == 'trace'
+                    for match in [re.match(rf'HID {pointer_id}: pointer x=0, y=0, z=(-?\d+)$', message)] if match]
+    if key_traces and wheel_traces != [1, -1]:
+        problems.append(f'the trace lines of the wheel have the values {wheel_traces}, expected 1 and -1')
     return {'problems': problems, 'lines': shown, 'hid_threads': sorted(threads),
-            'key_trace_lines': len(key_traces)}
+            'key_trace_lines': len(key_traces), 'wheel_trace_values': wheel_traces}
 
 
 # What usbd logs when it has registered a USB device, and when it has removed
@@ -2225,6 +2248,13 @@ def evaluate_vtd_case(case, text, trace, qmp, output, result, testdev=False):
     return {**checked, 'problems': problems}
 
 
+def build_pci_switch(port, chassis):
+    """The arguments for a PCIe switch behind a root port, and the name of the bus
+    behind its only downstream port. A chassis number is used once in a guest."""
+    return (['-device', f'x3130-upstream,id={port}up,bus={port}',
+             '-device', f'xio3130-downstream,id={port}down,bus={port}up,chassis={chassis},slot=1'], f'{port}down')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--esp', type=Path, help='Separate EFI tree. Omit when --disk contains its EFI partition.')
@@ -2238,6 +2268,9 @@ def main():
     parser.add_argument('--machine', choices=['pc', 'q35'], default='pc',
                         help='AMD64: the QEMU machine. q35 has the ICH9 chipset and a PCI Express root '
                              'complex with ECAM')
+    parser.add_argument('--cpu', metavar='MODEL',
+                        help='AMD64: the CPU model of QEMU, such as qemu64, Denverton or Haswell. The models differ '
+                             'in the vector registers they have. Without it QEMU uses its default model')
     parser.add_argument('--iommu', choices=['none', 'smmuv3', 'intel'], default='none',
                         help='ARM64: smmuv3 adds an SMMUv3 in front of the PCI root. '
                              '--smmu-case selects what the run expects. AMD64 with --machine q35: intel adds an '
@@ -2275,8 +2308,9 @@ def main():
                         help='AMD64: inject PS/2 mouse and key input and check that the guest reports each. '
                              'Needs __TRACE in the PS/2 driver\'s mouse.c and keyboard.c')
     parser.add_argument('--screendump', action='store_true',
-                        help='Save the screen as screen.ppm when the observation ends, '
-                             'to check what syslogd drew on the boot framebuffer')
+                        help='Check that the log is on the screen, on a console image of fb-display. Saves a '
+                             'picture from soon after the image came on the screen (screen-first.ppm) and one '
+                             'from the end (screen.ppm). ARM64 gets a ramfb device for it, AMD64 has a VGA card')
     parser.add_argument('--second-serial', type=Path,
                         help='ARM64: give QEMU a second serial port that writes to this file. QEMU virt then '
                              'lists a second PL011 (COM1), and the ACPI device checks expect it')
@@ -2324,6 +2358,26 @@ def main():
                              'back at once. Expect msd, deviced and usbd to let each disk go, filed to unmount it, '
                              'and the new disk to be mounted. With --usb-hub the disk is on the hub. Needs mkcdk')
     parser.add_argument('--mkcdk', type=Path, help='mkcdk executable for --usb-disk-replug (default: from PATH)')
+    parser.add_argument('--spare-pci-device', nargs='?', choices=['root', 'bridge', 'bridge-small', 'bridge-large', 'switch'],
+                        const='root',
+                        help='AMD64: add a pci-testdev at 0:6.0. No driver binds to it, so --pci-clear can take '
+                             'its addresses away without stopping the boot. With "bridge" a bridge sits at 0:6.0 '
+                             'and the pci-testdev behind it, so --pci-clear can close a window of the bridge. '
+                             '"bridge-large" is the same with a BAR2 of 4 MiB in place of 1 MiB, which does not '
+                             'fit into the normal memory window of the bridge. "bridge-small" has no BAR2, so the '
+                             'device needs the normal window only. "switch" is for q35 only and has a PCIe '
+                             'switch between the port at 0:6.0 and the pci-testdev')
+    parser.add_argument('--pci-clear', metavar='SPEC', action='append', default=[],
+                        help='AMD64: take an address away that the firmware set, before deviced scans PCI. SPEC is '
+                             'BUS:SLOT.FUNCTION:NAME in hex. NAME is bar0 to bar5, memory-window, '
+                             'prefetch-window, forwarding or unset. May be given more than once '
+                             '(testing/qemu_pci_registers.py)')
+    parser.add_argument('--pci-expect', choices=['placed', 'refused'],
+                        help='With --pci-clear: what must have become of every BAR that lost its address or its window. '
+                             'Without it any outcome passes')
+    parser.add_argument('--disk-behind', choices=['port', 'switch'],
+                        help='AMD64 q35 without an IOMMU: put the boot disk behind the PCIe root port 0:2.0, or behind a '
+                             'PCIe switch on that port. The switch has 1:0.0 and 2:0.0, and the disk is 3:0.0')
     parser.add_argument('--expect-waiting', action='store_true',
                         help='AMD64, with --acpitable testing/acpi/input_waiting_ssdt.py: the HID over I2C device '
                              'of that table is published and waits for its controllers, with one line and no warning')
@@ -2380,10 +2434,28 @@ def main():
         parser.error('--power-button, --acpitable and --expect-failed-ini require AMD64')
     if args.expect_waiting and args.acpitable is None:
         parser.error('--expect-waiting requires --acpitable with the table of testing/acpi/input_waiting_ssdt.py')
+    if args.arch == 'arm64' and (args.pci_clear or args.spare_pci_device):
+        parser.error('--pci-clear and --spare-pci-device require AMD64')
+    if args.pci_expect is not None and not args.pci_clear:
+        parser.error('--pci-expect requires --pci-clear')
+    if args.spare_pci_device == 'switch' and args.machine != 'q35':
+        parser.error('--spare-pci-device switch requires --machine q35')
+    if args.disk_behind is not None and (args.arch != 'amd64' or args.machine != 'q35' or args.iommu != 'none'):
+        parser.error('--disk-behind requires AMD64 and --machine q35, without --iommu')
+    try:
+        for spec in args.pci_clear:
+            qemu_pci_registers.parse_spec(spec)
+    except ValueError as error:
+        parser.error(f'--pci-clear: {error}')
+    if args.arch == 'arm64' and args.cpu is not None:
+        parser.error('--cpu requires AMD64')
     if args.arch == 'arm64' and args.machine != 'pc':
         parser.error('--machine q35 requires AMD64')
     if args.machine == 'q35' and args.esp is not None:
         parser.error('--machine q35 boots the whole disk, without --esp')
+    if args.screendump:
+        # It reads the font from the sources of syslogd, which the other runs do not need.
+        import console_picture
     out = args.output.resolve()
     esp = args.esp.resolve() if args.esp else None
     disk = args.disk.resolve()
@@ -2443,6 +2515,8 @@ def main():
         # The second -serial becomes the second PL011 of QEMU virt. QEMU
         # lists it only without TrustZone, which this machine has.
         command += ['-serial', f'file:{args.second_serial.resolve().as_posix()}']
+    if args.cpu is not None:
+        command += ['-cpu', args.cpu]
     if args.acpitable is not None:
         command += ['-acpitable', f'file={args.acpitable.resolve().as_posix()}']
     command += ['-qmp', 'stdio', '-trace', f'events={out.as_posix()}/events.txt,file={out.as_posix()}/trace.log',
@@ -2452,8 +2526,8 @@ def main():
         command += ['-cpu', 'cortex-a57', '-d', 'guest_errors', '-D', f'{out.as_posix()}/guest-errors.log'] + smmu
         if args.screendump:
             # QEMU virt has no display. ramfb gives UEFI a GOP framebuffer in
-            # reserved memory (BGR, 32 bit), which the loader passes on and
-            # syslogd draws on. virtio-gpu only offers a BLT-only GOP.
+            # reserved memory (BGR, 32 bit), which the loader passes on. syslogd
+            # draws on it through fb-display. virtio-gpu only has a BLT-only GOP.
             command += ['-device', 'ramfb']
     if args.iommu == 'intel':
         # QEMU only puts a unit in front of the devices that come after it on
@@ -2474,6 +2548,13 @@ def main():
         # creates without the legacy virtio interface.
         command += ['-device', 'pcie-root-port,id=rp0,bus=pcie.0,chassis=1']
         disk_device += ',bus=rp0,iommu_platform=on'
+    elif args.disk_behind is not None:
+        bus = 'rp0'
+        command += ['-device', 'pcie-root-port,id=rp0,bus=pcie.0,addr=02.0,chassis=1']
+        if args.disk_behind == 'switch':
+            switch, bus = build_pci_switch('rp0', 2)
+            command += switch
+        disk_device += f',bus={bus}'
     elif args.iommu != 'none':
         # On pcie.0 the disk is a transitional device, and QEMU only accepts
         # iommu_platform=on (ACCESS_PLATFORM) once the legacy interface is
@@ -2487,6 +2568,20 @@ def main():
                 '-device', disk_device]
     if args.iommu_testdev:
         command += ['-device', 'iommu-testdev']
+    if args.spare_pci_device in ('bridge', 'bridge-small', 'bridge-large'):
+        # A root port has one slot. Slot 0 of a pci-bridge belongs to its
+        # hot-plug controller.
+        q35 = args.machine == 'q35'
+        size = {'bridge': ',membar=1M', 'bridge-small': '', 'bridge-large': ',membar=4M'}[args.spare_pci_device]
+        command += ['-device', 'pcie-root-port,id=spare,addr=06.0,chassis=16' if q35
+                    else 'pci-bridge,id=spare,addr=06.0,chassis_nr=16',
+                    '-device', f'pci-testdev,bus=spare,addr={"00" if q35 else "01"}.0{size}']
+    elif args.spare_pci_device == 'switch':
+        switch, bus = build_pci_switch('spare', 17)
+        command += ['-device', 'pcie-root-port,id=spare,addr=06.0,chassis=16', *switch,
+                    '-device', f'pci-testdev,bus={bus},membar=1M']
+    elif args.spare_pci_device:
+        command += ['-device', 'pci-testdev,addr=06.0,membar=1M']
     # Preserve the original AMD64 device exercise when using a separate ESP.
     # Whole-disk boots exercise storage without additional network/USB devices.
     legacy_devices = args.arch == 'amd64' and esp is not None
@@ -2577,11 +2672,28 @@ def main():
                 if 'return' in reply:
                     return reply['return']
 
+        def take_first_picture(log):
+            # The guest runs on, so a picture can show a draw or a copy that has not
+            # ended. The caller then tries again a second later.
+            if not console_picture.IMAGE_SHOWN.search(log):
+                return None
+            picture = console_picture.dump(qmp, out / 'screen-first.ppm')
+            text = (out / 'serial.log').read_text(errors='replace')
+            return picture if console_picture.find_position(picture, text)[0] is not None else None
+
         try:
             receive()
             qmp('qmp_capabilities')
             started = time.monotonic()
+            pci_cleared = []
+            if args.pci_clear:
+                serial = out / 'serial.log'
+                pci_cleared = qemu_pci_registers.stop_and_clear(
+                    qmp, lambda: serial.read_text(errors='replace') if serial.exists() else '', args.pci_clear,
+                    args.timeout)
+                (out / 'pci-cleared.json').write_text(json.dumps(pci_cleared, indent=2))
             ready_at = None
+            first_picture = last_picture = None
             failures = []
             services = ('process', 'file', 'device', 'net', 'usb', 'serve')
             text = ''
@@ -2598,6 +2710,8 @@ def main():
                 if process.poll() is not None:
                     raise RuntimeError('QEMU exited early')
                 text = (out / 'serial.log').read_text(errors='replace')
+                if args.screendump and first_picture is None:
+                    first_picture = take_first_picture(text)
                 failures = [line for line in text.splitlines() if any(marker in line for marker in
                             ('DebugPanic(', 'MSSync timeout', 'did not complete startup',
                              'Crashed in module', 'FATAL EXCEPTION OCCURRED', 'Received signal', 'CapabilityVerify missing'))
@@ -2658,7 +2772,7 @@ def main():
             text = (out / 'serial.log').read_text(errors='replace')
             qmp('stop')
             if args.screendump:
-                qmp('screendump', {'filename': str((out / 'screen.ppm').resolve())})
+                last_picture = console_picture.dump(qmp, out / 'screen.ppm')
             if args.arch == 'arm64':
                 capture_acpi(qmp, text, out)
             blocks = qmp('query-blockstats')
@@ -2730,6 +2844,14 @@ def main():
             if args.expect_failed_ini is not None:
                 result['namespace'] = {'problems': check_namespace_failures(text, args.expect_failed_ini)}
                 result['pass'] &= not result['namespace']['problems']
+            if args.pci_clear:
+                result['pci_clear'] = {'registers': pci_cleared,
+                                       'problems': qemu_pci_registers.check_log(text, args.pci_clear, args.pci_expect)}
+                result['pass'] &= not result['pci_clear']['problems']
+            if args.screendump:
+                problems, found = console_picture.check_console(first_picture, last_picture, text)
+                result['console'] = {'problems': problems, **found}
+                result['pass'] &= not problems
             if args.expect_waiting:
                 result['waiting'] = {'problems': check_waiting_device(text)}
                 result['pass'] &= not result['waiting']['problems']

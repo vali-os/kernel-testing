@@ -37,11 +37,13 @@
 #include "v3/model.h"
 #include "mmu500/model.h"
 #include "../vtd/model.h"
-#include "../../kernel/memory/dma/private.h"
+#include "../../kernel/memory/dma/iommu/unit_internal.h"
+#include "../../kernel/memory/dma/domain_internal.h"
+#include "../../kernel/memory/dma/recovery_internal.h"
+#include "../../kernel/memory/dma/space/private.h"
 #include "mixed_support.inc"
 #include <dma/iommu.h>
 #include <dma/iommu/boot-units.h>
-#include "../../kernel/memory/dma/iommu/faults.h"
 #include "../../kernel/memory/dma/iommu/start.h"
 #include <setjmp.h>
 #include <sys/wait.h>
@@ -140,7 +142,7 @@ __PrepareMixedFixture(
         parameters = (DMATranslatedAttachmentParameters_t) {
             device, sharedReset && index < __MixedBackendCount ? 500 : 500 + index, __MIXED_IOVA_LAST
         };
-        assert(DMAManagerPrepareTranslatedAttachment(fixture->Manager, entry->Domain,
+        assert(DMAManagerPrepareDomainAttachment(fixture->Manager, entry->Domain,
             &parameters, &registration, &attachment) == OS_EOK);
         assert(DMAManagerPublishAttachment(&registration) == OS_EOK);
         entry->Attachment = attachment.Value;
@@ -479,7 +481,7 @@ __TestMixedBounce(
     assert(ScDmaMapShm(entry->ContextHandle, view.ID, &parameters, &result) == OS_EOK);
     assert(result.SegmentCount == 1 && result.InlineSegment.Length == 512);
     mapping = ((SHMRecord_t*)LookupHandle(result.Handle, HandleTypeSHMAccess))->Object;
-    assert(mapping->Stream.Bounce.Translated && mapping->Stream.Bounce.UnitCount == 1);
+    assert(mapping->Stream.Bounce.Mode == SHMDeviceBounceTranslated && mapping->Stream.Bounce.UnitCount == 1);
     unit = mapping->Stream.Bounce.Units[0].PhysicalBase;
     assert(__FindMixedMemory(unit, __MIXED_PAGE_SIZE) != NULL);
 
@@ -760,10 +762,10 @@ __CheckMixedFaultEvents(
         DMAAttachment_t* attachment = __FindTestAttachment(fixture->Manager, entry->Attachment);
 
         if (index != faulting) {
-            assert(!attachment->Event.Queued && entry->Domain->FaultCount == 0);
+            assert(attachment->Event.QueueState != DMAAttachmentEventQueued && entry->Domain->FaultCount == 0);
             continue;
         }
-        assert(attachment->Event.Queued);
+        assert(attachment->Event.QueueState == DMAAttachmentEventQueued);
         assert(attachment->Event.Value.Reasons == DMA_ATTACHMENT_DEVICE_FAULT);
         assert(attachment->Event.Value.Generation == attachment->Binding.Generation);
         assert(attachment->Event.Value.StopEpoch == 0);
@@ -1056,7 +1058,7 @@ __TestMixedUnitFailure(
         bool blocked = !__MixedStaysLive(&fixture, index, backend);
 
         assert(entry->Context->Binding->Group->Access.State == (blocked ? DMARecoveryBlocked : DMARecoveryLive));
-        assert(__FindTestAttachment(fixture.Manager, entry->Attachment)->Event.Queued == blocked);
+        assert((__FindTestAttachment(fixture.Manager, entry->Attachment)->Event.QueueState == DMAAttachmentEventQueued) == blocked);
         assert(DMABindingCheckOperation(entry->Context->Binding) == (blocked ? OS_ECANCELLED : OS_EOK));
         // Acknowledging a diagnostic and blocking software admission do not
         // invalidate hardware. Cached routes and translations still work.
@@ -1138,7 +1140,7 @@ __TestMixedManagerLoss(
     for (index = 0; index < fixture.Count; index++) {
         DMARecoveryGroup_t* group = fixture.Domains[index].Context->Binding->Group;
 
-        assert(group->Access.ManagerClosed);
+        assert(group->Access.ManagerState == DMARecoveryManagerClosed);
         assert(group->Access.State == (confirmed ? DMARecoveryStopConfirmed : DMARecoveryBlocked));
         __CheckMixedSID(&fixture.Domains[index], OS_EEXISTS);
     }
@@ -1502,7 +1504,7 @@ __TestWorkerNoRoute(
         assert(strstr(g_workerWarnings[index], "hardware ID 99,") != NULL);
     }
     for (index = 0; index < fixture.Count; index++) {
-        assert(!__FindTestAttachment(fixture.Manager, fixture.Domains[index].Attachment)->Event.Queued);
+        assert(__FindTestAttachment(fixture.Manager, fixture.Domains[index].Attachment)->Event.QueueState != DMAAttachmentEventQueued);
         assert(fixture.Domains[index].Domain->FaultCount == 0);
     }
     __FinishMixedFixture(&fixture);
@@ -1651,7 +1653,7 @@ __CheckWorkerBlocked(
         bool             blocked = !__MixedStaysLive(fixture, index, backend);
 
         assert(entry->Context->Binding->Group->Access.State == (blocked ? DMARecoveryBlocked : DMARecoveryLive));
-        assert(__FindTestAttachment(fixture->Manager, entry->Attachment)->Event.Queued == blocked);
+        assert((__FindTestAttachment(fixture->Manager, entry->Attachment)->Event.QueueState == DMAAttachmentEventQueued) == blocked);
         assert(DMABindingCheckOperation(entry->Context->Binding) == (blocked ? OS_ECANCELLED : OS_EOK));
     }
 }

@@ -1,5 +1,6 @@
 #include <arch/interrupts.h>
 #include <limits.h>
+#include "../kernel/memory/shm/record_internal.h"
 // Reuse the SHM backing, scope and allocation harness. Include the region engine
 // to exercise generation and admission counter exhaustion without billions of jobs.
 #include "../kernel/memory/shm/region.c"
@@ -112,6 +113,35 @@ SHMRecordEnd(
     _In_ SHMRecord_t* record)
 {
     atomic_store(&record->State, SHMRecordIdle);
+}
+
+void
+SHMRecordPublish(
+    _In_ SHMRecord_t* record)
+{
+    atomic_store(&record->State, SHMRecordIdle);
+}
+
+void*
+SHMRecordDetachObject(
+    _In_ SHMRecord_t* record)
+{
+    void* object = record->Object;
+
+    record->Object = NULL;
+    return object;
+}
+
+oserr_t
+SHMRecordCleanup(
+    _In_ SHMRecord_t* record)
+{
+    assert(atomic_load(&record->State) == SHMRecordUpdating);
+    assert(record->PendingOperation == NULL);
+    if (record->Object == NULL) {
+        return OS_EOK;
+    }
+    return record->Ops->Cleanup(record);
 }
 
 oserr_t
@@ -332,12 +362,14 @@ __TestConcurrentRegions(void)
     assert(SHMRegionCpuCreate(0x20, 0, 1, &interrupted, &identity) == OS_EOK);
     g_abandonOnRestore = &interrupted;
     assert(SHMRegionCpuBegin(interrupted, 0, 1, SHMCpuAccessWrite) == OS_EOK);
-    assert(interrupted == NULL && g_buffer->Regions->Entries[0].Usage.Readers == 0 && !g_buffer->Regions->Entries[0].Usage.Writer);
+    assert(interrupted == NULL && g_buffer->Regions->Entries[0].Usage.Readers == 0 &&
+           g_buffer->Regions->Entries[0].Usage.Exclusive == SHMRegionExclusiveNone);
     assert(SHMRegionCpuCreate(0x20, 0, 1, &interrupted, &identity) == OS_EOK);
     assert(SHMRegionCpuBegin(interrupted, 0, 1, SHMCpuAccessRead) == OS_EOK);
     g_abandonOnRestore = &interrupted;
     assert(SHMRegionCpuEnd(interrupted, 0, 1) == OS_EOK);
-    assert(interrupted == NULL && g_buffer->Regions->Entries[0].Usage.Readers == 0 && !g_buffer->Regions->Entries[0].Usage.Writer);
+    assert(interrupted == NULL && g_buffer->Regions->Entries[0].Usage.Readers == 0 &&
+           g_buffer->Regions->Entries[0].Usage.Exclusive == SHMRegionExclusiveNone);
 
     for (i = 0; i < 4; i++) {
         assert(SHMRegionCpuCreate(0x20, 0, 1, &workers[i].Session, &identity) == OS_EOK);

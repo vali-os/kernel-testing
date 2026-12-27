@@ -28,6 +28,7 @@ MEMORY_BOOT = arm64_modules.source('memory', 'boot-memory.c')
 MEMORY_FIRMWARE = arm64_modules.source('memory', 'firmware-memory.c')
 INTERRUPTS_CORE = arm64_modules.source('interrupts', 'interrupts.c')
 GIC_V3 = arm64_modules.source('gic', 'gicv3.c')
+GIC_V3_REDIST = arm64_modules.source('gic', 'gicv3-redistributor.c')
 GIC_V2 = arm64_modules.source('gic', 'gicv2.c')
 GIC_LPI = arm64_modules.source('gic-lpi', 'lpi.c')
 CONSOLE_OUT = arm64_modules.source('console', 'output.c')
@@ -169,6 +170,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('ITS copied identifier', '= entry->TranslationId;', '= 0;'),
             ('GICv4 MADT version refused', '        case ACPI_MADT_GIC_VERSION_V4:\n', ''),
             ('ITS address width', '!__ValidRange(entry->BaseAddress, GICV3_ITS_SIZE, GICV3_FRAME_SIZE)', 'false'),
+            ('GIC ID not copied', 'gic->GicId = entry->GicId;', 'gic->GicId = 0;'),
         ])
         check_mutations('gic-table', GIC_TABLE, 'GIC table', [
             ('classic count limit', 'counts->InterruptCount > ARM64_GIC_SPECIAL_ID_BASE', 'false'),
@@ -201,42 +203,30 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('extended range ignored', 'if (type & GICD_ESPI) {', 'if (0) {'),
             ('extended range one block short', '& GICD_ESPI_RANGE_MASK) + 1) * 32', '& GICD_ESPI_RANGE_MASK)) * 32'),
             ('extended lines not disabled',
-             '__GicWrite32(frame, __ArrayRegister(registers, registers->ClearEnable, line, 32), 0xffffffff);', ';'),
-            ('extended PPIs not disabled', '    __DisableLineRange(sgi, &extendedPpis);', '    ;'),
-            ('extended PPIs not reset', '    __ResetLineState(sgi, &extendedPpis);', '    ;'),
-            ('extended PPI count one block short', 'GIC_EXTENDED_PPI_BASE + ppiNumber * 32;', 'GIC_EXTENDED_PPI_BASE + 32;'),
-            ('extended PPIs in the classic enable word', '.ClearEnable   = ARM64_GICD_ICENABLER + 4,',
-             '.ClearEnable   = ARM64_GICD_ICENABLER,'),
-            ('extended PPI priorities over the classic ones', '.Priority      = ARM64_GICD_IPRIORITYR + 32,',
-             '.Priority      = ARM64_GICD_IPRIORITYR,'),
-            ('reserved PPInum accepted', 'GICR_PPINUM_MASK) > GICR_PPINUM_MAX) {', 'GICR_PPINUM_MASK) > 31) {'),
-            ('extended PPIs refused', 'GICR_PPINUM_MASK) > GICR_PPINUM_MAX) {', 'GICR_PPINUM_MASK) > 0) {'),
+             '__GicWrite32(frame, GicV3ArrayRegister(registers, registers->ClearEnable, line, 32), 0xffffffff);', ';'),
             ('GICv4 revision refused',
              'architecture != GIC_PIDR2_ARCH_GICV3 && architecture != GIC_PIDR2_ARCH_GICV4',
              'architecture != GIC_PIDR2_ARCH_GICV3'),
-            ('mixed revisions accepted', 'if (__ReadArchitecture(mapped) != g_architecture) {',
-             'if (!__ReadArchitecture(mapped)) {'),
-            ('VLPI frames outside the region', '            if (step > remaining) {', '            if (0) {'),
             ('classic registers for extended lines', 'location->Registers    = range->Registers;',
              'location->Registers    = &g_classicRegisters;'),
             # The line operations of a one-shot line (docs/interrupt-oneshot-design.md, K8).
             ('mask does not wait for RWP',
-             '    return __WaitClear(location.ControlFrame, ARM64_GICD_CTLR, location.WritePending);\n}\n\n'
+             '    return GicV3WaitClear(location.ControlFrame, ARM64_GICD_CTLR, location.WritePending);\n}\n\n'
              '// Sets the enable bit',
              '    return OS_EOK;\n}\n\n// Sets the enable bit'),
             ('mask writes ISENABLER',
-             '__ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
-             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear',
-             '__ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
-             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear'),
+             'GicV3ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return GicV3WaitClear',
+             'GicV3ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return GicV3WaitClear'),
             ('unmask writes ICENABLER',
-             '__ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
+             'GicV3ArrayRegister(location.Registers, location.Registers->SetEnable, line, 32),\n'
              '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    GIC_BARRIER();\n    return OS_EOK;',
-             '__ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
+             'GicV3ArrayRegister(location.Registers, location.Registers->ClearEnable, line, 32),\n'
              '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    GIC_BARRIER();\n    return OS_EOK;'),
             ('mask clears the whole word',
-             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return __WaitClear',
-             '        0xffffffff\n    );\n    return __WaitClear'),
+             '        1U << ((line - location.Registers->IdBase) % 32)\n    );\n    return GicV3WaitClear',
+             '        0xffffffff\n    );\n    return GicV3WaitClear'),
             ('mask accepts a private line',
              '    oserr_t                   status;\n\n    if (line < ARM64_GIC_SPI_BASE) {\n        return OS_EINVALPARAMS;\n'
              '    }\n\n    status = __FindLineRegisters(line, &location);\n    if (status != OS_EOK) {\n'
@@ -244,6 +234,20 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
              '    oserr_t                   status;\n\n    if (0) {\n        return OS_EINVALPARAMS;\n'
              '    }\n\n    status = __FindLineRegisters(line, &location);\n    if (status != OS_EOK) {\n'
              '        return status;\n    }\n\n    __GicWrite32('),
+        ])
+        check_mutations('gicv3', GIC_V3_REDIST, 'GICv3 redistributor', [
+            ('extended PPIs not disabled', '    GicV3DisableLineRange(sgi, &extendedPpis);', '    ;'),
+            ('extended PPIs not reset', '    GicV3ResetLineState(sgi, &extendedPpis);', '    ;'),
+            ('extended PPI count one block short', 'GIC_EXTENDED_PPI_BASE + ppiNumber * 32;', 'GIC_EXTENDED_PPI_BASE + 32;'),
+            ('extended PPIs in the classic enable word', '.ClearEnable   = ARM64_GICD_ICENABLER + 4,',
+             '.ClearEnable   = ARM64_GICD_ICENABLER,'),
+            ('extended PPI priorities over the classic ones', '.Priority      = ARM64_GICD_IPRIORITYR + 32,',
+             '.Priority      = ARM64_GICD_IPRIORITYR,'),
+            ('reserved PPInum accepted', 'GICR_PPINUM_MASK) > GICR_PPINUM_MAX) {', 'GICR_PPINUM_MASK) > 31) {'),
+            ('extended PPIs refused', 'GICR_PPINUM_MASK) > GICR_PPINUM_MAX) {', 'GICR_PPINUM_MASK) > 0) {'),
+            ('mixed revisions accepted', 'if (GicV3ReadArchitecture(mapped) != g_gicV3Architecture) {',
+             'if (!GicV3ReadArchitecture(mapped)) {'),
+            ('VLPI frames outside the region', '            if (step > remaining) {', '            if (0) {'),
         ])
         check_mutations('gicv2', GIC_V2, 'GICv2 line mask', [
             ('mask writes ISENABLER',
@@ -262,16 +266,18 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
              '        ARM64_GICD_ICENABLER + (line / ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,',
              '        ARM64_GICD_ICENABLER + (line % ARM64_GIC_BITS_PER_REGISTER) * ARM64_GIC_REGISTER_SIZE,'),
         ])
-        check_mutations('gicv3', GIC_V3, 'GICv3 LPI setup', [
+        check_mutations('gicv3', GIC_V3, 'GICv3 LPI setup (distributor)', [
+            ('LPI setup never started', 'lpiCount = GicV3StartLpis(CpuCorePlatformBlock(CpuCoreCurrent()), type);',
+             'lpiCount = 0;'),
+            ('LPI count not reported', 'counts->LpiCount = lpiCount;', 'counts->LpiCount = 0;'),
+        ])
+        check_mutations('gicv3', GIC_V3_REDIST, 'GICv3 LPI setup', [
             ('LPIs without an ITS', 'if (!g_arm64Platform.Gic.ItsCount) {', 'if (0) {'),
             ('LPIs without distributor support', 'if (!(distributorType & GICD_LPIS)) {', 'if (0) {'),
             ('ID bits not checked', 'if (idBits < ARM64_GIC_LPI_ID_BITS) {', 'if (0) {'),
             ('14 ID bits refused', 'if (idBits < ARM64_GIC_LPI_ID_BITS) {', 'if (idBits <= ARM64_GIC_LPI_ID_BITS) {'),
             ('ID bits field read one short', '& GICD_IDBITS_MASK) + 1;', '& GICD_IDBITS_MASK);'),
             ('LPIs without redistributor support', 'if (!(redistributorType & GICR_PLPIS)) {', 'if (0) {'),
-            ('LPI setup never started', 'lpiCount = __StartLpis(CpuCorePlatformBlock(CpuCoreCurrent()), type);',
-             'lpiCount = 0;'),
-            ('LPI count not reported', 'counts->LpiCount = lpiCount;', 'counts->LpiCount = 0;'),
             ('firmware LPIs left on', 'control & ~GICR_ENABLE_LPIS);', 'control);'),
             ('property table size field', '(ARM64_GIC_LPI_ID_BITS - 1)', 'ARM64_GIC_LPI_ID_BITS'),
             ('PTZ not set', 'tables->PendingTable | attributes | GICR_PENDBASER_PTZ', 'tables->PendingTable | attributes'),
@@ -361,16 +367,33 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('fixed line not checked as an SPI', 'line < 0 || !Arm64GicIsSpiId((uint32_t)line)', 'line < 0'),
             ('special IDs not skipped',
              'if (line >= ARM64_GIC_SPECIAL_ID_BASE && line <= ARM64_GIC_SPECIAL_ID_LAST) {', 'if (0) {'),
-            # The one-shot line hooks (docs/interrupt-oneshot-design.md, O7 and O8).
+            # A software interrupt when every SGI is taken.
+            ('missing SGI looked for as UUID_INVALID', '        if (selected == INTERRUPT_NONE) {', '        if (selected == UUID_INVALID) {'),
+            ('missing SGI answered as out of memory', '            return OS_EBUSY;\n        }\n        *tableIndex = (uuid_t)selected;',
+             '            return OS_EOOM;\n        }\n        *tableIndex = (uuid_t)selected;'),
+            ('output written without a free SGI', '        if (selected == INTERRUPT_NONE) {',
+             '        *tableIndex = (uuid_t)selected;\n        if (selected == INTERRUPT_NONE) {'),
+            # The line controller of the GIC, registered in ArchInterruptInitialize.
+            ('GIC line controller skipped',
+             '    status = __CreateLineController(g_arm64Platform.Gic.GicId);',
+             '    status = OS_EOK;'),
+            ('GIC line controller error ignored',
+             '    status = __CreateLineController(g_arm64Platform.Gic.GicId);\n    if (status != OS_EOK) {',
+             '    status = __CreateLineController(g_arm64Platform.Gic.GicId);\n    if (0) {'),
+            ('GIC registered under another ID', '        id,\n        0,\n', '        id + 1,\n        0,\n'),
+            ('GIC registered without its extended lines', '        ARM64_GIC_LINE_COUNT,\n', '        INTERRUPT_PHYSICAL_END,\n'),
+            ('wrong GIC ID passed to board init',
+             '    return Arm64BoardInterruptInitialize(g_arm64Platform.Gic.GicId, counts.InterruptCount);',
+             '    return Arm64BoardInterruptInitialize(0, counts.InterruptCount);'),
+            ('disable enables', '    return Arm64GicConfigureLine(resource, enable);',
+             '    return Arm64GicConfigureLine(resource, 1);'),
+            # The one-shot operations (docs/interrupt-oneshot-design.md, O7 and O8).
             ('one-shot accepted for a private line',
              'if (resource->Line < 0 || !Arm64GicIsSpiId((uint32_t)resource->Line) ||', 'if (resource->Line < 0 ||'),
             ('one-shot accepted for a line without a slot',
              ' ||\n        __ValidateDeviceLine(resource->Line) != OS_EOK) {', ') {'),
             ('one-shot accepted for an edge',
              '    if (!(resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {\n        return OS_ENOTSUPPORTED;',
-             '    if (0) {\n        return OS_ENOTSUPPORTED;'),
-            ('one-shot accepted for software and message interrupts',
-             '    if (resource->Flags & (INTERRUPT_SOFT | INTERRUPT_MSI)) {\n        return OS_ENOTSUPPORTED;',
              '    if (0) {\n        return OS_ENOTSUPPORTED;'),
             ('line mask unmasks', '    status = g_gic->Mask((unsigned int)resource->Line);',
              '    status = g_gic->Unmask((unsigned int)resource->Line);'),

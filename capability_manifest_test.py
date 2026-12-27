@@ -28,6 +28,11 @@ MASKS = {
     "eth/rp1-gem/rp1-gem.yaml": 0x28,
     "serial/uart/pl011/pl011.yaml": 0x28,
     "graphics/v3d/module/v3d.yaml": 0x28,
+    # The display drivers stop the system log from drawing on the firmware's framebuffer
+    # (0x2000). fb-display maps that framebuffer (0x100) and has no registers and no
+    # interrupt.
+    "graphics/bcm-display/module/bcm-display.yaml": 0x2028,
+    "graphics/fb-display/fb-display.yaml": 0x2100,
     "platform/brcm-soc/brcm-soc.yaml": 0x08,
     "platform/rpi-firmware/rpi-firmware.yaml": 0x08,
     # The TLMM driver maps the PDC, which it writes, and installs no interrupt.

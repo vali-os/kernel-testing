@@ -142,10 +142,11 @@ DisplayTestStart(
     DisplayTestStartWith(fixture, suite, &info);
 }
 
-// How the test service gets its render source calls.
-enum __RenderCalls {
+// Which optional calls the test backend has.
+enum __OptionalCalls {
     __WithRenderCalls,
-    __WithoutRenderCalls
+    __WithoutRenderCalls,
+    __WithUpdateRows
 };
 
 // Creates the service with these limits and this control check, and serves
@@ -157,7 +158,7 @@ __Start(
     _In_  const char*                       suite,
     _In_  const struct DisplayDeviceInfo*   info,
     _In_  const struct DisplayControlCheck* control,
-    _In_  enum __RenderCalls                render)
+    _In_  enum __OptionalCalls              calls)
 {
     struct DisplayBackend          backend;
     struct DisplaySessionHandleOps handles;
@@ -169,8 +170,10 @@ __Start(
     DisplayHostSetCapabilities(0, 0);
     DisplayTestBackendInitialize(&fixture->Backend);
     backend = DisplayTestBackendCalls(&fixture->Backend);
-    if (render == __WithoutRenderCalls) {
+    if (calls == __WithoutRenderCalls) {
         backend.RenderSources = NULL;
+    } else if (calls == __WithUpdateRows) {
+        backend = DisplayTestCopyingBackendCalls(&fixture->Backend);
     }
     handles = DisplayTestHandleCalls(&fixture->Handles);
     snprintf(fixture->Name, sizeof(fixture->Name), "vali-display-%s-%ld", suite, (long)getpid());
@@ -204,6 +207,17 @@ DisplayTestStartWithoutRender(
     struct DisplayDeviceInfo   info = DisplayTestDeviceInfo();
 
     __Start(fixture, suite, &info, &control, __WithoutRenderCalls);
+}
+
+void
+DisplayTestStartCopying(
+    _Out_ struct DisplayTestFixture*      fixture,
+    _In_  const char*                     suite,
+    _In_  const struct DisplayDeviceInfo* info)
+{
+    struct DisplayControlCheck control = DisplayTestControlCheck(&fixture->Control);
+
+    __Start(fixture, suite, info, &control, __WithUpdateRows);
 }
 
 void
@@ -358,8 +372,26 @@ DisplayTestOffState(void)
 }
 
 /**
+ * @brief Lets the server handle the one request the client sent. The request
+ * takes the module lock once and releases it.
+ */
+static void
+__Serve(
+    _In_ struct DisplayTestFixture* fixture,
+    _In_ struct DisplayTestPeer*    peer)
+{
+    // A request after the detach finds no lock to take.
+    uint32_t taken = g_displayTestLock.Taken + (fixture->Service != NULL ? 1U : 0U);
+
+    g_displayTestLock.Serving = DisplayTestServingRequest;
+    assert(gracht_server_handle_event(fixture->Server, peer->Endpoint, 0) == 0);
+    g_displayTestLock.Serving = DisplayTestIdle;
+    assert(g_displayTestLock.Taken == taken && !DisplayTestLockHeld());
+}
+
+/**
  * @brief Lets the server handle the one request the client sent, and waits
- * for its answer. The request takes the module lock once and releases it.
+ * for its answer.
  */
 static void
 __Exchange(
@@ -367,12 +399,7 @@ __Exchange(
     _In_    struct DisplayTestPeer*        peer,
     _InOut_ struct gracht_message_context* call)
 {
-    uint32_t taken = g_displayTestLock.Taken;
-
-    g_displayTestLock.Serving = DisplayTestServingRequest;
-    assert(gracht_server_handle_event(fixture->Server, peer->Endpoint, 0) == 0);
-    g_displayTestLock.Serving = DisplayTestIdle;
-    assert(g_displayTestLock.Taken == taken + 1U && !DisplayTestLockHeld());
+    __Serve(fixture, peer);
     assert(gracht_client_await(peer->Client, call, GRACHT_AWAIT_ALL) == 0);
 }
 
@@ -650,6 +677,21 @@ DisplayTestPresentRendered(
     __Exchange(fixture, peer, &call);
     assert(ctt_display_present_rendered_result(peer->Client, &call, &status) == 0);
     return status;
+}
+
+void
+DisplayTestUpdateRows(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uint32_t                            firstRow,
+    _In_ uint32_t                            rowCount)
+{
+    struct gracht_message_context call = { 0 };
+
+    assert(ctt_display_update_rows(peer->Client, &call, session, image, firstRow, rowCount) == 0);
+    __Serve(fixture, peer);
 }
 
 struct ctt_displayobjectref

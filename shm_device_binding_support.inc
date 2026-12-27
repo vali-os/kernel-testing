@@ -20,8 +20,8 @@
 // Each context gets an independent group. Tests serialize preparation, revocation
 // and stop. Atomic counts also support concurrent operations on separate mappings.
 
-#include "../kernel/memory/shm/device/private.h"
-#include <shm/record.h>
+#include "../kernel/memory/dma_shm/private.h"
+#include "../kernel/memory/shm/record_internal.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -35,30 +35,78 @@ enum __TestBindingState {
 };
 
 struct DMABinding {
-    SHMDeviceContext_t* Context;
-    atomic_uint         Operations;
-    atomic_int          State;
+    void*                         Context;
+    const DMABindingContextOps_t* Ops;
+    atomic_uint                   Operations;
+    atomic_int                    State;
 };
 
 static OSDmaAttachmentParameters_t g_testBindingRoute;
 static atomic_uint g_testBindings;
 
+bool
+SHMRecordIsUpdating(
+    _In_ const SHMRecord_t* record)
+{
+    return atomic_load(&record->State) == SHMRecordUpdating;
+}
+
+void*
+SHMRecordGetPendingOperation(
+    _In_ const SHMRecord_t* record)
+{
+    return record->PendingOperation;
+}
+
+void
+SHMRecordSetPendingOperation(
+    _In_     SHMRecord_t* record,
+    _In_Opt_ void*        operation)
+{
+    record->PendingOperation = operation;
+}
+
+uuid_t
+SHMRecordGetHandle(
+    _In_ const SHMRecord_t* record)
+{
+    return record->Handle;
+}
+
+void*
+SHMRecordGetObject(
+    _In_ const SHMRecord_t* record)
+{
+    return record->Object;
+}
+
+void
+SHMRecordAttachObject(
+    _In_     SHMRecord_t* record,
+    _In_Opt_ void*        object)
+{
+    record->Object = object;
+}
+
 oserr_t
 DMABindingAttachContext(
-    _In_    uuid_t                             handle,
-    _In_    const OSDmaBoundOpenParameters_t*   parameters,
-    _In_    SHMDeviceContext_t*                 context,
-    _InOut_ DMABinding_t**                      bindingOut,
-    _Out_   DMABindingContextConfig_t*          configurationOut)
+    _In_    uuid_t                            handle,
+    _In_    const OSDmaBoundOpenParameters_t* parameters,
+    _In_    void*                             context,
+    _In_    const DMABindingContextOps_t*     contextOps,
+    _InOut_ DMABinding_t**                    bindingOut,
+    _Out_   DMABindingContextConfig_t*        configurationOut)
 {
     DMABinding_t*           binding;
     struct DMAAddressSpace* space = NULL;
     oserr_t                 status;
 
     assert(handle == 1 && parameters->Generation == 1 && *bindingOut == NULL);
+    assert(context != NULL && contextOps != NULL);
     binding = calloc(1, sizeof(*binding));
     assert(binding != NULL);
     binding->Context = context;
+    binding->Ops = contextOps;
     atomic_init(&binding->Operations, 1);
     atomic_init(&binding->State, __TestBindingPreparing);
     status = DMAAddressSpaceCreateDirect(g_testBindingRoute.Ranges, g_testBindingRoute.RangeCount, &space);
@@ -91,15 +139,16 @@ DMABindingPublishContext(
 
 void
 DMABindingDetachContext(
-    _InOut_ DMABinding_t**    slot,
-    _In_    SHMDeviceContext_t* context)
+    _InOut_ DMABinding_t** slot,
+    _In_    void*          context)
 {
-    DMABinding_t* binding = *slot;
+    DMABinding_t*       binding = *slot;
+    SHMDeviceContext_t* shmContext = context;
 
     if (binding == NULL) {
         return;
     }
-    assert(binding->Context == context && context->Mappings == NULL);
+    assert(binding->Context == context && shmContext->Mappings == NULL);
     assert(atomic_load(&binding->Operations) ==
         (atomic_load(&binding->State) == __TestBindingPreparing ? 1U : 0U));
     assert(atomic_fetch_sub(&g_testBindings, 1) != 0);
@@ -117,15 +166,19 @@ DMABindingCheckOperation(
 
 oserr_t
 DMABindingBeginOperation(
-    _In_  DMABinding_t* binding,
-    _In_  bool          release,
-    _Out_ bool*         stoppedOut)
+    _In_      DMABinding_t*                binding,
+    _In_      enum DMABindingOperationMode mode,
+    _Out_Opt_ enum DMABindingStopState*    stopStateOut)
 {
     assert(binding != NULL);
-    if (!release && atomic_load(&binding->State) != __TestBindingLive) {
+    assert(mode == DMABindingOperationStart || mode == DMABindingOperationRelease);
+    if (mode != DMABindingOperationRelease && atomic_load(&binding->State) != __TestBindingLive) {
         return OS_ECANCELLED;
     }
-    *stoppedOut = atomic_load(&binding->State) == __TestBindingStopped;
+    if (stopStateOut != NULL) {
+        *stopStateOut = atomic_load(&binding->State) == __TestBindingStopped ?
+            DMABindingStopConfirmed : DMABindingStopNone;
+    }
     assert(atomic_fetch_add(&binding->Operations, 1) != UINT_MAX);
     return OS_EOK;
 }
@@ -146,7 +199,7 @@ DMABindingRevoke(
         return;
     }
     atomic_store(&binding->State, __TestBindingBlocked);
-    assert(SHMDeviceContextRevoke(binding->Context) == OS_EOK);
+    assert(binding->Ops->Revoke(binding->Context) == OS_EOK);
 }
 
 static inline oserr_t
@@ -217,16 +270,23 @@ __TestMap(
 {
     SHMRecord_t          record = { .State = SHMRecordUpdating, .Object = context };
     SHMDeviceOperation_t* operation = NULL;
+    SHMDeviceMapRequest_t request = {
+        .Offset = offset,
+        .Length = length,
+        .Direction = direction,
+        .Kind = kind,
+        .Requirements = requirements
+    };
     oserr_t              status;
 
     if (context == NULL) {
-        return SHMDeviceMap(NULL, context, shm, offset, length, direction, kind, requirements, mappingOut);
+        return SHMDeviceMap(NULL, context, shm, &request, mappingOut);
     }
     status = SHMDeviceContextBeginOperation(&record, context, SHMDeviceOperationSubmit, &operation);
     if (status != OS_EOK) {
         return status;
     }
-    status = SHMDeviceMap(operation, context, shm, offset, length, direction, kind, requirements, mappingOut);
+    status = SHMDeviceMap(operation, context, shm, &request, mappingOut);
     assert(status != OS_EFORKED);
     SHMDeviceOperationEnd(&operation);
     assert(record.PendingOperation == NULL);

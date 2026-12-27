@@ -17,7 +17,9 @@
 
 // Address conversion has no SHM permissions or device lifecycle. Exercise the
 // direct backend here. Bound SHM and recovery behavior live in their own suites.
-#include "../kernel/memory/dma/private.h"
+#include "../kernel/memory/dma/space/private.h"
+#include <mutex.h>
+#include <spinlock.h>
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>

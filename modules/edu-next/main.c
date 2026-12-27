@@ -78,6 +78,7 @@ struct __NextTest {
 // The self-test reports the failure.
 static struct __NextTest* g_test;
 
+DDK_IRQ_HANDLER
 static irqstatus_t
 __Interrupt(
     _In_ InterruptFunctionTable_t* functions,

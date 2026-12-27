@@ -24,6 +24,8 @@
  * - The refresh rate, which the program reads through a read-only session of the
  *   display service (display_host.h): modes of 60, 50 and 30 Hz, more than one mode of
  *   the window's size, and a service that does not tell it.
+ * - The software renderer: 60 timed frames in each round and no upper limit for the time
+ *   of a frame. The text in GL_RENDERER decides that, not the machine.
  */
 
 #include <assert.h>
@@ -351,6 +353,60 @@ __StartSmallMachine(
     MachineChangeMode(__SMALL_WIDTH, __SMALL_HEIGHT, 60000U);
 }
 
+#define __LLVMPIPE "llvmpipe (LLVM 23.1.1, 128 bits)"
+
+/** A machine without a V3D, whose display copies the pictures. The platform draws in software. */
+static void
+__StartSoftwareMachine(
+    _In_ const char* suite)
+{
+    MachineStartCopying(suite);
+    DisplayHostStart();
+    MachineChangeMode(__SMALL_WIDTH, __SMALL_HEIGHT, 60000U);
+    g_machine.Graphics = OS_ENOENT;
+    g_machine.Software = MachineSoftwareBuilt;
+}
+
+/** The lines that a pass with the software renderer has. The rest is as with the V3D. */
+static void
+__ExpectSoftwareRounds(void)
+{
+    // The last frame of a step is on the screen only after its last swap.
+    assert(__CountLines("round 1: timed-frames: ok, 59 frames") == 1);
+    assert(__CountLines("round 2: timed-frames: ok, 59 frames") == 1);
+    assert(__CountLines("round 1: frames ") == 6U && __CountLines("round 2: frames ") == 6U);
+    assert(__CountLines("round 1: new-window: ok, made again after ") == 1);
+    assert(__CountLines("round 2: start-again: ok, a new window after ") == 1);
+}
+
+static void
+__TestSoftwareRenderer(void)
+{
+    g_glRenderer = __LLVMPIPE;
+    __StartSoftwareMachine("program-software");
+    __Run("software", "gles-window: PASS");
+    __ExpectSoftwareRounds();
+    assert(__CountLines(": renderer: ok, " __LLVMPIPE ", ") == 2 && __CountLines(" 0 of them late") == 2);
+    // One search for a V3D in each start: two rounds, and the start-again step.
+    assert(g_machine.ScreenCreates == 3 && g_machine.SoftwareCreates == 3);
+
+    // Every frame takes three refreshes and more, and is only counted as late. The text of the
+    // renderer decides, so a V3D that names itself like this gets the same rule.
+    __StartSmallMachine("program-software-slow");
+    g_machine.JobRefreshes = 3;
+    __Run("slow software", "gles-window: PASS");
+    __ExpectSoftwareRounds();
+    assert(__CountLines(" 0 of them late") == 0);
+
+    // The same software machine with another name is judged as a V3D.
+    g_glRenderer = "V3D 7.1.7.0";
+    __StartSoftwareMachine("program-software-unnamed");
+    __Run("software with the name of a V3D", "gles-window: PASS");
+    assert(__CountLines("round 1: timed-frames: ok, 599 frames") == 1);
+    assert(__CountLines("round 2: timed-frames: ok, 299 frames") == 1);
+    g_glRenderer = "stand-in";
+}
+
 static struct DisplayMode g_savedModes[DISPLAY_TEST_MODES];
 static uint32_t           g_savedCount;
 
@@ -394,6 +450,37 @@ __TestModeAtOtherIndex(void)
     g_displayHost.Restore = __FirstMonitor;
     __Run("mode at another index", "gles-window: PASS");
     assert(__CountLines("refresh-rate: ok, mode 1 is 640x480 at 60000 mHz") == 2);
+}
+
+/** The service names a slower mode than the display has, so the frames come too fast. */
+static void
+__SlowerModeNamed(void)
+{
+    static const struct DisplayMode slower = {
+        .Width = __SMALL_WIDTH, .Height = __SMALL_HEIGHT, .RefreshRate = 50000U
+    };
+
+    __OtherMonitor();
+    __TwoModes(slower, slower, 0);
+}
+
+/** Frames that the display does not pace fail with each renderer. */
+static void
+__TestTooFast(void)
+{
+    __StartSmallMachine("program-fast");
+    g_displayHost.Change = __SlowerModeNamed;
+    g_displayHost.Restore = __FirstMonitor;
+    __Run("too fast", "gles-window: FAIL at round 1 timed-frames: a frame took 16666 us on average, "
+                      "expected 19200 to 30000 us at 50000 mHz");
+
+    g_glRenderer = __LLVMPIPE;
+    __StartSoftwareMachine("program-software-fast");
+    g_displayHost.Change = __SlowerModeNamed;
+    g_displayHost.Restore = __FirstMonitor;
+    __Run("software too fast", "gles-window: FAIL at round 1 timed-frames: a frame took 16666 us on average, "
+                               "expected at least 19200 us at 50000 mHz");
+    g_glRenderer = "stand-in";
 }
 
 static void
@@ -475,6 +562,8 @@ main(void)
     __TestTwoModesOfOneSize();
     __TestModeAtOtherIndex();
     __TestRateNotKnown();
+    __TestSoftwareRenderer();
+    __TestTooFast();
     __TestHeldUp();
     printf("egl-window-program: all tests passed\n");
     return 0;

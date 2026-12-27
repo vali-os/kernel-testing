@@ -125,15 +125,15 @@ __TestInterruptEvents(void)
 
     // Binding rejects another process's event and a handle of the wrong type.
     g_eventOwner = 3;
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_ENOENT);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_ENOENT);
     CHECK(g_eventReferences == 1 && g_liveMappings == 0);
     g_eventOwner = 2;
     g_eventType = HandleTypeSHM;
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EUNKNOWN);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EUNKNOWN);
     CHECK(g_eventReferences == 1 && g_liveMappings == 0);
     g_eventType = HandleTypeUserEvent;
 
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(g_eventReferences == 2);
     CHECK(InterruptSetEnabled(id, 1) == OS_EOK);
     g_eventSignals = 0;
@@ -161,14 +161,14 @@ __TestInterruptEvents(void)
     g_cloneCalls = 0;
     g_failClone = 1;
     CHECK(InterruptReserve(&descriptor, 0, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EUNKNOWN);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EUNKNOWN);
     CHECK(g_eventReferences == 1 && g_liveMappings == 0);
     descriptor.ResourceTable.MemoryResources[0].Address = 0x2000;
     descriptor.ResourceTable.MemoryResources[0].Length = 64;
     g_cloneCalls = 0;
     g_failClone = 2;
     g_failUnmap = 1;
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EUNKNOWN);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EUNKNOWN);
     CHECK(g_eventReferences == 2 && g_liveMappings == 1);
     CHECK(InterruptUnbind(id) == OS_EUNKNOWN);
     CHECK(g_eventReferences == 2);
@@ -202,10 +202,10 @@ __TestInterruptEvents(void)
     // before any reference is taken. Binding without one works as before.
     g_currentSpace = 3;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOK);
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EINVALPARAMS);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EINVALPARAMS);
     CHECK(g_eventReferences == 1);
     descriptor.ResourceTable.HandleResource = UUID_INVALID;
-    CHECK(InterruptBind(id, &descriptor.ResourceTable) == OS_EOK);
+    CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
     CHECK(g_eventReferences == 1);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(g_eventReferences == 1);

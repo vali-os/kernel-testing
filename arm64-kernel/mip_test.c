@@ -7,9 +7,7 @@
 #define MAX_SUPPORTED_INTERRUPTS 1020
 #define main InterruptRegressionMain
 #define INTERRUPT_MIP_HOST_TEST
-#define InterruptConfigure __HarnessInterruptConfigure
 #include "../interrupt_registration_test.c"
-#undef InterruptConfigure
 #undef main
 
 // Hardware mappings and barriers are modeled by this host test. The actual
@@ -19,12 +17,13 @@
 // on x64 hosts. mip.h only needs the GIC cell count from the private header
 // (three cells per GIC interrupt in the device tree binding).
 #define __VALI_ARM64_MEMORY_H__
+#define __VALI_ARM64_INTERRUPTS_H__
 #include "../../kernel/arch/aarch64/boards/rpi/interrupts/mip.h"
 #include <ddk/io.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
-oserr_t InterruptConfigure(const InterruptControllerResource_t* resource, int enable);
+oserr_t Arm64GicConfigureLine(const InterruptControllerResource_t* resource, int enable);
 #include "../../kernel/arch/aarch64/boards/rpi/interrupts/mip.c"
 
 static uint32_t g_mipRegisters[4][ARM64_MIP_REGISTER_LENGTH / 4];
@@ -59,14 +58,16 @@ ReadVolatileMemory(const volatile void* pointer, volatile void* data, size_t len
     *(volatile uint32_t*)data = g_failMipReadback ? 1 : *(const volatile uint32_t*)pointer;
 }
 
+// The production function programs the GIC. MIP passes the resource of the
+// message: the SPI as its line, edge triggered, with the message flag.
 oserr_t
-InterruptConfigure(const InterruptControllerResource_t* resource, int enable)
+Arm64GicConfigureLine(const InterruptControllerResource_t* resource, int enable)
 {
     CHECK(resource->Flags & INTERRUPT_MSI);
     CHECK(resource->TableIndex == (uuid_t)resource->Line);
     CHECK(resource->AcpiConform == 0);
     CHECK(resource->Line >= 32 && resource->Line < 1020);
-    return __HarnessInterruptConfigure(resource, enable);
+    return __TestConfigure(resource, enable);
 }
 
 static void
@@ -108,29 +109,29 @@ __TestMipGroup(SystemInterruptController_t* controller)
     CHECK(InterruptGroupCreate(&request, 1, &other) == OS_EBUSY);
     for (index = 0; index < result.Count; index++) {
         CHECK(InterruptControllerAllocateMessage(controller, index, INTERRUPT_MSI, &route) == OS_EOK);
-        CHECK(InterruptGroupGetMessage(result.Handle, index, &message) == OS_EOK);
+        CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, index, &message) == OS_EOK);
         CHECK(message.Address == route.Message.Address);
         CHECK(message.Data == route.Message.Data);
-        CHECK(InterruptGroupBind(result.Handle, index, &resources) == OS_EOK);
+        CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, index, &resources) == OS_EOK);
         calls = g_handlerCalls;
         InterruptHandle(NULL, route.TableIndex);
         CHECK(g_handlerCalls == calls);
     }
     // Independent MIPs remain allocatable; aliases of this MIP share its slots.
-    for (peer = GetMachine()->InterruptController; peer; peer = peer->Link) {
+    for (peer = g_interruptControllers; peer; peer = peer->Link) {
         if (peer == controller) {
             continue;
         }
         CHECK(InterruptControllerAllocateMessage(peer, 0, INTERRUPT_MSI, &route) == OS_EOK);
         if (atomic_load(&__TableEntry(route.TableIndex)->Descriptor)) {
-            CHECK(InterruptReserveMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EBUSY);
+            CHECK(__ReserveTestMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EBUSY);
         } else {
-            CHECK(InterruptReserveMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EOK);
+            CHECK(__ReserveTestMessage(peer->Id, 0, INTERRUPT_KERNEL, &id, &route.Message) == OS_EOK);
             CHECK(InterruptRelease(id, 0) == OS_EOK);
         }
     }
     g_failEnableCall = g_enableCalls + 2;
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EUNKNOWN);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EUNKNOWN);
     g_failEnableCall = 0;
     calls = g_handlerCalls;
     for (index = 0; index < result.Count; index++) {
@@ -138,21 +139,21 @@ __TestMipGroup(SystemInterruptController_t* controller)
         InterruptHandle(NULL, route.TableIndex);
     }
     CHECK(g_handlerCalls == calls);
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
     for (index = 0; index < result.Count; index++) {
         CHECK(InterruptControllerAllocateMessage(controller, index, INTERRUPT_MSI, &route) == OS_EOK);
         calls = g_handlerCalls;
         InterruptHandle(NULL, route.TableIndex);
         CHECK(g_handlerCalls == calls + 1);
     }
-    CHECK(InterruptGroupSetEnabled(result.Handle, 0) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 0) == OS_EOK);
     calls = g_handlerCalls;
     InterruptHandle(NULL, route.TableIndex);
     CHECK(g_handlerCalls == calls);
-    CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
     InterruptHandle(NULL, route.TableIndex);
     CHECK(g_handlerCalls == calls + 1);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     CHECK(g_mipWrites == writes);
 
     // A one-message reservation uses the same controller and payload.
@@ -162,24 +163,25 @@ __TestMipGroup(SystemInterruptController_t* controller)
     CHECK(result.Count == 1 && result.Kind == InterruptSourceMessage);
     CHECK(InterruptControllerAllocateMessage(controller, 0, INTERRUPT_MSI, &route) == OS_EOK);
     line = route.TableIndex;
-    CHECK(InterruptGroupGetMessage(result.Handle, 0, &message) == OS_EOK);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, result.Handle, 0, &message) == OS_EOK);
     CHECK(message.Data == route.Message.Data);
     CHECK(ScInterruptRelease(result.Handle) == OS_EOK);
 
     // Once exposed, the core's tombstone prevents a late MIP message from
     // reaching a newly allocated handler, even through another host handle.
-    CHECK(InterruptReserveMessage(controller->Id, 0, 0, &id, &route.Message) == OS_EOK);
+    CHECK(__ReserveTestMessage(controller->Id, 0, 0, &id, &route.Message) == OS_EOK);
     CHECK(InterruptRelease(id, 1) == OS_EOK);
     tombstone = atomic_load(&__TableEntry(line)->Descriptor);
-    CHECK(tombstone && tombstone->ControllerReleased && !tombstone->Bound);
+    CHECK(tombstone && tombstone->SlotState == InterruptControllerSlotReleased &&
+          tombstone->BindingState == InterruptBindingUnbound);
     calls = g_handlerCalls;
     InterruptHandle(NULL, line);
     CHECK(g_handlerCalls == calls);
-    CHECK(InterruptReserveMessage(controller->Id, 0, 0, &id, &route.Message) == OS_EBUSY);
-    for (peer = GetMachine()->InterruptController; peer; peer = peer->Link) {
+    CHECK(__ReserveTestMessage(controller->Id, 0, 0, &id, &route.Message) == OS_EBUSY);
+    for (peer = g_interruptControllers; peer; peer = peer->Link) {
         CHECK(InterruptControllerAllocateMessage(peer, 0, INTERRUPT_MSI, &route) == OS_EOK);
         if (route.TableIndex == line) {
-            CHECK(InterruptReserveMessage(peer->Id, 0, 0, &id, &route.Message) == OS_EBUSY);
+            CHECK(__ReserveTestMessage(peer->Id, 0, 0, &id, &route.Message) == OS_EBUSY);
         }
     }
     CHECK(InterruptUnregister(tombstone->Id) == OS_EOK);
@@ -191,9 +193,9 @@ __ReleaseMipControllers(void)
     SystemInterruptController_t* controller;
 
     // Simulate shutdown only; production controllers live until reboot.
-    while (GetMachine()->InterruptController) {
-        controller = GetMachine()->InterruptController;
-        GetMachine()->InterruptController = controller->Link;
+    while (g_interruptControllers) {
+        controller = g_interruptControllers;
+        g_interruptControllers = controller->Link;
         kfree(controller->Message.Backend.Context);
         kfree(controller);
     }
@@ -292,7 +294,7 @@ main(int argc, char** argv)
         g_failMipReadback = 1;
         CHECK(Arm64MipInitialize(tree, gic->Phandle, 1020) == OS_EUNKNOWN);
         g_failMipReadback = 0;
-        CHECK(g_liveDescriptors == baseline && GetMachine()->InterruptController == NULL);
+        CHECK(g_liveDescriptors == baseline && g_interruptControllers == NULL);
         g_mipMaps = 0;
         g_mipWrites = 0;
         // Fail each publication allocation. Earlier published contexts remain
@@ -314,7 +316,7 @@ main(int argc, char** argv)
     }
     CHECK(status == expected);
     if (status == OS_EOK) {
-        for (controller = GetMachine()->InterruptController; controller; controller = controller->Link) {
+        for (controller = g_interruptControllers; controller; controller = controller->Link) {
             domains++;
             query.FirmwareNode = controller->Message.Source.FirmwareNode;
             CHECK(InterruptMessageControllerResolve(&query, &id) == OS_EOK && id == controller->Id);
@@ -337,7 +339,7 @@ main(int argc, char** argv)
                 (status == OS_EOK ? OS_EOK : OS_ENOTSUPPORTED));
         }
     } else {
-        CHECK(GetMachine()->InterruptController == NULL && g_mipWrites == 0);
+        CHECK(g_interruptControllers == NULL && g_mipWrites == 0);
         CHECK(g_liveDescriptors == baseline);
     }
     __ReleaseMipControllers();

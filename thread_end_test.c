@@ -104,6 +104,9 @@ static int                g_advances;
 
 static int g_switches;
 
+// The thread runs SyscallHandle, so SignalProcessQueued is not called by the switch.
+static int g_atCallEnd;
+
 // The point of the sweep, and the number of the last point passed.
 static unsigned int g_tickAt;
 static unsigned int g_point;
@@ -111,6 +114,15 @@ static unsigned int g_point;
 static oserr_t (*g_handler)(void);
 static int              g_handlerCalls;
 static int              g_signalCalls;
+
+// Another thread holds the mapping lock, so no signal frame can be written.
+static int              g_mappingsBusy;
+
+// The signal of the test is still queued.
+static int              g_signalQueued;
+
+// What the last system call handler returned.
+static oserr_t          g_handlerResult;
 static int              g_markCalls;
 static int              g_panicArmed;
 static int              g_panics;
@@ -433,6 +445,9 @@ SchedulerAdvance(
         g_advanced = object;
     }
     if (object != NULL) {
+        // Another core can run the thread as soon as it is in a queue, so its registers
+        // must be in memory before.
+        CHECK(object->IsSaved);
         if (object->State == ModelState_BLOCKING) {
             object->State = ModelState_BLOCKED;
         } else {
@@ -490,13 +505,31 @@ FutexWake(
     return OS_EOK;
 }
 
-void
+oserr_t
 SignalProcessQueued(
     _In_ Thread_t*  thread,
     _In_ Context_t* context)
 {
+    SchedulerObject_t* object = __Current();
+
     CHECK(thread == g_core->CurrentThread);
     g_signalCalls++;
+
+    // More tries than any test needs. A loop that never ends stops here.
+    CHECK(g_signalCalls < 100);
+
+    // At the end of a system call the thread may give the core away. It must hold
+    // nothing then, and its result must be there already.
+    if (context == &object->UserContext && g_atCallEnd) {
+        CHECK(g_interruptsOn && object->Mutexes == 0 && object->UnfinishedSteps == 0);
+        CHECK(CONTEXT_SC_RET0(context) == (size_t)g_handlerResult);
+        CHECK(atomic_load(&thread->State) == ThreadState_RUNNING);
+    }
+    if (g_signalQueued && g_mappingsBusy) {
+        return OS_EBUSY;
+    }
+    g_signalQueued = 0;
+    return OS_EOK;
 }
 
 oserr_t
@@ -515,7 +548,8 @@ oserr_t
 ScThreadYield(void)
 {
     g_handlerCalls++;
-    return g_handler();
+    g_handlerResult = g_handler();
+    return g_handlerResult;
 }
 
 static void
@@ -567,6 +601,9 @@ __Reset(void)
     g_handler = NULL;
     g_handlerCalls = 0;
     g_signalCalls = 0;
+    g_signalQueued = 0;
+    g_mappingsBusy = 0;
+    g_atCallEnd = 0;
     g_markCalls = 0;
     g_panics = 0;
     atomic_store(&g_word, 0);
@@ -608,7 +645,9 @@ __UserCall(void)
             CONTEXT_SC_FUNC(context) = i;
         }
     }
+    g_atCallEnd = 1;
     CHECK(SyscallHandle(context) == context);
+    g_atCallEnd = 0;
 }
 
 // The call number and the result share a register on x86, so a call that wrote no
@@ -994,6 +1033,85 @@ __TestSystemCall(void)
     CHECK(g_handlerCalls == 1 && !__HasResult(FIRST) && g_signalCalls == 0);
 }
 
+// Runs while the first thread waits to add its signal.
+static void
+__ReleaseMappings(void)
+{
+    // The holder of the lock can need more than one turn.
+    CHECK(g_signalQueued && g_signalCalls == 1);
+    ArchThreadYield();
+    CHECK(g_signalQueued && g_signalCalls == 2);
+    g_mappingsBusy = 0;
+}
+
+static void
+__RequestExitOfWaiter(void)
+{
+    CHECK(g_signalQueued && g_signalCalls == 1);
+    __RequestExit(FIRST, EXIT_CODE);
+}
+
+// A signal interrupted the call, and another thread holds the mapping lock when it
+// returns. The machine has one core, so the holder only runs if the thread gives it
+// away. The call must not return before the signal has been added.
+static void
+__TestBusySignal(void)
+{
+    __Reset();
+    g_handler = __HandlerPlain;
+    g_signalQueued = 1;
+    g_mappingsBusy = 1;
+    __Queue(FIRST, __UserCall);
+    __Queue(SECOND, __ReleaseMappings);
+    __RunAll();
+    CHECK(g_objects[FIRST].ReachedEnd && g_objects[SECOND].ReachedEnd);
+    CHECK(!g_signalQueued && g_signalCalls == 3 && g_handlerCalls == 1);
+    CHECK(__HasResult(FIRST));
+
+    // Without a queued signal the thread does not give the core away. It is switched
+    // out once, at the end of the test.
+    __Reset();
+    g_handler = __HandlerPlain;
+    g_mappingsBusy = 1;
+    __Queue(FIRST, __UserCall);
+    __RunAll();
+    CHECK(g_objects[FIRST].ReachedEnd && g_signalCalls == 1);
+    CHECK(g_objects[FIRST].Enters == 1 && g_objects[FIRST].Leaves == 1);
+
+    // The exit is requested while the thread waits for the lock, which stays taken.
+    // The thread must end and not try again.
+    __Reset();
+    g_handler = __HandlerPlain;
+    g_signalQueued = 1;
+    g_mappingsBusy = 1;
+    __Queue(FIRST, __UserCall);
+    __Queue(SECOND, __RequestExitOfWaiter);
+    __RunAll();
+    __CheckEnded(FIRST, EXIT_CODE);
+    CHECK(g_signalQueued && g_signalCalls == 1);
+}
+
+static void
+__EndPendingSignal(void)
+{
+    atomic_store(&g_objects[FIRST].Thread.Signaling.Pending, 0);
+}
+
+// The switch is an interrupt. It tries once and goes on, whatever the answer is.
+static void
+__TestBusySignalAtSwitch(void)
+{
+    __Reset();
+    g_signalQueued = 1;
+    g_mappingsBusy = 1;
+    atomic_store(&g_objects[FIRST].Thread.Signaling.Pending, 1);
+    CONTEXT_IP(&g_objects[FIRST].UserContext) = USER_IP;
+    g_objects[FIRST].Thread.ContextActive = &g_objects[FIRST].UserContext;
+    __Queue(FIRST, __EndPendingSignal);
+    __RunAll();
+    CHECK(g_objects[FIRST].ReachedEnd && g_signalQueued && g_signalCalls == 1);
+}
+
 static void
 __TestForkedCall(void)
 {
@@ -1113,6 +1231,8 @@ main(void)
         { "stopped thread", __TestStopped },
         { "states of ThreadingFinish", __TestFinishState },
         { "system call", __TestSystemCall },
+        { "busy mappings at the end of a system call", __TestBusySignal },
+        { "busy mappings at a switch", __TestBusySignalAtSwitch },
         { "forked system call", __TestForkedCall },
         { "ThreadJoin", __TestJoin }
     };

@@ -21,7 +21,7 @@ QUEUE = "queue.c"
 SHARED = "shared.c"
 LINK_SOURCES = ("client.c", "server.c", SHARED)
 RUNTIME_SOURCES = ("client.c", "client_config.c", "server.c", "server_config.c", "buffer_pool.c",
-                   "stream_pool_registry.c", "shared.c", "hashtable.c", "control.c", "stack.c",
+                   "stream_pool_registry.c", "shared.c", "hashtable.c", "control.c",
                    "queue.c", "dispatch_generic.c")
 
 # Seconds a case may take. A case that hangs has failed.

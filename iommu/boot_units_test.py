@@ -100,8 +100,8 @@ def run_mutations(output):
         ("begin start with nothing waiting",
          "if (!__AnyUnitIn(DMAIOMMUBootUnitWaiting)) {", "if (false) {"),
         ("create the thread after a failed begin",
-         "if (status != OS_EOK) {\n        ERROR(\"DMAIOMMUBootUnitsStart: unit start could not begin",
-         "if (status != OS_EOK && false) {\n        ERROR(\"DMAIOMMUBootUnitsStart: unit start could not begin"),
+         "if (status != OS_EOK) {\n        ERROR(\"DMAIOMMUBootUnitsStartWorker: unit start could not begin",
+         "if (status != OS_EOK && false) {\n        ERROR(\"DMAIOMMUBootUnitsStartWorker: unit start could not begin"),
         ("leave waiters waiting after a failed thread",
          "finishStatus = DMAIOMMUStartFinish();", "finishStatus = OS_EOK;"),
         ("hide a failed finish after a failed thread",
@@ -138,10 +138,10 @@ def run_mutations(output):
          "for (uint32_t i = 0; i < g_bootUnitCount; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {",
          "for (uint32_t i = 0; i < DMA_IOMMU_MAX_UNITS; i++) {\n        if (atomic_load(&g_bootUnits[i].State) == state) {"),
         ("never run the worker",
-         "        DMAIOMMUProcessFaults();\n", ""),
+         "        g_faultPoll();\n", ""),
         ("run the worker before finish",
          "    __StartWaitingUnits();\n    status = DMAIOMMUStartFinish();",
-         "    __StartWaitingUnits();\n    DMAIOMMUProcessFaults();\n    status = DMAIOMMUStartFinish();"),
+         "    __StartWaitingUnits();\n    g_faultPoll();\n    status = DMAIOMMUStartFinish();"),
 
         # The fault loop on the thread.
         ("end the fault loop after one round",

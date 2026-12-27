@@ -144,6 +144,43 @@ add_subdirectory(its)
         "#include <arm64/smmu.h>\nint arm64_smmu_stub(void) { return 0; }\n",
     )
 
+    write_file(
+        tree_root / "kernel/include/interrupts/controller.h",
+        "#pragma once\n",
+    )
+    write_file(
+        tree_root / "kernel/interrupts/controller/controller.c",
+        "#include <interrupts/controller.h>\nint ic_stub(void) { return 0; }\n",
+    )
+    write_file(
+        tree_root / "kernel/interrupts/core/internal.h",
+        "#pragma once\n",
+    )
+    write_file(
+        tree_root / "kernel/interrupts/core/table.c",
+        '#include "internal.h"\nint table_stub(void) { return 0; }\n',
+    )
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/lock/lock.c",
+        "#include <x86/interrupt_lock.h>\nint lock_stub(void) { return 0; }\n",
+    )
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/pic/pic.c",
+        "#include <x86/interrupt_lock.h>\nint pic_stub(void) { return 0; }\n",
+    )
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/apic/apichelpers.c",
+        "#include <arch/x86/apic.h>\nint apic_stub(void) { return 0; }\n",
+    )
+    write_file(
+        tree_root / "kernel/interrupts/resources/resources.c",
+        "#include <interrupts_resources/resources.h>\nint res_stub(void) { return 0; }\n",
+    )
+    write_file(
+        tree_root / "kernel/interrupts/chain/chain.c",
+        "#include <interrupts_chain/chain.h>\nint chain_stub(void) { return 0; }\n",
+    )
+
 
 def run_python_checker(tree_root: Path, *extra_args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -269,6 +306,83 @@ def mutate_shared_cycle(tree_root: Path) -> None:
     )
 
 
+def mutate_interrupts_core_dotdot(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/core/table.c",
+        '#include "../controller/controller.h"\nint table_stub(void) { return 0; }\n',
+    )
+
+
+def mutate_x86_pic_includes_apic(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/pic/pic.c",
+        "#include <arch/x86/apic.h>\nint pic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_apic_includes_pic(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/apic/apichelpers.c",
+        "#include <arch/x86/pic.h>\nint apic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_controller_includes_core(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/controller/controller.c",
+        "#include <interrupts_core/core.h>\nint ic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_core_includes_group(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/core/table.c",
+        "#include <interrupts/group.h>\nint table_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_lock_includes_apic(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/lock/lock.c",
+        "#include <arch/x86/apic.h>\nint lock_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_pic_includes_interrupts(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/pic/pic.c",
+        "#include <arch/x86/interrupts.h>\nint pic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_apic_includes_pic_driver(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/apic/apichelpers.c",
+        "#include <x86/pic_driver.h>\nint apic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_resources_includes_core(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/resources/resources.c",
+        "#include <interrupts_core/core.h>\nint res_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_controller_includes_resources(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/controller/controller.c",
+        "#include <interrupts_resources/resources.h>\nint ic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_chain_includes_interrupts(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/interrupts/chain/chain.c",
+        "#include <interrupts/interrupts.h>\nint chain_stub(void) { return 0; }\n",
+    )
+
+
 MUTATIONS = [
     ("quoted-include-dotdot", mutate_dotdot_include, False),
     ("quoted-include-slash", mutate_slash_include, False),
@@ -281,6 +395,17 @@ MUTATIONS = [
     ("non-shared-sibling-dependency", mutate_non_shared_sibling_dep, True),
     ("shared-outside-parent-subtree", mutate_shared_outside_subtree, True),
     ("shared-sibling-cycle", mutate_shared_cycle, True),
+    ("interrupts-core-dotdot", mutate_interrupts_core_dotdot, False),
+    ("x86-pic-includes-apic", mutate_x86_pic_includes_apic, False),
+    ("x86-apic-includes-pic", mutate_x86_apic_includes_pic, False),
+    ("controller-includes-core", mutate_controller_includes_core, False),
+    ("core-includes-group", mutate_core_includes_group, False),
+    ("x86-lock-includes-apic", mutate_x86_lock_includes_apic, False),
+    ("x86-pic-includes-x86-interrupts", mutate_x86_pic_includes_interrupts, False),
+    ("x86-apic-includes-pic-driver", mutate_x86_apic_includes_pic_driver, False),
+    ("resources-includes-core", mutate_resources_includes_core, False),
+    ("controller-includes-resources", mutate_controller_includes_resources, False),
+    ("chain-includes-interrupts", mutate_chain_includes_interrupts, False),
 ]
 
 

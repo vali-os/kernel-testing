@@ -4,11 +4,12 @@
 The three tests (its_test.c, its_device_test.c and its_pci_test.c) compile
 the production ITS code against the register model in its_model.inc and run
 with ASan and UBSan. its_pci_test.c also links the production IORT reader, as
-the hook of its-pci.c follows the IORT. With --mutation-check, each mutation
+the code of its/pci.c follows the IORT. With --mutation-check, each mutation
 below is applied to a private copy of a production source, and the test must
 stop on an assertion for every one of them. Mutations of its-device.c run
-against its_device_test.c, those of its-pci.c against its_pci_test.c, the
-others against its_test.c.
+against its_device_test.c, those of its/pci.c against its_pci_test.c, the
+others against its_test.c. The registration of the PCI calls in the board code
+(PCI_PLATFORM_MUTATIONS) is checked by its_pci_test.c, which has ACPI.
 """
 import argparse
 import os
@@ -574,7 +575,7 @@ MUTATIONS = {
          'Arm64ItsCreateDeviceController(unit, route.DeviceId, &identity, Arm64ItsDoorbellPhysical, idOut);'),
         ('doorbell kind not logged', '          address == Arm64ItsDoorbellTranslated ? "translated" : "physical");',
          '          "physical");'),
-        # The doorbell page hook.
+        # The doorbell page.
         ('doorbell page of another unit', '    *doorbellPageOut = Arm64ItsDoorbellPage(unit);',
          '    *doorbellPageOut = Arm64ItsDoorbellPage(&g_itsUnits[0]);'),
         ('doorbell page of the control frame', '    *doorbellPageOut = Arm64ItsDoorbellPage(unit);',
@@ -594,6 +595,10 @@ MUTATIONS = {
         ('creation failure answers OS_EOK', '              segment, requesterId, unit->Description->Identifier, route.DeviceId, status);\n        return status;',
          '              segment, requesterId, unit->Description->Identifier, route.DeviceId, status);\n        return OS_EOK;'),
         ('created controller not logged', '    DEBUG("GICv3 ITS PCI function:', '    TRACE("GICv3 ITS PCI function:'),
+        # The registration.
+        ('calls not registered', '    return InterruptPciMessageRegisterOperations(&operations);', '    return OS_EOK;'),
+        ('refused registration hidden', '    return InterruptPciMessageRegisterOperations(&operations);',
+         '    (void)InterruptPciMessageRegisterOperations(&operations);\n    return OS_EOK;'),
     ],
     PLATFORM: [
         ('ITS never brought up', 'status = Arm64ItsInitialize();', 'status = OS_EOK;'),
@@ -601,6 +606,19 @@ MUTATIONS = {
          '        WARNING("Arm64BoardInterruptInitialize: no GICv3 ITS can be used: %u", status);\n', ''),
     ],
 }
+
+# Mutations of the board code that need the PCI calls, for its_pci_test.c.
+PCI_PLATFORM_MUTATIONS = [
+    ('PCI calls never registered', '    status = Arm64ItsPciInitialize();', '    status = OS_EOK;'),
+    ('PCI calls registered before the units are up',
+     '    status = Arm64ItsInitialize();', '    (void)Arm64ItsPciInitialize();\n    status = Arm64ItsInitialize();'),
+    ('refused registration stops the boot',
+     '        WARNING("Arm64BoardInterruptInitialize: PCI functions get no ITS controllers: %u", status);\n',
+     '        WARNING("Arm64BoardInterruptInitialize: PCI functions get no ITS controllers: %u", status);\n'
+     '        return status;\n'),
+    ('refused registration not logged',
+     '        WARNING("Arm64BoardInterruptInitialize: PCI functions get no ITS controllers: %u", status);\n', ''),
+]
 
 
 with tempfile.TemporaryDirectory(prefix='vali-its-') as temporary:
@@ -616,7 +634,10 @@ with tempfile.TemporaryDirectory(prefix='vali-its-') as temporary:
     run(binary, check=True, stdout=subprocess.DEVNULL)
     print('GICv3 ITS PCI function host test: PASS', flush=True)
     if args.mutation_check:
-        for path, mutations in MUTATIONS.items():
+        checks = [(path, mutations, {DEVICE: DEVICE_TEST, PCI: PCI_TEST}.get(path, TEST))
+                  for path, mutations in MUTATIONS.items()]
+        checks.append((PLATFORM, PCI_PLATFORM_MUTATIONS, PCI_TEST))
+        for path, mutations, test in checks:
             # Each mutant is a private copy of the source. The shared file is
             # never edited. A mutant is rejected when the test stops on an
             # assertion, the same rule as testing/acpi/test_mapping_spcr.py.
@@ -630,7 +651,6 @@ with tempfile.TemporaryDirectory(prefix='vali-its-') as temporary:
                 mutant = directory / ('mutant-' + source.name)
                 mutant.write_text(changed)
                 redirected = []
-                test = {DEVICE: DEVICE_TEST, PCI: PCI_TEST}.get(path, TEST)
                 wrapper = redirect_includes(test, source, mutant, directory, redirected)
                 assert len(redirected) == 1, name
                 build(wrapper, binary, IORT_SOURCES if test == PCI_TEST else ())

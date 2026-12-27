@@ -38,11 +38,11 @@ static uint64_t g_fakeDoorbells[__FAKE_ROUTES];
 static oserr_t  g_fakeDoorbellStatus;
 static int      g_fakeDoorbellCalls;
 
-// Model of ArchInterruptGetPciDoorbellPage. A status other than OS_EOK in
-// g_fakeDoorbellStatus is a failed lookup, which no production hook returns
-// today but ScDmaDomainCreate must handle.
+// Model of InterruptPciMessageGetDoorbellPage. A status other than OS_EOK in
+// g_fakeDoorbellStatus is a failed lookup, which no platform returns today but
+// ScDmaDomainCreate must handle.
 oserr_t
-ArchInterruptGetPciDoorbellPage(
+InterruptPciMessageGetDoorbellPage(
     _In_  uint32_t  segment,
     _In_  uint16_t  requesterId,
     _Out_ uint64_t* doorbellPageOut)
@@ -314,7 +314,7 @@ __TestDoorbellSharing(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, 
 }
 
 // Every way the doorbell step can fail fails the creation, and the domain is
-// discarded with nothing left: a failed lookup of the hook, no free device
+// discarded with nothing left: a failed lookup of the page, no free device
 // address, a refused backend preparation and a failed backend install. The
 // same requester can be used again afterwards.
 static void
@@ -332,11 +332,11 @@ __TestDoorbellFailures(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim,
     g_fakeDoorbells[0] = __DOORBELL_A;
     request = __DomainRequest(one, 1, devices, 1);
 
-    // The hook fails. Nothing is created, and the domain ID is used up.
+    // The lookup fails. Nothing is created, and the domain ID is used up.
     g_fakeDoorbellStatus = OS_EINVALPARAMS;
     assert(ScDmaDomainCreate(handle, &request, &id) == OS_EINVALPARAMS);
     assert(strstr(g_lastBoundError, "__FindDoorbellPages: domain") != NULL);
-    assert(strstr(g_lastBoundError, "requester 0:0100: ArchInterruptGetPciDoorbellPage failed") != NULL);
+    assert(strstr(g_lastBoundError, "requester 0:0100: InterruptPciMessageGetDoorbellPage failed") != NULL);
     __ExpectNothingLeft(manager, sim, &id);
     assert(manager->NextDomainID == expected + 1);
     g_fakeDoorbellStatus = OS_EOK;
@@ -351,7 +351,7 @@ __TestDoorbellFailures(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim,
         .BusBase = DMA_DOMAIN_FIRST_ADDRESS, .PhysicalBase = DMA_DOMAIN_FIRST_ADDRESS, .Length = 0x1000 };
     assert(ScDmaDomainCreate(handle, &full, &id) == OS_ENOENT);
     assert(strstr(g_boundErrorHistory, "__MapDoorbell: domain") != NULL);
-    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: DMATranslatedDomainMapDoorbells domain") != NULL);
+    assert(strstr(g_lastBoundError, "DMAManagerPrepareDomain: DMATranslatedDomainMapDoorbells domain") != NULL);
     __ExpectNothingLeft(manager, sim, &id);
 
     // The backend refuses to prepare the mapping.

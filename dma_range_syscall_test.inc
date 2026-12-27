@@ -23,17 +23,17 @@ SHMAccessBegin(
     _In_ size_t                      offset,
     _In_ size_t                      length,
     _In_ enum SHMAccessHolder        holder,
-    _In_ bool                        write,
+    _In_ enum SHMAccessMode          mode,
     _In_ const struct SHMAccessWait* wait)
 {
     CHECK(offset == 0 && length == access->Length && length == 64);
-    g_cpuWrite = write;
+    g_cpuWrite = mode == SHMAccessModeWrite;
     access->Deadline = wait != NULL && wait->Deadline != NULL ? *wait->Deadline : *OS_DEADLINE_INFINITE;
     g_cpuDeadline = &access->Deadline;
     if (access->Phase != SHMAccessIdle) return OS_EBUSY;
     access->Holder = holder;
     access->Phase = SHMAccessWaiting;
-    if (wait != NULL && wait->Blocking && g_forkWait) {
+    if (wait != NULL && wait->Mode == SHMWaitUntilAvailable && g_forkWait) {
         CHECK(wait->Async != NULL);
         return OS_EFORKED;
     }
@@ -46,6 +46,22 @@ SHMAccessEnd(struct SHMAccess* access)
 {
     access->Phase = SHMAccessIdle;
     access->Holder = SHMAccessHolderNone;
+}
+
+oserr_t
+SHMAccessEndCpu(struct SHMAccess* access)
+{
+    if (access->Phase != SHMAccessActive || access->Holder != SHMAccessHolderCpu) {
+        return OS_EINVALPARAMS;
+    }
+    SHMAccessEnd(access);
+    return OS_EOK;
+}
+
+size_t
+SHMAccessGetLength(const struct SHMAccess* access)
+{
+    return access->Length;
 }
 
 oserr_t

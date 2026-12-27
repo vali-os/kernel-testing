@@ -71,12 +71,12 @@ __TakeInterrupts(void)
             g_wakesTaken++;
         }
 
-        CpuCoreEnterInterrupt(&g_context, 0);
+        CpuCoreEnterInterrupt(&g_context);
         CHECK(g_core.PendingFinish == UUID_INVALID);
         if (endsThread) {
             CpuCoreDeferFinish(&g_core, g_endingThread);
         }
-        CpuCoreExitInterrupt(&g_context, 0);
+        CpuCoreExitInterrupt(&g_context);
         g_interruptsOn = 1;
     }
 }
@@ -129,12 +129,6 @@ InterruptSetActiveStatus(
     CHECK(!g_interruptsOn);
     CHECK(g_interruptActive != active);
     g_interruptActive = active;
-}
-
-void
-InterruptsSetPriority(
-    _In_ uint32_t priority)
-{
 }
 
 void
@@ -279,19 +273,19 @@ __TestInterruptEntry(void)
 
     // The interrupt that switched away from thread 9 may still use its stack.
     // So may an interrupt nested in it.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     CpuCoreDeferFinish(&g_core, 9);
-    CpuCoreEnterInterrupt(&g_context, 0);
-    CpuCoreExitInterrupt(&g_context, 0);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
+    CpuCoreExitInterrupt(&g_context);
+    CpuCoreExitInterrupt(&g_context);
     CHECK(g_finishCalls == 0 && g_core.PendingFinish == 9);
 
     // When a busy thread runs next, the next outer entry finishes it.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     CHECK(g_finishCalls == 1 && g_finishedId == 9);
-    CpuCoreExitInterrupt(&g_context, 0);
-    CpuCoreEnterInterrupt(&g_context, 0);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
+    CpuCoreEnterInterrupt(&g_context);
+    CpuCoreExitInterrupt(&g_context);
     CHECK(g_finishCalls == 1);
 }
 

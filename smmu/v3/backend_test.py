@@ -15,6 +15,7 @@ import arm64_modules
 
 SHARED = Path(arm64_modules.module_dir("smmu-stage2"))
 IOMMU = Path("kernel/memory/dma/iommu")
+IOMMU_BACKEND = IOMMU / "backend"
 V3 = Path(arm64_modules.module_dir("smmu-v3"))
 TESTS = Path("testing/smmu/v3")
 MUTEX = """#ifndef __VALI_MUTEX_H__
@@ -141,10 +142,11 @@ def prepare(output):
               ROOT / arm64_modules.source("smmu-stage2", "stage2-format.h"),
               ROOT / arm64_modules.source("platform", "smmu.h"),
               ROOT / arm64_modules.source("cpu", "mmio.h")]
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
-                                               "mapping.c", "page-table.c",
-                                               "unit-base.c", "unit.c")]
-    paths += [ROOT / ("kernel/memory/dma/" + name) for name in
+    paths += [ROOT / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c",
+                                                       "mapping.c", "page-table.c",
+                                                       "unit-base.c")]
+    paths += [ROOT / IOMMU / name for name in ("unit.c", "unit_internal.h")]
+    paths += [ROOT / ("kernel/memory/dma/space/" + name) for name in
               ("private.h", "iova.h")]
     paths += [ROOT / "testing/smmu/model_support.h"]
     for source in paths:
@@ -176,12 +178,13 @@ def host_run(output, mutation=None):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / V3).glob("*.c")) + list((output / TESTS).glob("*.c"))
     sources += [output / arm64_modules.source("smmu-stage2", "stage2-format.c")]
-    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c", "unit.c")]
+    sources += [output / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c", "mapping.c",
+                                                           "page-table.c", "unit-base.c")]
+    sources += [output / IOMMU / "unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
-        "kernel/memory/dma/address.c", "kernel/memory/dma/direct.c", "kernel/memory/dma/translated.c",
-        "kernel/memory/dma/iova.c", "librt/libds/rbtree.c", "librt/libds/list.c",
-        "librt/libds/sparse_array.c")]
+        "kernel/memory/dma/space/address.c", "kernel/memory/dma/space/direct.c",
+        "kernel/memory/dma/space/translated.c", "kernel/memory/dma/space/iova.c",
+        "librt/libds/rbtree.c", "librt/libds/list.c", "librt/libds/sparse_array.c")]
     binary = output / "backend-test"
     subprocess.run(flags + [str(path) for path in sources] +
                    ["-Wl,--wrap=SystemMemoryReleaseAllocation", "-o", str(binary)], check=True)
@@ -206,8 +209,8 @@ def compile_target(output):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
     shared = [ROOT / arm64_modules.source("smmu-stage2", "stage2-format.c")]
-    shared += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                "unit-base.c")]
+    shared += [ROOT / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c", "mapping.c",
+                                                        "page-table.c", "unit-base.c")]
     for source in list((ROOT / V3).glob("*.c")) + shared:
         subprocess.run(flags + ["-c", str(source), "-o", str(output / (source.stem + ".obj"))], check=True)
     for name in ("private", "registers"):
@@ -222,7 +225,7 @@ def compile_target(output):
         header = output / "header.c"
         header.write_text('#include "' + header_path + '"\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
-    for name in ("backend", "boot-units", "deadline", "mapping", "memory", "page-table", "unit-base"):
+    for name in ("backend", "boot-units", "deadline", "mapping", "memory", "page-table", "unit", "unit-base"):
         header = output / "header.c"
         header.write_text('#include <dma/iommu/' + name + '.h>\n')
         subprocess.run(flags + ["-fsyntax-only", str(header)], check=True)
@@ -263,17 +266,17 @@ def run_mutations(output):
          '    status = __AllocateControlMemory(unit);\n    if (status != OS_EOK) {\n'
          '        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n'
          '            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n'),
-        ('preserve arena on cleanup failure', IOMMU / 'unit-base.c',
+        ('preserve arena on cleanup failure', IOMMU_BACKEND / 'unit-base.c',
          'if (DMAIOMMUUnitBaseIsUnreliable(base) || base->Memory.State == DMAIOMMUMemoryFailed) {', 'if (false) {'),
         ('software-only probe destruction', V3 / 'unit.c',
          'unit->StartProgress != SMMUv3NoWrites && unit->CloseProgress != SMMUv3CloseHardwareStopped', 'unit->CloseProgress != SMMUv3CloseHardwareStopped'),
-        ('failed startup poll is busy', IOMMU / 'unit-base.c',
+        ('failed startup poll is busy', IOMMU_BACKEND / 'unit-base.c',
          'if (status == OS_EOK && state == DMAIOMMUUnitBaseStartFailed) {', 'if (false) {'),
-        ('one caller starts the unit', IOMMU / 'unit-base.c',
+        ('one caller starts the unit', IOMMU_BACKEND / 'unit-base.c',
          'if (!atomic_compare_exchange_strong(&base->State, &expected, DMAIOMMUUnitBaseStarting)) {', 'if (false) {'),
-        ('live spaces block destruction', IOMMU / 'unit-base.c',
+        ('live spaces block destruction', IOMMU_BACKEND / 'unit-base.c',
          'if (base->Spaces.count != 0 ||', 'if (false ||'),
-        ('failure latches unreliable completion', IOMMU / 'unit-base.c',
+        ('failure latches unreliable completion', IOMMU_BACKEND / 'unit-base.c',
          '    base->Completion = DMAIOMMUCompletionUnreliable;\n    DMAIOMMUUnitFail(base->Backend, status);', '    DMAIOMMUUnitFail(base->Backend, status);'),
         ('wait for final sync', V3 / 'queue.c',
          'unit->CommandsCompleted >= batch->EndPosition', 'unit->CommandsCompleted + 1 >= batch->EndPosition'),
@@ -283,7 +286,7 @@ def run_mutations(output):
          'advance > unit->CommandsSubmitted - unit->CommandsCompleted', 'false'),
         ('ignore stale error bits', V3 / 'queue.c',
          'if (unit->CommandsCompleted > unit->CommandsSubmitted ||', 'if ((consumer & SMMUV3_QUEUE_ERROR_MASK) != 0 || unit->CommandsCompleted > unit->CommandsSubmitted ||'),
-        ('bound deadline', IOMMU / 'deadline.c',
+        ('bound deadline', IOMMU_BACKEND / 'deadline.c',
          '>= deadline->Budget', '>= deadline->Budget * 2'),
         ('fail on global error', V3 / 'fault.c',
          'if (errors != 0) {', 'if (false) {'),
@@ -346,9 +349,9 @@ def run_mutations(output):
          'if (available > queueSize) {', 'if (false) {'),
         ('clear countOut on NULL unit', V3 / 'unit.c',
          '        if (countOut != NULL) {\n            *countOut = 0;\n        }\n', ''),
-        ('clear countOut on invalid arguments', IOMMU / 'unit-base.c',
+        ('clear countOut on invalid arguments', IOMMU_BACKEND / 'unit-base.c',
          '    if (countOut != NULL) {\n        *countOut = 0;\n    }\n', ''),
-        ('reject zero capacity', IOMMU / 'unit-base.c',
+        ('reject zero capacity', IOMMU_BACKEND / 'unit-base.c',
          'countOut == NULL || capacity == 0) {', 'countOut == NULL) {'),
         ('read-only permission', SHARED / 'stage2-format.c',
          'if (direction != DMAToDevice) {', 'if (true) {'),
@@ -356,11 +359,11 @@ def run_mutations(output):
          'if (direction != DMAFromDevice) {', 'if (true) {'),
         ('execute never', SHARED / 'stage2-format.c',
          'ARM_SMMU_S2_ACCESS_FLAG | ARM_SMMU_S2_EXECUTE_NEVER |', 'ARM_SMMU_S2_ACCESS_FLAG |'),
-        ('record installed prefix', IOMMU / 'page-table.c',
+        ('record installed prefix', IOMMU_BACKEND / 'page-table.c',
          'mapping->InstalledBytes += DMA_IOMMU_PAGE_SIZE;', 'mapping->InstalledBytes += 2 * DMA_IOMMU_PAGE_SIZE;'),
-        ('clear removed leaf', IOMMU / 'page-table.c',
+        ('clear removed leaf', IOMMU_BACKEND / 'page-table.c',
          'status = __WriteEntry(table, leafTable, entrySize, leafIndex, DMA_IOMMU_PAGE_TABLE_EMPTY);', 'status = OS_EOK;'),
-        ('complete removal invalidation', IOMMU / 'mapping.c',
+        ('complete removal invalidation', IOMMU_BACKEND / 'mapping.c',
          '    status = ops->Invalidate(space, invalidation, start, &deadline);\n'
          '    if (status != OS_EOK) {\n'
          '        return __StepStopped("DMAIOMMUTableMappingRemove", "invalidating", table, mapping, status);\n'
@@ -368,17 +371,17 @@ def run_mutations(output):
          '    mapping->Phase = DMAIOMMUTableMappingRemoved;',
          '    (void)start;\n    mapping->Phase = DMAIOMMUTableMappingRemoved;'),
         # The seams between the shared mapping steps and this backend.
-        ('install sets up a new invalidation', IOMMU / 'mapping.c',
+        ('install sets up a new invalidation', IOMMU_BACKEND / 'mapping.c',
          'status = ops->Invalidate(space, invalidation, DMAIOMMUTableMappingInvalidationNew, &deadline);\n'
          '    if (status != OS_EOK) {\n        return __StepStopped("DMAIOMMUTableMappingInstall"',
          'status = ops->Invalidate(space, invalidation, DMAIOMMUTableMappingInvalidationContinue, &deadline);\n'
          '    if (status != OS_EOK) {\n        return __StepStopped("DMAIOMMUTableMappingInstall"'),
-        ('remove sets up a new invalidation after the clear', IOMMU / 'mapping.c',
+        ('remove sets up a new invalidation after the clear', IOMMU_BACKEND / 'mapping.c',
          '        start = DMAIOMMUTableMappingInvalidationNew;\n', ''),
-        ('remove goes on with an invalidation an earlier call set up', IOMMU / 'mapping.c',
+        ('remove goes on with an invalidation an earlier call set up', IOMMU_BACKEND / 'mapping.c',
          '    start = DMAIOMMUTableMappingInvalidationContinue;\n    if',
          '    start = DMAIOMMUTableMappingInvalidationNew;\n    if'),
-        ('remove waits only when IsWaiting says so', IOMMU / 'mapping.c',
+        ('remove waits only when IsWaiting says so', IOMMU_BACKEND / 'mapping.c',
          'if (ops->IsWaiting(invalidation)) {', 'if (true) {'),
         ('Invalidate entry fills a new batch', V3 / 'table.c',
          'if (start == DMAIOMMUTableMappingInvalidationNew) {', 'if (false) {'),
@@ -391,11 +394,11 @@ def run_mutations(output):
          'return batch->State == SMMUv3BatchSubmitted;', 'return batch != NULL;'),
         ('IsWaiting entry reports a submitted batch', V3 / 'table.c',
          'return batch->State == SMMUv3BatchSubmitted;', 'return batch == NULL;'),
-        ('IsWaiting forced false', IOMMU / 'mapping.c',
+        ('IsWaiting forced false', IOMMU_BACKEND / 'mapping.c',
          'if (ops->IsWaiting(invalidation)) {', 'if (false) {'),
         ('Check entry reads the global errors', V3 / 'table.c',
          '    return SMMUv3FaultCheck(space->Unit);', '    (void)space;\n    return OS_EOK;'),
-        ('Check dropped from the write poll', IOMMU / 'mapping.c',
+        ('Check dropped from the write poll', IOMMU_BACKEND / 'mapping.c',
          '    return poll->Ops->Check(poll->Space);', '    return OS_EOK;'),
         ('VMID zero remains unavailable', V3 / 'table.c',
          'space->VMID = vmid;', 'space->VMID = 0;'),
@@ -482,10 +485,10 @@ def run_mutations(output):
          '(2U << SMMUV3_VTCR_SL0_SHIFT)'),
         ('S2PS from the output size', V3 / 'stream.c',
          '(unit->AddressEncoding << SMMUV3_VTCR_PS_SHIFT)', '(5U << SMMUV3_VTCR_PS_SHIFT)'),
-        ('root index uses the joined pages', IOMMU / 'page-table.c',
+        ('root index uses the joined pages', IOMMU_BACKEND / 'page-table.c',
          'return (entries << format->RootPageShift) - 1U;',
          'return entries - 1U;'),
-        ('root as large as the format', IOMMU / 'page-table.c',
+        ('root as large as the format', IOMMU_BACKEND / 'page-table.c',
          'return (size_t)DMA_IOMMU_PAGE_SIZE << format->RootPageShift;', 'return DMA_IOMMU_PAGE_SIZE;'),
         ('cap output to 48 bits', V3 / 'unit.c',
          'unit->AddressEncoding = outputAddressEncoding > 5U ? 5U : outputAddressEncoding;',

@@ -16,7 +16,7 @@
  */
 
 // Linker wrappers inject address-release failures and capture their diagnostics.
-#include "../kernel/memory/shm/device/device.c"
+#include "../kernel/memory/dma_shm/device.c"
 #define main __ExistingShmDeviceTests
 #include "shm_device_test.c"
 #undef main
@@ -91,7 +91,8 @@ __TestIdleAbandonReleaseFailure(void)
     assert(g_lastError[0] == '\0');
     assert(__TestConfirmStop(context) == OS_EDEVFAULT);
     assert(strstr(g_lastError, "SHMDeviceContextCompleteStop: __CompleteMapping") != NULL);
-    assert(context->Mappings == saved && saved->Lifetime.Abandoned);
+    assert(context->Mappings == saved &&
+           saved->Lifetime.HandleState == SHMDeviceMappingHandleAbandoned);
     assert(atomic_load(&g_liveAllocations) == live && g_bufferKernelReferences == 1);
 
     g_failedAddress = NULL;
@@ -283,9 +284,9 @@ __TestLiveMappingAfterStop(void)
     atomic_store(&mapping->Lifetime.References, UINT_MAX);
     assert(SHMDeviceContextRevoke(context) == OS_EOVERFLOW);
     atomic_store(&mapping->Lifetime.References, 1);
-    mapping->Lifetime.Cleaning = true;
+    mapping->Lifetime.CleanupState = SHMDeviceMappingCleanupActive;
     assert(SHMDeviceContextRevoke(context) == OS_EBUSY);
-    mapping->Lifetime.Cleaning = false;
+    mapping->Lifetime.CleanupState = SHMDeviceMappingCleanupIdle;
 
     assert(__TestSyncForDevice(mapping, 64, 64, NULL) == OS_EOK);
     g_cacheCallCount = 0;

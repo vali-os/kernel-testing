@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arm64_modules
 from dma_bound_test import ROOT, build_host_fixture
 
-WORKER = 'kernel/memory/dma/iommu/faults.c'
+WORKER = 'kernel/memory/dma/faults.c'
 BOOT_UNITS = 'kernel/memory/dma/iommu/boot-units.c'
 
 
@@ -21,6 +21,7 @@ def compile_source(flags, original, target, replacement=None):
     """Keep private includes relative to the original source during mutation."""
     compile_flags = [flag for flag in flags if not flag.startswith('-Wl,')]
     compile_flags += arm64_modules.include_flags()
+    compile_flags += ['-I' + str(ROOT / 'kernel/arch/x86/iommu/include')]
     # Vali prints uint64_t with %llx. The host typedef is unsigned long.
     # Both are 64 bits here. Keep format checks on generic DMA/SHM code.
     if original.startswith((arm64_modules.module_dir('smmu') + '/', 'kernel/arch/x86/iommu/')):
@@ -46,13 +47,13 @@ def run_mutations(output, flags, sources, objects, environment):
         ('block all reset peers', 'kernel/memory/dma/recovery.c',
          'assert(*count < DMA_MANAGER_MAX_ATTACHMENTS);\n        DMARecoveryBlockLocked(manager, group);',
          'assert(*count < DMA_MANAGER_MAX_ATTACHMENTS);'),
-        ('preserve source until removal completes', 'kernel/memory/shm/device/cleanup.c',
+        ('preserve source until removal completes', 'kernel/memory/dma_shm/cleanup.c',
          'status = DMAAddressMappingRelease(&mapping->AddressMapping);\n    if (status != OS_EOK) {',
          'status = DMAAddressMappingRelease(&mapping->AddressMapping);\n    if (false) {'),
         ('keep connection space referenced', 'kernel/memory/dma/connection.c',
          'status = DMAAddressSpaceAcquire(space);', 'status = OS_EOK;'),
-        ('keep manager-loss admission closed', 'kernel/memory/dma/binding.c',
-         'if (group->Access.ManagerClosed) {', 'if (false) {'),
+        ('keep manager-loss admission closed', 'kernel/memory/dma/binding_context.c',
+         'if (group->Access.ManagerState == DMARecoveryManagerClosed) {', 'if (false) {'),
         ('v3 wait for final sync', arm64_modules.source('smmu-v3', 'queue.c'),
          'unit->CommandsCompleted >= batch->EndPosition', 'unit->CommandsCompleted + 1 >= batch->EndPosition'),
         ('mmu500 wait for hardware idle', arm64_modules.source('smmu-mmu500', 'context.c'),
@@ -64,7 +65,7 @@ def run_mutations(output, flags, sources, objects, environment):
     ]
     # FC.4: a device fault record from either Poll goes through
     # DMAManagerReportFault. __TestMixedDeviceFault must reject each change.
-    report = 'kernel/memory/dma/domain.c'
+    report = 'kernel/memory/dma/domain_faults.c'
     mutations += [
         ('device fault keeps the unit healthy', report,
          '    queued = __QueueFaultEventsLocked(manager, domain);\n',
@@ -79,7 +80,7 @@ def run_mutations(output, flags, sources, objects, environment):
          '        DMARecoveryBlockLocked(manager, attachment->RecoveryGroup);\n'),
         ('device fault event uses stop round 0 for a live group', report,
          '            __FaultStopRoundLocked(attachment),', '            __FaultStopRoundLocked(attachment) + 1,'),
-        ('unknown stream reaches no domain', report,
+        ('unknown stream reaches no domain', 'kernel/memory/dma/domain.c',
          '        if (__HoldsHardwareID(domain, hardwareID)) {',
          '        if (__HoldsHardwareID(domain, hardwareID) || true) {'),
         ('lost reports touch no domain', report,
@@ -99,7 +100,7 @@ def run_mutations(output, flags, sources, objects, environment):
     ]
     # Both backends run the shared mapping steps, so the two removal mutations
     # live there now. Each name keeps the backend it was first written for.
-    mapping = 'kernel/memory/dma/iommu/mapping.c'
+    mapping = 'kernel/memory/dma/iommu/backend/mapping.c'
     mutations += [
         ('v3 complete removal invalidation', mapping,
          '    status = ops->Invalidate(space, invalidation, start, &deadline);\n'
@@ -142,16 +143,20 @@ def run_mutations(output, flags, sources, objects, environment):
         ('worker passes NoRoute records on', WORKER,
          'if (faults[i].Kind == DMAIOMMUFaultNoRoute) {', 'if (false) {'),
         ('worker counts NoRoute records in the dropped counter', WORKER,
-         'if (!__CountRecord(&record->NoRouteCount)) {', 'if (!__CountRecord(&record->DroppedCount)) {'),
+         'if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {',
+         'if (!__DMACountFaultPowerOfTwo(&record->DroppedCount)) {'),
         ('worker counts dropped records in the NoRoute counter', WORKER,
-         'if (!__CountRecord(&record->DroppedCount)) {', 'if (!__CountRecord(&record->NoRouteCount)) {'),
+         'if (!__DMACountFaultPowerOfTwo(&record->DroppedCount)) {',
+         'if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {'),
         ('worker shares the NoRoute counter between units', WORKER,
-         '    __IOMMUFaultUnit_t* record = &g_faultUnits[index];\n\n    if (!__CountRecord(&record->NoRouteCount)) {',
-         '    __IOMMUFaultUnit_t* record = &g_faultUnits[0];\n\n    if (!__CountRecord(&record->NoRouteCount)) {'),
+         '    __IOMMUFaultUnit_t* record = &g_faultUnits[index];\n\n    if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {',
+         '    __IOMMUFaultUnit_t* record = &g_faultUnits[0];\n\n    if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {'),
         ('worker logs every record', WORKER,
-         'return (*count & (*count - 1)) == 0;', 'return true;'),
+         'if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {',
+         'if ((__DMACountFaultPowerOfTwo(&record->NoRouteCount), false)) {'),
         ('worker logs only the first record', WORKER,
-         'return (*count & (*count - 1)) == 0;', 'return *count == 1;'),
+         'if (!__DMACountFaultPowerOfTwo(&record->NoRouteCount)) {',
+         'if ((__DMACountFaultPowerOfTwo(&record->NoRouteCount), record->NoRouteCount != 1)) {'),
         ('worker does not poll again after a full buffer', WORKER,
          '} while (count == DMA_IOMMU_FAULT_BATCH);', '} while (false);'),
         ('worker stops after two full buffers', WORKER,
@@ -262,11 +267,12 @@ def main():
                  '                     size_t, size_t, uuid_t*);\n')
         threading.write_text('#include <os/types/time.h>\n' + shim)
         sources[0] = 'testing/smmu/mixed_test.c'
-        sources += ['kernel/memory/shm/shm.c', 'kernel/memory/dma/iommu/memory.c',
-                    arm64_modules.source('smmu-stage2', 'stage2-format.c'), 'kernel/memory/dma/iommu/page-table.c',
-                    'kernel/memory/dma/iommu/mapping.c',
-                    'kernel/memory/dma/iommu/deadline.c',
-                    'kernel/memory/dma/iommu/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
+        sources += ['kernel/memory/shm/shm.c', 'kernel/memory/shm/mapping.c', 'kernel/memory/shm/ipc.c',
+                    'kernel/memory/dma/iommu/backend/memory.c',
+                    arm64_modules.source('smmu-stage2', 'stage2-format.c'), 'kernel/memory/dma/iommu/backend/page-table.c',
+                    'kernel/memory/dma/iommu/backend/mapping.c',
+                    'kernel/memory/dma/iommu/backend/deadline.c',
+                    'kernel/memory/dma/iommu/backend/unit-base.c', 'testing/smmu/v3/register_model.c', 'testing/smmu/mmu500/register_model.c',
                     'librt/libds/sparse_array.c', WORKER, BOOT_UNITS, 'testing/vtd/register_model.c']
         for backend_module in ('smmu-v3', 'smmu-mmu500'):
             sources += [str(path.relative_to(ROOT)) for path in

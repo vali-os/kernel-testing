@@ -128,11 +128,73 @@ static void TestRequestBudget(void)
     // Requests are sent, and no message is read for them.
     assert(!g_reads);
 
-    // A send that fails is logged and does not end the visit.
+    // A send that fails does not end the visit.
     g_failSend = true;
     g_requestsLeft = 2;
     assert(!NetAdapterTransportSendRequests(&g_entry, 1003) && !g_requestsLeft);
-    assert(NetAdapterTestLogCount("WARN") == 2);
+    Free();
+}
+
+// Sends a number of requests of one operation for a port.
+static void SendRequests(struct AdapterEntry* entry, uint8_t operation, unsigned count, bool fail)
+{
+    g_request.Operation = operation;
+    g_failSend = fail;
+    g_requestsLeft = count;
+    (void)NetAdapterTransportSendRequests(entry, 1000);
+    assert(!g_requestsLeft);
+}
+
+// The first send that fails gives one warning, and the first one that works again
+// gives one line. Nothing is logged in between, also in later visits.
+static void TestFailedSendsAreLoggedOnce(void)
+{
+    Reset();
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 3, false);
+    assert(NetAdapterTestLogCount("WARN") == 0 && NetAdapterTestLogCount("DEBUG") == 0);
+
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_DRAIN_ID, 1, true);
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 4, true);
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_GET_LINK_ID, 2, true);
+    assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 0);
+    // The line is about the send that failed first.
+    assert(NetAdapterTestLogContains("NET-ADAPTER: device 1 port 0: sending request 14 failed: -1, "
+                                     "failed requests are sent again"));
+
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 3, false);
+    assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 1);
+    assert(NetAdapterTestLogContains("NET-ADAPTER: device 1 port 0: sending works again after 7 failed sends"));
+
+    // The next failure is news again, and its count starts at zero.
+    NetAdapterTestLogReset();
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 2, true);
+    assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogContains("sending request 13 failed: -1"));
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 1, false);
+    assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 1);
+    assert(NetAdapterTestLogContains("sending works again after 2 failed sends"));
+    Free();
+}
+
+// Two ports of one device fail and recover on their own.
+static void TestPortsFailApart(void)
+{
+    struct AdapterEntry second;
+
+    Reset();
+    second = g_entry;
+    second.Port = 1;
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 3, true);
+    SendRequests(&second, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 1, false);
+    assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 0);
+    SendRequests(&second, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 2, true);
+    assert(NetAdapterTestLogCount("WARN") == 2 && NetAdapterTestLogContains("device 1 port 1: sending request 13"));
+
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 1, false);
+    assert(NetAdapterTestLogCount("DEBUG") == 1);
+    assert(NetAdapterTestLogContains("port 0: sending works again after 3 failed sends"));
+    SendRequests(&second, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 1, false);
+    assert(NetAdapterTestLogCount("DEBUG") == 2);
+    assert(NetAdapterTestLogContains("port 1: sending works again after 2 failed sends"));
     Free();
 }
 
@@ -203,9 +265,11 @@ static void TestFailedReads(void)
 int main(void)
 {
     TestRequestBudget();
+    TestFailedSendsAreLoggedOnce();
+    TestPortsFailApart();
     TestOneMessageAtATime();
     TestReplyFollowsItsMessage();
     TestFailedReads();
-    puts("adapter registry transport: PASS (request budget, one message at a time, replies, failed reads)");
+    puts("adapter registry transport: PASS (request budget, failed sends, one message at a time, replies, failed reads)");
     return 0;
 }

@@ -704,6 +704,58 @@ __TestPointerLines(void)
     __EndDevice(device);
 }
 
+// A mouse as many models with extra buttons describe it: five buttons, two vendor
+// bytes, the wheel in 8 bits in an item of its own, X and Y in 16 bits, and a vendor
+// feature report. The input report has 8 bytes.
+static const uint8_t g_wheelReport[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+    0x75, 0x01, 0x95, 0x05, 0x81, 0x02, 0x75, 0x01, 0x95, 0x03, 0x81, 0x03,
+    0x06, 0x00, 0xFF, 0x09, 0x40, 0x75, 0x08, 0x95, 0x02, 0x15, 0x81, 0x25, 0x7F, 0x81, 0x02,
+    0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+    0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
+    0xC0, 0x06, 0x00, 0xFF, 0x09, 0x02, 0x15, 0x00, 0x25, 0x01, 0x75, 0x08, 0x95, 0x5A, 0xB1, 0x01, 0xC0
+};
+
+static void
+__TestWheel(void)
+{
+    UsbDevice_t  base = { .Base.Id = 19, .Base.VendorId = 0x1234, .Base.ProductId = 0x5679 };
+    HIDDevice_t* device;
+
+    __UseDevice(g_wheelReport, sizeof(g_wheelReport), HID_SUBCLASS_BOOT, HID_PROTOCOL_MOUSE, 8);
+    device = __StartDevice(&base);
+    CHECK(device != NULL);
+    CHECK(__CountLine(OSSYSLOGLEVEL_DEBUG, "HID 19: usb 1234:5679 interface 0, pointer, 1 report, up to 8 bytes") == 1);
+
+    // A step up, a step down, then a move of 300, -2 without the wheel. The vendor
+    // bytes give no event.
+    g_interruptBuffer[1] = 0x11;
+    g_interruptBuffer[3] = 1;
+    HidInterrupt(device, USBTRANSFERCODE_SUCCESS, 0);
+    CHECK(g_cursorEvents == 1 && g_cursor[0][0] == 0 && g_cursor[0][1] == 0 && g_cursor[0][2] == 1);
+    g_interruptBuffer[11] = 0xFF;
+    HidInterrupt(device, USBTRANSFERCODE_SUCCESS, 8);
+    CHECK(g_cursorEvents == 2 && g_cursor[1][0] == 0 && g_cursor[1][1] == 0 && g_cursor[1][2] == -1);
+    g_interruptBuffer[20] = 0x2C;
+    g_interruptBuffer[21] = 0x01;
+    g_interruptBuffer[22] = 0xFE;
+    g_interruptBuffer[23] = 0xFF;
+    HidInterrupt(device, USBTRANSFERCODE_SUCCESS, 16);
+    CHECK(g_cursorEvents == 3 && g_cursor[2][0] == 300 && g_cursor[2][1] == -2 && g_cursor[2][2] == 0);
+
+    // A step after the move gives an event and no second line.
+    g_interruptBuffer[27] = 1;
+    HidInterrupt(device, USBTRANSFERCODE_SUCCESS, 24);
+    CHECK(g_cursorEvents == 4 && g_cursor[3][0] == 0 && g_cursor[3][1] == 0 && g_cursor[3][2] == 1);
+
+    // The start line, the first wheel event and the first report, and nothing else.
+    CHECK(__CountLine(OSSYSLOGLEVEL_DEBUG, "HID 19: first wheel event, z 1") == 1);
+    CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 3 && g_buttonEvents == 0);
+    CHECK(__CountLines(OSSYSLOGLEVEL_WARNING) == 0 && __CountLines(OSSYSLOGLEVEL_ERROR) == 0);
+    __EndDevice(device);
+}
+
 static void
 __TestSeveralReportLines(void)
 {
@@ -837,11 +889,12 @@ main(void)
     __TestSetupAndKeyboardReports();
     __TestKeyboardLines();
     __TestPointerLines();
+    __TestWheel();
     __TestSeveralReportLines();
     __TestRefusedProtocol();
     __TestFailedTransfers();
     puts("HID setup: configuration-only descriptor, interface/alternate selection, bounds and keyboard press/release passed");
-    puts("HID lines: start and first-report lines of a keyboard, a pointer and a device with two reports, "
+    puts("HID lines: start and first-report lines of a keyboard, a pointer, a wheel and a device with two reports, "
          "refused requests and failed transfers passed");
     return 0;
 }

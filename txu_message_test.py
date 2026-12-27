@@ -3,12 +3,14 @@
 
 The runner builds txu_message_test.c, which runs the senders of
 kernel/components/scheduler.c, kernel/sync/signal.c and kernel/components/cpu.c
-and the message code of kernel/interrupts/handlers.c on a model of four cores.
+and the message code of kernel/components/txu.c on a model of four cores.
 
 A wake or a signal to another core must not take a message from the pool, and the
 target core must not touch the message of a woken thread once the wake has run.
 The signal message of a thread must be in one queue at most, and every signal must
-get a callback that reads the signal queue after it. An empty pool must be an
+get a callback that reads the signal queue after it. A thread that signals itself is in
+a system call, where the core has no interrupted context. That signal must wait for the
+end of the call. An empty pool must be an
 error for the other senders: nothing is queued and nothing is written.
 
 Set CC to the compiler (clang by default). --mutation-check breaks each rule in
@@ -23,7 +25,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CPU = 'kernel/components/cpu.c'
 SCHEDULER = 'kernel/components/scheduler.c'
-HANDLERS = 'kernel/interrupts/handlers.c'
+HANDLERS = 'kernel/components/txu.c'
 SIGNAL = 'kernel/sync/signal.c'
 DEFINES = {CPU: 'CPU_SOURCE', SCHEDULER: 'SCHEDULER_SOURCE', HANDLERS: 'HANDLERS_SOURCE', SIGNAL: 'SIGNAL_SOURCE'}
 
@@ -61,6 +63,16 @@ SIGNAL_SEND = ('    oserr = TxuMessageSendStored(\n'
                '    );\n'
                '    InterruptRestoreState(irqState);\n')
 SIGNAL_SENT = SIGNAL_SEND + '    return oserr;\n'
+SIGNAL_CONTEXT = ('        if (currentContext != NULL && !IS_KERNEL_CODE(CONTEXT_IP(currentContext))) {\n'
+                  '            TRACE("[signal] [execute] case 1.2");\n'
+                  '            // This runs in an interrupt, so there is one try. A signal that has\n'
+                  '            // to wait stays queued.\n'
+                  '            (void)SignalProcessQueued(thread, currentContext);\n        }\n')
+SIGNAL_BUSY = '            return OS_EBUSY;\n'
+SIGNAL_STACK_LOST = '        if (status != OS_EOK) {\n            ERROR("SignalProcessQueued: dropping'
+SIGNAL_NO_HANDLER = '    if (!handler) {\n        return OS_EOK;\n    }\n'
+SIGNAL_WAITING = '        if (IS_KERNEL_CODE(CONTEXT_IP(thread->ContextActive))) {\n'
+CLEAR_CONTEXT = '        core->InterruptRegisters = NULL;\n'
 HALT_SEND = '            oserr = TxuMessageSend(core->Id, CpuFunctionHalt, __HaltRequest, NULL, 1);\n'
 CORES_CHECK = '            if (Status == OS_EOK) {\n                Executions++;\n'
 
@@ -120,6 +132,25 @@ MUTATIONS = [
     (SIGNAL, [(SIGNAL_DISABLE, SIGNAL_SWAP), (SIGNAL_RESTORE + '        ReleaseGlobalHandle', '        ReleaseGlobalHandle'),
               (SIGNAL_SEND, '    irqState = InterruptDisable();\n' + SIGNAL_SEND)],
      'interrupts are turned off after the swap'),
+    (SIGNAL, [(SIGNAL_CONTEXT, SIGNAL_CONTEXT.replace('currentContext != NULL && ', ''))],
+     'a thread that signals itself has no interrupted context (the code from before 2026-12-27)'),
+    (SIGNAL, [(SIGNAL_CONTEXT, SIGNAL_CONTEXT.replace('currentContext != NULL', 'currentContext == NULL'))],
+     'only a missing context gets the signals'),
+    (SIGNAL, [(SIGNAL_CONTEXT, SIGNAL_CONTEXT + '        if (currentContext == NULL) {\n'
+                               '            SignalProcessQueued(thread, thread->ContextActive);\n        }\n')],
+     'a signal to itself goes to the context of the last switch'),
+    (SIGNAL, [(SIGNAL_CONTEXT, SIGNAL_CONTEXT.replace(' && !IS_KERNEL_CODE(CONTEXT_IP(currentContext))', ''))],
+     'an interrupted system call gets the signals'),
+    (SIGNAL, [(SIGNAL_CONTEXT, '')], 'interrupted user code does not get the signals'),
+    (SIGNAL, [(SIGNAL_WAITING, SIGNAL_WAITING.replace('IS_KERNEL', '!IS_KERNEL'))],
+     'the wait of a thread in user code is broken'),
+    (SIGNAL, [(SIGNAL_BUSY, '            break;\n')], 'the caller is not told that a signal had to wait'),
+    (SIGNAL, [(SIGNAL_BUSY, '            continue;\n')], 'an interrupt tries again and again'),
+    (SIGNAL, [(SIGNAL_STACK_LOST, '        if (status != OS_EOK) {\n            return OS_EBUSY;\n        }\n' + SIGNAL_STACK_LOST)],
+     'a stack that cannot take the frame is tried again'),
+    (SIGNAL, [(SIGNAL_NO_HANDLER, SIGNAL_NO_HANDLER.replace('OS_EOK', 'OS_EBUSY'))],
+     'a signal without a handler is tried again'),
+    (CPU, [(CLEAR_CONTEXT, '')], 'the context of an ended interrupt is kept'),
     (CPU, [(HALT_SEND, HALT_SEND + '            oserr = OS_EOK;\n')], 'the halt counts cores it did not reach'),
     (CPU, [(CORES_CHECK, CORES_CHECK.replace('Status == OS_EOK', '1'))],
      'the send to several cores counts cores it did not reach'),

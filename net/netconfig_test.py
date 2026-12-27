@@ -1,7 +1,8 @@
 """Build and run the host test of the network configuration service and its tool.
 
 It compiles services/netd/netconfig.c and apps/ifconfig/format.c with the code
-that the generator makes from protocols/netconfig.gr. Run from anywhere.
+that the generator makes from protocols/netconfig.gr. A second program tests
+how the watcher of testing/target/netdriverend waits for netd. Run from anywhere.
 
 --mutation-check also builds each mutation of MUTATIONS from a private
 copy of its source, and fails if the test still passes.
@@ -9,6 +10,7 @@ copy of its source, and fails if the test still passes.
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SERVICE = "services/netd/netconfig.c"
 FORMAT = "apps/ifconfig/format.c"
+QUERY = "testing/target/netdriverend/interface_query.c"
+WATCHER = "testing/target/netdriverend/netdriverend.c"
 
 # Each mutation breaks one rule: its name, the source, the text to replace,
 # which must appear exactly once, and the new text.
@@ -34,6 +38,10 @@ MUTATIONS = (
     ("a text that does not fit is not reported", FORMAT, "    return out.Length < out.Capacity ? 0 : -1;", "    return 0;"),
     ("a full buffer is written past", FORMAT, "    if (text->Length >= text->Capacity) {", "    if (false) {"),
     ("a lease without an end shows seconds", FORMAT, "info->lease_seconds == __LEASE_WITHOUT_END", "false"),
+    ("netd is looked up twice", QUERY, "VALI_MSG_INIT_HANDLE(netd)", "VALI_MSG_INIT_HANDLE(OSServiceGetNet())"),
+    ("a failed send means that netd is not started", QUERY, "return OS_ECONNABORTED;", "return OS_ENOENT;"),
+    ("a missing netd ends the wait", WATCHER, "queryStatus != OS_EOK && queryStatus != OS_ENOENT", "queryStatus != OS_EOK"),
+    ("a netd that never starts is not logged", WATCHER, "            if (queryStatus == OS_ENOENT) {", "            if (false) {"),
 )
 
 
@@ -57,15 +65,40 @@ def build(directory, replacements=None):
     return executable
 
 
+def build_watcher(directory, replacements=None):
+    """Compile the test of the watcher, which includes QUERY and WATCHER."""
+    executable = directory / "interface_query_test"
+    command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-g", "-O1",
+               "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
+               "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+               "-fms-extensions",
+               "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-isystem", str(directory / "client")]
+    for source in replacements or {}:
+        command += ["-iquote", str(replacements[source].parent)]
+    command += ["-iquote", str((ROOT / QUERY).parent)]
+    command += ["-I" + str(ROOT / include) for include in
+                ("testing/net/include", "testing/include", "testing/net", "services/netd/stack", "librt/libos/include",
+                 "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+    # Only internal/_utils.h comes from here. Every other header of libc is the host's.
+    command += ["-idirafter", str(ROOT / "librt/libc/include")]
+    command += [str(ROOT / "testing/net/interface_query_test.c"), "-o", str(executable)]
+    subprocess.run(command, check=True)
+    return executable
+
+
 def check_mutations(directory):
     """Fail if a mutation leaves the test passing."""
     for name, source, before, after in MUTATIONS:
         text = (ROOT / source).read_text()
         if text.count(before) != 1:
             sys.exit(f"mutation {name!r}: the text to replace appears {text.count(before)} times in {source}")
-        copy = directory / Path(source).name
+        copies = directory / "mutation"
+        shutil.rmtree(copies, ignore_errors=True)
+        copies.mkdir()
+        copy = copies / Path(source).name
         copy.write_text(text.replace(before, after))
-        executable = build(directory, {source: copy})
+        builder = build_watcher if source in (QUERY, WATCHER) else build
+        executable = builder(directory, {source: copy})
         if subprocess.run([str(executable)], capture_output=True).returncode == 0:
             sys.exit(f"mutation {name!r} was not caught")
         print(f"mutation rejected: {name}", flush=True)
@@ -83,7 +116,13 @@ def main():
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                         "--service", str(ROOT / "protocols/netconfig.gr"),
                         "--out", str(directory / "protocols"), "--lang-c", "--server"], check=True)
+        # The two sides share a header name, so the client code has its own directory.
+        (directory / "client").mkdir()
+        subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
+                        "--service", str(ROOT / "protocols/netconfig.gr"),
+                        "--out", str(directory / "client"), "--lang-c", "--client"], check=True)
         subprocess.run([str(build(directory))], check=True)
+        subprocess.run([str(build_watcher(directory))], check=True)
         if arguments.mutation_check:
             check_mutations(directory)
 

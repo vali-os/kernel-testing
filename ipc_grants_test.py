@@ -32,7 +32,9 @@ def main():
         flags += ["-isystem" + str(ROOT / path) for path in
                   ("librt/libds/include", "librt/libddk/include", "boot/include")]
         binary = str(output / "ipc-grants")
-        sources = ("testing/ipc_grants_test.c", "kernel/ipc.c", "kernel/memory/shm/shm.c", "kernel/memory/shm/view.c",
+        sources = ("testing/ipc_grants_test.c", "kernel/ipc.c", "kernel/memory/shm/shm.c",
+                   "kernel/memory/shm/backing.c", "kernel/memory/shm/mapping.c", "kernel/memory/shm/ipc.c",
+                   "kernel/memory/shm/view.c",
                    "kernel/memory/space/mapping.c",
                    "librt/libds/hashtable.c", "librt/libds/queue.c", "librt/libds/streambuffer.c")
         subprocess.run(flags + [str(ROOT / path) for path in sources] + ["-o", binary], check=True)

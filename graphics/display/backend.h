@@ -153,6 +153,17 @@ struct DisplayTestSource {
 };
 
 /**
+ * What the backend was told about changed rows (UpdateRows).
+ * Calls: Every call. The other fields are those of the last one.
+ */
+struct DisplayTestRows {
+    uint32_t Calls;
+    uint32_t Output;
+    uint32_t FirstRow;
+    uint32_t RowCount;
+};
+
+/**
  * Fail*: When not OS_EOK, the next call of that kind returns this error and
  *        the value goes back to OS_EOK.
  * FailSwitch: As the Fail values, for the next Apply that shows an image. The
@@ -169,6 +180,10 @@ struct DisplayTestSource {
  * PendingRule: See enum DisplayTestPendingRule. Accepted after
  *              DisplayTestBackendInitialize.
  * BusyRefusals: Every list refused by PendingRule.
+ * Rows: The changed rows of a backend that copies.
+ * OnUpdateRows: When set, it runs for every UpdateRows, for a test that keeps a
+ *               copy of the screen.
+ * CopyingOps: The calls of DisplayTestCopyingBackendCalls.
  */
 struct DisplayTestBackend {
     struct DisplayOutputInfo          Outputs[DISPLAY_TEST_OUTPUTS];
@@ -198,6 +213,9 @@ struct DisplayTestBackend {
     uint32_t                          HeldCalls;
     enum DisplayTestPendingRule       PendingRule;
     uint32_t                          BusyRefusals;
+    struct DisplayTestRows            Rows;
+    void                              (*OnUpdateRows)(const struct DisplayTestRows* rows);
+    struct DisplayBackendOps          CopyingOps;
 };
 
 /**
@@ -228,6 +246,14 @@ DisplayTestBackendInitialize(
  */
 struct DisplayBackend
 DisplayTestBackendCalls(
+    _In_ struct DisplayTestBackend* backend);
+
+/**
+ * @brief The backend calls of a display that copies images to the screen: with
+ * UpdateRows, and without render source calls.
+ */
+struct DisplayBackend
+DisplayTestCopyingBackendCalls(
     _In_ struct DisplayTestBackend* backend);
 
 /**

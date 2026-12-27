@@ -62,6 +62,6 @@ foreach(FUNCTION usched_mtx_lock ctt_display_client_register gracht_control_subs
         gracht_server_send_event gracht_client_invoke gracht_client_await_timeout gracht_client_await
         gracht_client_get_status gracht_server_register_protocol gracht_server_get_security_context
         OSHandleRelease ctt_display_create_image_result
-        ctt_display_release_image_result)
+        ctt_display_release_image_result ctt_display_update_rows)
     target_link_options(syslogd-display-test PRIVATE -Wl,--wrap=${FUNCTION})
 endforeach()

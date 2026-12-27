@@ -45,6 +45,7 @@
 #include "console/console.h"
 #include "reader.h"
 #include "serial.h"
+#include "syslogd/mapping_host.h"
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -166,6 +167,7 @@ OSKernelLogRead(
 
     CHECK(!g_locked);
     CHECK(bufferSize == LOG_READER_BUFFER_SIZE);
+    CHECK(__IsOneMapping(buffer, bufferSize));
     CHECK(g_readCount < MAX_READS);
     g_readSequences[g_readCount] = sequence;
 
@@ -570,9 +572,20 @@ ConsoleUpdateTarget(void)
     return CONSOLE_TEXT_KEPT;
 }
 
-void
+ConsoleChange_t
 ConsoleDraw(void)
 {
+    ConsoleChange_t change = { 0 };
+
+    CHECK(false);
+    return change;
+}
+
+void
+ScreenOutputRowsDrawn(
+    _In_ const ConsoleChange_t* change)
+{
+    (void)change;
     CHECK(false);
 }
 
@@ -726,8 +739,7 @@ static void
 __TestKernelConsole(void)
 {
     // The kernel prints to serial itself, so the output stays out of the
-    // way: no deviced calls and no writes. The read buffer is freed (the
-    // leak checker fails the test otherwise).
+    // way: no deviced calls and no writes. The read buffer is freed.
     __Reset();
     __AddProbe(OSKERNELLOG_READ_SERIAL_CONSOLE);
     SerialOutputJob(NULL, NULL);
@@ -735,7 +747,7 @@ __TestKernelConsole(void)
     CHECK(g_readCount == 1);
     CHECK(g_deviceSubscribes == 0 && g_portQueries == 0);
     CHECK(g_ports[0].WriteCount == 0);
-    CHECK(g_errorCount == 0);
+    CHECK(g_errorCount == 0 && __CountMappings() == 0);
 
     // A port reported anyway is not used.
     SerialOutputPortFound(PORT_A, PORT_A_DRIVER, SERIAL_ID);
@@ -1050,6 +1062,7 @@ main(void)
     __TestOtherPorts();
     __TestMalformed();
     __TestFailures();
+    CHECK(__CountMappings() == 0 && g_refusedFrees == 0);
     printf("syslogd serial output tests passed\n");
     return 0;
 }

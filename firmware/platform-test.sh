@@ -36,8 +36,9 @@ tlmm=(-DTLMM_MANIFEST="\"$root/modules/platform/qcom-tlmm/qcom-tlmm.yaml\"")
 clang "${flags[@]}" "${manifest[@]}" "$root/testing/firmware/platform_device_test.c" -lyaml -o "$temporary/platform"
 "$temporary/platform"
 # The startup steps of main.c: without ACPI (Raspberry Pi, with the define
-# that cmake sets for it), with ACPI (generic AArch64) and with ACPI and the
-# fixed legacy devices (x86), which follow the ACPI device bus.
+# that cmake sets for it, and without the boot framebuffer), with ACPI (generic
+# AArch64) and with ACPI and the fixed legacy devices (x86), which follow the ACPI
+# device bus.
 clang "${flags[@]}" -D__OSCONFIG_RPI "$root/testing/firmware/publication_service_test.c" -o "$temporary/startup"
 "$temporary/startup"
 clang "${flags[@]}" -I "$root/librt/libacpi/source/include/platform" -D__OSCONFIG_ACPI_SUPPORT \
@@ -473,6 +474,41 @@ PYTHON
         if ! grep -Eq '^line [0-9]+:' "$temporary/$mutation.log"; then
             cat "$temporary/$mutation.log" >&2
             echo "Mutation did not reach a test assertion: $mutation" >&2
+            exit 1
+        fi
+        echo "Mutation rejected: $mutation"
+    done
+
+    # The step for the boot framebuffer runs in every build but that of the Raspberry
+    # Pi, and last.
+    python3 - "$root" "$temporary" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+output = Path(sys.argv[2])
+source = (root / "services/deviced/main.c").read_text()
+test = (root / "testing/firmware/publication_service_test.c").read_text()
+include = '"../../services/deviced/main.c"'
+step = '#ifndef __OSCONFIG_RPI\n    { "boot framebuffer", BootFramebufferEnumerate },\n#endif\n'
+table = "static const struct __StartupStep g_startupSteps[] = {\n"
+if source.count(step) != 1 or source.count(table) != 1 or test.count(include) != 1:
+    raise SystemExit("mutation anchor missing: boot framebuffer step")
+for name, text in (("framebuffer-step-missing", source.replace(step, "")),
+                   ("framebuffer-step-first", source.replace(step, "").replace(table, table + step))):
+    (output / f"{name}-main.c").write_text(text)
+    (output / f"{name}.c").write_text(test.replace(include, f'"{output}/{name}-main.c"'))
+PYTHON
+    for mutation in framebuffer-step-missing framebuffer-step-first; do
+        clang "${flags[@]}" -I "$root/librt/libacpi/source/include/platform" -D__OSCONFIG_ACPI_SUPPORT \
+            "$temporary/$mutation.c" -o "$temporary/$mutation"
+        if "$temporary/$mutation" > "$temporary/$mutation.log" 2>&1; then
+            echo "Mutation survived: $mutation" >&2
+            exit 1
+        fi
+        if ! grep -Eq '^line [0-9]+: !strcmp\(g_stepOrder' "$temporary/$mutation.log"; then
+            cat "$temporary/$mutation.log" >&2
+            echo "Mutation did not reach the check of the step order: $mutation" >&2
             exit 1
         fi
         echo "Mutation rejected: $mutation"

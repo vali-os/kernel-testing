@@ -53,9 +53,10 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                    ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
                     'librt/libddk/include', 'librt/libusb/include', 'librt/libgracht/include')]
     view_binary = str(output / 'view')
-    subprocess.run(view_flags + [str(ROOT / 'testing/fileview_transfer_test.c'),
-                                str(ROOT / 'librt/libds/list.c'),
-                                '-o', view_binary], check=True)
+    view_command = view_flags + [str(ROOT / 'testing/fileview_transfer_test.c'),
+                                 str(ROOT / 'librt/libds/list.c'),
+                                 '-o', view_binary]
+    subprocess.run(view_command, check=True)
     subprocess.run([view_binary], check=True, env=environment)
     socket_binary = str(output / 'socket')
     subprocess.run(view_flags + ['-mllvm', '-asan-globals=0',
@@ -95,6 +96,51 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
             if result.returncode == 0:
                 raise RuntimeError('Undetected storage flush mutation: ' + name)
             print('Rejected storage flush mutation: ' + name)
+        view_source = (ROOT / 'librt/libos/services/fileview.c').read_text()
+        view_mutations = {
+            'a page that another thread attached is an error': (
+                '    if (status == OS_EEXISTS) {\n        return OS_EOK;\n    }\n    return status;',
+                '    return status;'),
+            'every error of the commit is ignored': (
+                '    if (status == OS_EEXISTS) {\n        return OS_EOK;\n    }\n    return status;',
+                '    return OS_EOK;'),
+            'the page is attached before it is filled': (
+                '    status = __TransferView(fileView, (size_t)offset, length, false);',
+                '    SHMCommit(&fileView->SHM, (vaddr_t)SHMBuffer(&fileView->SHM) + (size_t)offset, length);\n'
+                '    status = __TransferView(fileView, (size_t)offset, length, false);'),
+            'a shared view is filled without memory (the code from the first repair of 2026-12-27)': (
+                '    if (!write) {\n        status = __AllocateViewMemory(fileView, offset, length, &local);\n'
+                '        if (status != OS_EOK) {\n            return status;\n        }\n    }\n',
+                '    (void)__AllocateViewMemory;\n    local = (OSHandle_t){ .ID = 11 };\n'),
+            'the second mapping of a shared view gets no memory': (
+                '        SHM_ACCESS_READ | SHM_ACCESS_WRITE | SHM_ACCESS_COMMIT\n    );',
+                '        SHM_ACCESS_READ | SHM_ACCESS_WRITE\n    );'),
+            'the memory is allocated by attaching the pages of the view': (
+                '    status = SHMAttach(fileView->SHM.ID, localOut);\n    if (status != OS_EOK) {\n'
+                '        return status;\n    }\n',
+                '    status = SHMAttach(fileView->SHM.ID, localOut);\n    if (status != OS_EOK) {\n'
+                '        return status;\n    }\n'
+                '    SHMCommit(&fileView->SHM, (vaddr_t)SHMBuffer(&fileView->SHM) + offset, length);\n'),
+            'a private view is filled through a mapping without its pages': (
+                'length, SHM_ACCESS_READ | SHM_ACCESS_COMMIT |', 'length, SHM_ACCESS_READ |'),
+            'a page is written to the file from a mapping without its pages': (
+                'length, SHM_ACCESS_READ | SHM_ACCESS_COMMIT |\n                    (write ? 0 : SHM_ACCESS_WRITE));',
+                'length, write ? SHM_ACCESS_READ :\n'
+                '                    SHM_ACCESS_READ | SHM_ACCESS_WRITE | SHM_ACCESS_COMMIT);'),
+            'the second mapping is kept': (
+                '    if (!write) {\n        OSHandleDestroy(&local);\n    }\n', ''),
+            'the page is filled from the address that was touched': (
+                '    address &= ~(pageSize - 1);', '    (void)0;'),
+        }
+        for name, (before, after) in view_mutations.items():
+            assert view_source.count(before) == 1, name
+            mutant = output / 'fileview-mutant.c'
+            mutant.write_text(view_source.replace(before, after))
+            subprocess.run(view_command + [f'-DFILE_VIEW_SOURCE="{mutant}"'], check=True)
+            result = subprocess.run([view_binary], env=environment, capture_output=True)
+            if result.returncode == 0:
+                raise RuntimeError('Undetected file view mutation: ' + name)
+            print('Rejected file view mutation: ' + name)
         usb_mutations = {
             'trust SUCCESS with an OS error': (
                 'transferStatus = USBTRANSFERCODE_INVALID;\n    }',

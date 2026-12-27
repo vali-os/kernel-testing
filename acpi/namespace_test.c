@@ -63,6 +63,8 @@
 //   irq=<root>,<bridges>,<device>,<function>,<pin>
 //                                          an interrupt query. <bridges> is a
 //                                          '/'-separated list of dev.fn, or -.
+//   motherboard                            print the ranges of the motherboard
+//                                          devices
 //   read=<path>                            print an integer of the namespace
 //   wait=<ms>                              sleep, so a request the test gave
 //                                          up on can finish on the AML thread
@@ -76,6 +78,7 @@
 //        a memory window that deviced's PCI host code passes to
 //        DmaDomainCreate when the root is translated
 //   irq <query> <status> <line> <conform>
+//   motherboard <space> <base> <length>, then motherboard end <status>
 //   read <path> <status> <value>
 //   portwrite <port> <bytes> <value>         (x86 only)
 //   sleepvalues <state> <a> <b>             each FirmwareSleepValuesSet
@@ -813,6 +816,27 @@ __PrintDomainWindows(
     free(host.Resources.Windows);
 }
 
+// Prints the motherboard ranges as deviced's PCI code asks for them.
+static void
+__PrintMotherboard(void)
+{
+    struct AcpiPciQuery query = { .Type = AcpiPciQueryMotherboard };
+    union AcpiPciResult result;
+    oserr_t             status;
+
+    for (query.Index = 0; ; query.Index++) {
+        memset(&result, 0, sizeof(result));
+        status = AcpiNamespacePciQuery(&query, &result);
+        if (status != OS_EOK) {
+            __Print("motherboard end %u\n", status);
+            return;
+        }
+        assert(result.Window.BusBase == result.Window.PhysicalBase && result.Window.Attributes == 0);
+        __Print("motherboard %u 0x%llx 0x%llx\n", result.Window.Space,
+                (unsigned long long)result.Window.PhysicalBase, (unsigned long long)result.Window.Length);
+    }
+}
+
 static void
 __PrintRoots(void)
 {
@@ -1064,6 +1088,8 @@ main(int argc, char** argv)
             __Interrupt(argv[i] + 4);
         } else if (!strncmp(argv[i], "read=", 5)) {
             __Read(argv[i] + 5);
+        } else if (!strcmp(argv[i], "motherboard")) {
+            __PrintMotherboard();
         } else if (!strcmp(argv[i], "poweroff")) {
             __PowerOff();
         } else if (!strncmp(argv[i], "gpe-enable=", 11)) {

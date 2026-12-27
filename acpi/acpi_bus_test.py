@@ -103,7 +103,7 @@ BUS_SOURCES = [BUS, BUS_LOG, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES, n3.
 DEVICES = FIRMWARE + 'devices.c'
 RESOURCES = FIRMWARE + 'resources.c'
 DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
-                                        'pci-dma.c', 'pci-roots.c', 'pci-routing.c', 'devices.c',
+                                        'pci-dma.c', 'pci-motherboard.c', 'pci-roots.c', 'pci-routing.c', 'devices.c',
                                         'resources.c', 'sci.c', 'sci-registers.c', 'sleep.c',
                                         'evaluate.c')] + BUS_SOURCES
 # The FADT here is hardware-reduced, so deviced sets up no SCI. sci.c is

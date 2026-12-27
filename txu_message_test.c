@@ -2,7 +2,7 @@
  * Runs the function messages between cores with a small message pool.
  *
  * The production sources of the senders (scheduler.c, signal.c, cpu.c) and of the
- * messages (handlers.c) are built into one program. Four cores are modelled. The
+ * messages (txu.c) are built into one program. Four cores are modelled. The
  * test decides when a core handles its function interrupt. It can also let the
  * target core take a message at the moment it is queued, which is the earliest
  * point where real hardware can.
@@ -16,7 +16,7 @@
 #define SCHEDULER_SOURCE "../kernel/components/scheduler.c"
 #endif
 #ifndef HANDLERS_SOURCE
-#define HANDLERS_SOURCE "../kernel/interrupts/handlers.c"
+#define HANDLERS_SOURCE "../kernel/components/txu.c"
 #endif
 #ifndef SIGNAL_SOURCE
 #define SIGNAL_SOURCE "../kernel/sync/signal.c"
@@ -26,7 +26,7 @@
 #undef __TRACE
 #include SCHEDULER_SOURCE
 
-// Stands between handlers.c and the queue of the core, see __DELIVERY_AT_QUEUE.
+// Stands between txu.c and the queue of the core, see __DELIVERY_AT_QUEUE.
 static void
 __TestQueueIpc(
     _In_ SystemCpuCore_t*        core,
@@ -68,6 +68,10 @@ __TestSignalOut(
 #define FUNCTION_ID  0x91
 #define PAGE_LENGTH  4096
 #define LOG_LENGTH   512
+
+// Addresses for the instruction pointer of a context. __Reset places the kernel.
+#define USER_ADDRESS   0x400000
+#define KERNEL_ADDRESS 0x1800
 
 // From the host's libc. Its headers cannot be mixed with the headers of Vali.
 extern void* mmap(void* address, size_t length, int protection, int flags, int file, long offset);
@@ -111,6 +115,13 @@ static SchedulerObject_t  g_objects[THREAD_COUNT];
 static Thread_t           g_thread;
 static int                g_references;
 static unsigned int       g_frames;
+static Context_t*         g_frameContext; // The context that got the last signal frame.
+
+// The results of the next tries to write a frame, one per try, and OS_EOK after them.
+static oserr_t            g_frameResults[4];
+static unsigned int       g_frameTries;
+static uintptr_t          g_frameSignals[8]; // The flags of each written frame, in order.
+static uintptr_t          g_signalHandler;
 
 // The registers of the interrupted thread. The thread runs user code on core 0
 // when g_threadIsRunning is set, so a delivery there reads the signal queue.
@@ -462,7 +473,7 @@ uintptr_t
 MemorySpaceSignalHandler(
     _In_ MemorySpace_t* memorySpace)
 {
-    return 0x1000;
+    return g_signalHandler;
 }
 
 oserr_t
@@ -474,9 +485,23 @@ ArchThreadContextPushInterceptor(
     _In_ uintptr_t  argument1,
     _In_ uintptr_t  argument2)
 {
+    oserr_t status = g_frameTries < SIZEOF_ARRAY(g_frameResults) ? g_frameResults[g_frameTries] : OS_EOK;
+
+    g_frameTries++;
+    if (status != OS_EOK) {
+        return status;
+    }
+    if (g_frames < SIZEOF_ARRAY(g_frameSignals)) {
+        g_frameSignals[g_frames] = argument0;
+    }
     g_frames++;
+    g_frameContext = context;
     return OS_EOK;
 }
+
+// The interrupts of this test only set the interrupted context. No thread ends.
+void InterruptSetActiveStatus(int active) { }
+void ThreadingFinish(uuid_t threadId) { abort(); }
 
 void* dsalloc(size_t size) { abort(); }
 void dsfree(void* pointer) { abort(); }
@@ -570,7 +595,7 @@ __Reset(
 
     // An address outside the kernel's code, which the model places at 0x1000.
     memset(&g_threadContext, 0, sizeof(g_threadContext));
-    CONTEXT_IP(&g_threadContext) = 0x400000;
+    CONTEXT_IP(&g_threadContext) = USER_ADDRESS;
     g_machine.BootInformation.Kernel.Base = 0x1000;
     g_machine.BootInformation.Kernel.Length = 0x1000;
     g_thread.ContextActive = &g_threadContext;
@@ -587,6 +612,10 @@ __Reset(
     g_yieldAction = __YIELD_NOTHING;
     g_yields = 0;
     g_frames = 0;
+    g_frameContext = NULL;
+    memset(&g_frameResults[0], 0, sizeof(g_frameResults));
+    g_frameTries = 0;
+    g_signalHandler = 0x1000;
     g_errors = 0;
     g_warnings = 0;
     g_ranCount = 0;
@@ -923,7 +952,8 @@ __TestSignalMessageOrder(void)
     __CheckSignalsDone(1);
 }
 
-// A signal sent on the thread's own core uses no message. When the message is in
+// A signal sent on the thread's own core uses no message. The core handles an
+// interrupt in user code here, so it is delivered at once. When the message is in
 // the queue of that core it must stay marked as sent, or it is queued twice.
 static void
 __TestSignalOnOwnCore(void)
@@ -945,6 +975,172 @@ __TestSignalOnOwnCore(void)
     CHECK(__QueuedSignals() == 1 && g_references == 2);
     __HandleFunctions(0);
     __CheckSignalsDone(4);
+}
+
+// A signal of core 0 has been queued and not delivered. No message was used.
+static void
+__CheckSignalWaits(
+    _In_ unsigned int frames)
+{
+    CHECK(g_frames == frames && __QueuedSignals() == 1);
+    CHECK(atomic_load(&g_thread.Signaling.Pending) == 1);
+    CHECK(__SignalMessageState() == ThreadSignalMessage_IDLE);
+    CHECK(__QueuedMessages(0, CpuFunctionCustom) == 0 && g_interrupts[0] == 0);
+    CHECK(g_references == 1);
+}
+
+// A thread sends a signal to itself. That is a system call, so no interrupt is
+// being handled on the core. CpuCoreExitInterrupt has cleared the context of the
+// last interrupt, and a frame must not go there. The signal stays queued until
+// SyscallHandle adds it to the context of the call.
+static void
+__TestSignalToItself(void)
+{
+    Context_t interrupted;
+    Context_t systemCall;
+
+    // An interrupt has come and gone in user code before the call.
+    __Reset(0);
+    memset(&interrupted, 0, sizeof(interrupted));
+    memset(&systemCall, 0, sizeof(systemCall));
+    CONTEXT_IP(&interrupted) = USER_ADDRESS;
+    CONTEXT_IP(&systemCall)  = USER_ADDRESS;
+    g_currentCore = 0;
+    CpuCoreEnterInterrupt(&interrupted);
+    CHECK(CpuCoreInterruptContext(&g_cores[0]) == &interrupted);
+    CHECK(CpuCoreExitInterrupt(&interrupted) == &interrupted);
+    CHECK(CpuCoreInterruptContext(&g_cores[0]) == NULL);
+
+    CHECK(__SignalFromCore(0) == OS_EOK);
+    __CheckSignalWaits(0);
+
+    // The last step of SyscallHandle.
+    SignalProcessQueued(&g_thread, &systemCall);
+    CHECK(g_frameContext == &systemCall);
+    __CheckSignalsDone(1);
+
+    // Two signals of one call are both added, and each one only once.
+    CHECK(__SignalFromCore(0) == OS_EOK);
+    CHECK(__SignalFromCore(0) == OS_EOK);
+    CHECK(g_frames == 1 && __QueuedSignals() == 2);
+    SignalProcessQueued(&g_thread, &systemCall);
+    __CheckSignalsDone(3);
+    SignalProcessQueued(&g_thread, &systemCall);
+    CHECK(g_frames == 3 && g_errors == 0);
+}
+
+// Another thread holds the mapping lock, so the frame cannot be written. The answer
+// tells SyscallHandle to try again. Nothing may be lost or change its order.
+static void
+__TestBusyMappings(void)
+{
+    Context_t systemCall;
+
+    // The first signal is added. The second one meets the lock and stays queued.
+    __Reset(0);
+    memset(&systemCall, 0, sizeof(systemCall));
+    CONTEXT_IP(&systemCall) = USER_ADDRESS;
+    g_cores[0].InterruptRegisters = NULL;
+    g_currentCore = 0;
+    CHECK(SignalSend(g_thread.Handle, SIGINT, NULL) == OS_EOK);
+    CHECK(SignalSend(g_thread.Handle, SIGUSR1, NULL) == OS_EOK);
+    g_frameResults[1] = OS_EBUSY;
+    g_frameResults[2] = OS_EBUSY;
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EBUSY);
+    CHECK(g_frameTries == 2 && g_frames == 1 && __QueuedSignals() == 1);
+    CHECK(atomic_load(&g_thread.Signaling.Pending) == 1);
+
+    // A signal that arrives between two tries goes behind the one that waits.
+    CHECK(SignalSend(g_thread.Handle, SIGUSR2, NULL) == OS_EOK);
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EBUSY);
+    CHECK(g_frameTries == 3 && g_frames == 1 && __QueuedSignals() == 2);
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK);
+    __CheckSignalsDone(3);
+    CHECK(g_frameSignals[0] >> 24 == SIGINT && g_frameSignals[1] >> 24 == SIGUSR1 &&
+          g_frameSignals[2] >> 24 == SIGUSR2);
+    CHECK(g_errors == 0);
+
+    // A stack that can never take the frame is no reason to try again.
+    __Reset(0);
+    g_cores[0].InterruptRegisters = NULL;
+    g_currentCore = 0;
+    CHECK(SignalSend(g_thread.Handle, SIGINT, NULL) == OS_EOK);
+    g_frameResults[0] = OS_EINVALPARAMS;
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK);
+    CHECK(g_frameTries == 1 && g_errors == 1);
+    __CheckSignalsDone(0);
+
+    // The same without a queued signal, and without a handler to call.
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK && g_frameTries == 1);
+    CHECK(SignalSend(g_thread.Handle, SIGINT, NULL) == OS_EOK);
+    g_signalHandler = 0;
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK);
+    CHECK(g_frameTries == 1 && __QueuedSignals() == 1);
+
+    // An interrupt tries once and leaves the signal queued.
+    __Reset(0);
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    g_frameResults[0] = OS_EBUSY;
+    __HandleFunctions(0);
+    CHECK(g_frameTries == 1 && g_frames == 0 && __QueuedSignals() == 1);
+}
+
+// The message of another core arrives in an interrupt. User code gets the frame at
+// once. Kernel code is a system call, which must not get one.
+static void
+__TestSignalInInterrupt(void)
+{
+    Context_t interrupted;
+    Context_t systemCall;
+
+    __Reset(0);
+    memset(&interrupted, 0, sizeof(interrupted));
+    memset(&systemCall, 0, sizeof(systemCall));
+    CONTEXT_IP(&systemCall) = USER_ADDRESS;
+    g_cores[0].InterruptRegisters = NULL;
+
+    CONTEXT_IP(&interrupted) = USER_ADDRESS;
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    g_currentCore = 0;
+    CpuCoreEnterInterrupt(&interrupted);
+    __HandleFunctions(0);
+    CHECK(g_frameContext == &interrupted);
+    CHECK(CpuCoreExitInterrupt(&interrupted) == &interrupted);
+    __CheckSignalsDone(1);
+
+    CONTEXT_IP(&interrupted) = KERNEL_ADDRESS;
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    CpuCoreEnterInterrupt(&interrupted);
+    __HandleFunctions(0);
+    CHECK(CpuCoreExitInterrupt(&interrupted) == &interrupted);
+    CHECK(g_frames == 1 && __QueuedSignals() == 1);
+    CHECK(__SignalMessageState() == ThreadSignalMessage_IDLE && g_references == 1);
+
+    SignalProcessQueued(&g_thread, &systemCall);
+    CHECK(g_frameContext == &systemCall);
+    __CheckSignalsDone(2);
+}
+
+// The sender is a system call of another thread on the core of the target. The
+// target is not running, so its own saved context decides and nothing is written.
+static void
+__TestSignalToWaitingThread(void)
+{
+    __Reset(0);
+    g_cores[0].InterruptRegisters = NULL;
+    g_threadIsRunning = 0;
+    CHECK(__SignalFromCore(0) == OS_EOK);
+    __CheckSignalWaits(0);
+    CHECK(atomic_load(&g_objects[0].State) == STATE_BLOCKED);
+
+    // In kernel code its wait is broken, so its system call can return.
+    __Reset(0);
+    g_cores[0].InterruptRegisters = NULL;
+    g_threadIsRunning = 0;
+    CONTEXT_IP(&g_threadContext) = KERNEL_ADDRESS;
+    CHECK(__SignalFromCore(0) == OS_EOK);
+    __CheckSignalWaits(0);
+    CHECK(atomic_load(&g_objects[0].State) == STATE_QUEUED);
 }
 
 // A failed interrupt leaves the message queued with its reference. The callback
@@ -1011,6 +1207,10 @@ main(void)
     RUN(__TestOneSignalMessageAtATime());
     RUN(__TestSignalMessageOrder());
     RUN(__TestSignalOnOwnCore());
+    RUN(__TestSignalToItself());
+    RUN(__TestBusyMappings());
+    RUN(__TestSignalInInterrupt());
+    RUN(__TestSignalToWaitingThread());
     RUN(__TestSignalWithFailedInterrupt());
     RUN(__TestSendersToSeveralCores());
 #undef RUN

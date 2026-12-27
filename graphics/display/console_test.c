@@ -22,6 +22,7 @@
  *   the presented and released events of each change.
  * - A new list of modes, a present over the console, and the end of the console
  *   session.
+ * - The rows that the console session changed in its shown image (update_rows).
  */
 
 #include <assert.h>
@@ -92,6 +93,18 @@ __SetUp(
     _Out_ struct __Bench* bench)
 {
     DisplayTestStart(&bench->Fixture, "console");
+    __OpenClient(&bench->Fixture, DISPLAY_OPEN_CONSOLE, &bench->Console);
+    __OpenClient(&bench->Fixture, DISPLAY_OPEN_CONTROL, &bench->Control);
+}
+
+// The same on a display that copies its images to the screen.
+static void
+__SetUpCopying(
+    _Out_ struct __Bench* bench)
+{
+    struct DisplayDeviceInfo info = DisplayTestDeviceInfo();
+
+    DisplayTestStartCopying(&bench->Fixture, "console-rows", &info);
     __OpenClient(&bench->Fixture, DISPLAY_OPEN_CONSOLE, &bench->Console);
     __OpenClient(&bench->Fixture, DISPLAY_OPEN_CONTROL, &bench->Control);
 }
@@ -1283,6 +1296,160 @@ __TestServiceStops(void)
     __TearDown(&bench);
 }
 
+// Names rows of the client's image of a mode, and returns how many outputs the
+// backend was told about.
+static uint32_t
+__NameRows(
+    _In_ struct __Bench*  bench,
+    _In_ struct __Client* client,
+    _In_ uint32_t         mode,
+    _In_ uint32_t         firstRow,
+    _In_ uint32_t         rowCount)
+{
+    uint32_t calls = bench->Fixture.Backend.Rows.Calls;
+
+    DisplayTestUpdateRows(&bench->Fixture, &client->Peer, &client->Session, &client->Images[mode], firstRow, rowCount);
+    return bench->Fixture.Backend.Rows.Calls - calls;
+}
+
+/**
+ * A display whose images are the screen has no bit for the call and drops it, also one
+ * that another display would refuse. Nothing is logged.
+ */
+static void
+__TestRowsWithoutTheBit(void)
+{
+    struct __Bench               bench;
+    struct ctt_displaydeviceinfo info;
+
+    __SetUp(&bench);
+    assert(DisplayTestGetDevice(&bench.Fixture, &bench.Console.Peer, 0, &info) == OS_EOK);
+    assert((info.Features & DISPLAY_FEATURE_UPDATE_ROWS) == 0);
+    __ShowConsole(&bench, __LARGE_MODE);
+    assert(__NameRows(&bench, &bench.Console, __LARGE_MODE, 0, 32) == 0);
+    assert(__NameRows(&bench, &bench.Console, __LARGE_MODE, 0, 33) == 0);
+    assert(__NameRows(&bench, &bench.Control, __LARGE_MODE, 0, 1) == 0);
+    assert(g_displayTestWarnings == 0 && g_displayTestErrors == 0);
+    __TearDown(&bench);
+}
+
+/**
+ * The rows of the console image reach the backend from presented until the image left the
+ * screen, and at no other time. A call that comes too late is normal and logs nothing.
+ */
+static void
+__TestRowsWhileShown(void)
+{
+    struct __Bench               bench;
+    struct __Client*             console = &bench.Console;
+    struct DisplayTestRows*      rows = &bench.Fixture.Backend.Rows;
+    struct ctt_displaydeviceinfo info;
+
+    __SetUpCopying(&bench);
+    assert(DisplayTestGetDevice(&bench.Fixture, &console->Peer, 0, &info) == OS_EOK);
+    assert(info.Features == DISPLAY_FEATURE_UPDATE_ROWS);
+
+    // The hardware has the list and has not taken it yet.
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 32) == 0);
+    assert(__Apply(&bench, console, __LARGE_MODE) == OS_EOK);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 32) == 0);
+    __Take(&bench);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 3, 5) == 1);
+    assert(rows->Output == 0 && rows->FirstRow == 3 && rows->RowCount == 5);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 32) == 1);
+    assert(rows->FirstRow == 0 && rows->RowCount == 32);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 31, 1) == 1);
+    assert(rows->FirstRow == 31 && rows->RowCount == 1);
+
+    // The other image of the console, which is not on the screen.
+    assert(__NameRows(&bench, console, __SMALL_MODE, 0, 1) == 0);
+
+    // A client takes the screen. The console image is on it until the hardware took the
+    // list of the client.
+    assert(__Apply(&bench, &bench.Control, __LARGE_MODE) == OS_EOK);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 1);
+    __Take(&bench);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 0);
+    __End(&bench, &bench.Control, __EndClose);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 0);
+    __Take(&bench);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 1);
+
+    // The image is on the screen until the next list, but its reference is gone.
+    assert(DisplayTestReleaseImage(&bench.Fixture, &console->Peer, &console->Session,
+                                   &console->Images[__LARGE_MODE]) == OS_EOK);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 0);
+
+    // The same for the whole session.
+    assert(DisplayTestClose(&bench.Fixture, &console->Peer, &console->Session) == OS_EOK);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 0);
+    assert(g_displayTestWarnings == 0 && g_displayTestErrors == 0);
+    __TearDown(&bench);
+}
+
+/**
+ * Rows outside the image, and callers that may not name rows. The backend gets nothing,
+ * and the log gets one line for all of them.
+ */
+static void
+__TestRowsAreChecked(void)
+{
+    static const uint32_t outside[][2] = {
+        { 0, 0 }, { 5, 0 }, { 0, 33 }, { 1, 32 }, { 31, 2 }, { 32, 1 }, { 33, 1 }, { 1, UINT32_MAX }, { UINT32_MAX, 1 },
+        { UINT32_MAX, 2 }
+    };
+    struct __Bench               bench;
+    struct DisplayTestPeer       reader;
+    struct ctt_displaysessionref readerSession;
+    uint32_t                     i;
+
+    __SetUpCopying(&bench);
+    __ShowConsole(&bench, __LARGE_MODE);
+    assert(g_displayTestWarnings == 0);
+    for (i = 0; i < sizeof(outside) / sizeof(outside[0]); i++) {
+        assert(__NameRows(&bench, &bench.Console, __LARGE_MODE, outside[i][0], outside[i][1]) == 0);
+        assert(g_displayTestWarnings == 1);
+    }
+
+    // Another caller with the references of the console, and a session that only reads.
+    DisplayTestUpdateRows(&bench.Fixture, &bench.Control.Peer, &bench.Console.Session,
+                          &bench.Console.Images[__LARGE_MODE], 0, 1);
+    DisplayTestConnect(&bench.Fixture, &reader);
+    assert(DisplayTestOpen(&bench.Fixture, &reader, DISPLAY_COMMON_VERSION, 0, &readerSession) == OS_EOK);
+    DisplayTestUpdateRows(&bench.Fixture, &reader, &readerSession, &bench.Console.Images[__LARGE_MODE], 0, 1);
+    assert(bench.Fixture.Backend.Rows.Calls == 0);
+
+    // The control session with its own image on the screen. It presents what it draws.
+    __ShowControl(&bench, __LARGE_MODE);
+    assert(__NameRows(&bench, &bench.Control, __LARGE_MODE, 0, 1) == 0);
+    assert(g_displayTestWarnings == 1 && g_displayTestErrors == 0);
+    __DropClient(&reader);
+    __TearDown(&bench);
+}
+
+/** The backend hears of every output that shows the image, and of no other one. */
+static void
+__TestRowsOnTwoOutputs(void)
+{
+    struct __Bench          bench;
+    struct __Client*        console = &bench.Console;
+    struct ctt_displaystate state;
+
+    __SetUpCopying(&bench);
+    __ShowConsole(&bench, __LARGE_MODE);
+    state = DisplayTestShowState(0, &console->Images[__LARGE_MODE]);
+    state.ListNumber = DISPLAY_TEST_LIST_NUMBER(1);
+    assert(DisplayTestApplyState(&bench.Fixture, &console->Peer, &console->Session, 1, &state) == OS_EOK);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 1);
+    DisplayTestTakeNewest(&bench.Fixture, 1, 0);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 0, 1) == 2);
+
+    __ShowControl(&bench, __LARGE_MODE);
+    assert(__NameRows(&bench, console, __LARGE_MODE, 7, 2) == 1);
+    assert(bench.Fixture.Backend.Rows.Output == 1 && bench.Fixture.Backend.Rows.FirstRow == 7);
+    __TearDown(&bench);
+}
+
 int
 main(void)
 {
@@ -1326,7 +1493,11 @@ main(void)
     __TestOffFromConsole();
     __TestTwoOutputs();
     __TestServiceStops();
+    __TestRowsWithoutTheBit();
+    __TestRowsWhileShown();
+    __TestRowsAreChecked();
+    __TestRowsOnTwoOutputs();
     puts("display console: the session, its stored state, the return after a client, lists of modes, "
-         "failed starts and present passed");
+         "failed starts, present and changed rows passed");
     return 0;
 }

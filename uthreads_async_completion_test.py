@@ -19,7 +19,9 @@ PRELUDE = r'''
 #define _In_
 #define TRACE(...) ((void)0)
 #define THREADING_FORKED 1
+#define OS_EOK 0
 #define OS_EINVALPARAMS 4
+#define OS_EBUSY 10
 #define SYSTEM_CALL_COUNT 1
 #define CONTEXT_SC_FUNC(c) 0
 #define CONTEXT_SC_ARG0(c) 0
@@ -53,7 +55,8 @@ static int MarkHandle(uuid_t handle, int flags) {
 }
 static void ThreadExitIfRequested(void) { }
 static _Noreturn void ThreadExit(int status) { assert(status == 0); longjmp(g_exit, 1); }
-static void SignalProcessQueued(Thread_t* thread, Context_t* context) { abort(); }
+static oserr_t SignalProcessQueued(Thread_t* thread, Context_t* context) { abort(); }
+static void ArchThreadYield(void) { abort(); }
 static void __Publish(oserr_t* result, oserr_t value, int order) {
     assert(result == &g_async->ErrorCode && order == __ATOMIC_RELEASE);
     __atomic_store_n(result, value, __ATOMIC_RELEASE);

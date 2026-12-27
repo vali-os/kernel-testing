@@ -31,7 +31,9 @@
  * 4. refresh-rate: the mode of the window, from the display service (display_mode.c).
  *    Every time that the test judges follows from its refresh rate. This step cannot
  *    fail: without an answer the test goes on with 60 Hz.
- * 5. renderer: the GL renderer and version strings.
+ * 5. renderer: the GL renderer and version strings. With Mesa's software renderer
+ *    (llvmpipe) step 8 draws a fixed number of frames, and a frame may take as long
+ *    as it needs.
  * 6. build-scene: the shaders and the triangle.
  * 7. check-frames: the first frames. After the drawing of each one the check
  *    reads pixels back with glReadPixels (window_scene.h), then swaps.
@@ -83,6 +85,12 @@
 // The refresh rate that counts when the display service does not tell it: 60 Hz.
 #define __DEFAULT_REFRESH_MILLIHERTZ 60000U
 
+// The timed frames of a round with a software renderer.
+#define __SOFTWARE_FRAMES 60U
+
+// The name of Mesa's software renderer in GL_RENDERER.
+#define __SOFTWARE_RENDERER "llvmpipe"
+
 // Frames in one line of the timed-frames step.
 #define __LINE_FRAMES 10U
 
@@ -99,6 +107,12 @@ enum __DisplayState {
     __DisplayInitialized
 };
 
+/** Who draws the frames. It decides how many timed frames there are, and how slow they may be. */
+enum __Renderer {
+    __RendererGpu,
+    __RendererSoftware
+};
+
 /**
  * @brief The times of a frame that follow from the refresh rate of the window.
  * RefreshMillihertz: The refresh rate. 60 Hz is 60000.
@@ -106,7 +120,8 @@ enum __DisplayState {
  * MeanMinUs, MeanMaxUs: The mean time of a frame must stay between these limits.
  *                       Below the first one, 96 percent of a refresh, the frames
  *                       are not paced by the display. Above the second one, one
- *                       and a half refreshes, most frames miss a refresh.
+ *                       and a half refreshes, most frames miss a refresh. A
+ *                       software renderer has only the first limit.
  */
 struct __Pace {
     uint32_t RefreshMillihertz;
@@ -124,7 +139,8 @@ enum __WindowEnd {
 /**
  * @brief What one round draws.
  * Background: The colour of the background, 0x00RRGGBB.
- * TimedSeconds: How long the timed-frames step draws when no frame is late.
+ * TimedSeconds: How long the timed-frames step draws when no frame is late. With a
+ *               software renderer it draws __SOFTWARE_FRAMES frames instead.
  * End: How the window ends.
  */
 struct __RoundPlan {
@@ -174,6 +190,7 @@ struct __Timing {
  * GetSyncValues: eglGetSyncValuesCHROMIUM.
  * Sync: Its newest answer.
  * Pace: The times that a frame of the window may take.
+ * Renderer: Who draws, from the renderer step.
  * Scene: The size of the window and the next frame.
  * Vertices, VertexShader, FragmentShader, Program: The triangle.
  * Placement, Color: The uniforms of the program.
@@ -188,6 +205,7 @@ struct __Window {
     PFNEGLGETSYNCVALUESCHROMIUMPROC GetSyncValues;
     struct __SyncValues             Sync;
     struct __Pace                   Pace;
+    enum __Renderer                 Renderer;
     struct GlesWindowScene          Scene;
     GLuint                          Vertices;
     GLuint                          VertexShader;
@@ -486,6 +504,7 @@ __RendererStep(
         __Fail(result, window, "renderer", "glGetString returned nothing, GL error 0x%04x", (unsigned)glGetError());
         return false;
     }
+    window->Renderer = strstr((const char*)renderer, __SOFTWARE_RENDERER) != NULL ? __RendererSoftware : __RendererGpu;
     GlesWindowLog(GlesWindowNotice, "%s: round %u: renderer: ok, %.*s, %.*s", GLES_WINDOW_PREFIX, window->Round,
                   __TEXT_BYTES, (const char*)renderer, __TEXT_BYTES, (const char*)version);
     return true;
@@ -671,6 +690,35 @@ __FramesIn(
     _In_ uint32_t             seconds)
 {
     return (uint32_t)(((uint64_t)pace->RefreshMillihertz * seconds + 500U) / 1000U);
+}
+
+/**
+ * @brief Checks the mean time of the timed frames. Every renderer must wait for the display, so
+ * no mean may be too short. Only a GPU must be fast enough: how long a CPU takes to draw says
+ * nothing about the window.
+ */
+static bool
+__CheckMean(
+    _In_    const struct __Window*   window,
+    _InOut_ struct GlesWindowResult* result,
+    _In_    uint32_t                 mean)
+{
+    const struct __Pace* pace = &window->Pace;
+
+    if (window->Renderer == __RendererSoftware) {
+        if (mean < pace->MeanMinUs) {
+            __Fail(result, window, "timed-frames", "a frame took %u us on average, expected at least %u us at %u mHz",
+                   mean, pace->MeanMinUs, pace->RefreshMillihertz);
+            return false;
+        }
+        return true;
+    }
+    if (mean < pace->MeanMinUs || mean > pace->MeanMaxUs) {
+        __Fail(result, window, "timed-frames", "a frame took %u us on average, expected %u to %u us at %u mHz", mean,
+               pace->MeanMinUs, pace->MeanMaxUs, pace->RefreshMillihertz);
+        return false;
+    }
+    return true;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -894,9 +942,10 @@ __TimedFramesStep(
     uint32_t        frames;
     uint32_t        time;
     uint32_t        mean;
-    uint32_t        count = __FramesIn(&window->Pace, seconds);
+    uint32_t        count;
     uint32_t        i;
 
+    count = window->Renderer == __RendererSoftware ? __SOFTWARE_FRAMES : __FramesIn(&window->Pace, seconds);
     for (i = 0; i < count; i++) {
         __DrawFrame(window);
         if (!__GlCheck(result, window, "timed-frames", "drawing") ||
@@ -909,9 +958,7 @@ __TimedFramesStep(
     __LogTiming(window, &timing);
 
     mean = (uint32_t)(timing.Total / timing.TotalFrames);
-    if (mean < window->Pace.MeanMinUs || mean > window->Pace.MeanMaxUs) {
-        __Fail(result, window, "timed-frames", "a frame took %u us on average, expected %u to %u us at %u mHz", mean,
-               window->Pace.MeanMinUs, window->Pace.MeanMaxUs, window->Pace.RefreshMillihertz);
+    if (!__CheckMean(window, result, mean)) {
         return false;
     }
     GlesWindowLog(GlesWindowNotice,

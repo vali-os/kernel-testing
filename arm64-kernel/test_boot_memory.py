@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Run the actual early ARM64 memory policy with ASan/UBSan, and count the boot
 tables the identity map uses for a laptop-shaped memory map under qemu-aarch64.
-The program under qemu-aarch64 also checks which pages get a code sync.
+The program under qemu-aarch64 also checks which pages get a code sync, and that
+a range of pages is reserved or mapped under bounded holds of the page table lock.
 
 --mutation-check also checks that the host test rejects deliberate breakage of
-boot-memory.c, and the qemu-aarch64 program breakage of the code sync in
-memory.c. Each mutant is a private copy, the source is never edited.
+boot-memory.c, and the qemu-aarch64 program breakage of the code sync and of the
+page ranges in memory.c. Each mutant is a private copy, the source is never
+edited.
 """
 import argparse
 import os
@@ -140,11 +142,49 @@ table_mutations = [
     ('empty range synced', '    if (length == 0) {\n        return;\n    }\n\n    while (length != 0) {', '    while (length != 0) {'),
 ]
 
-# The end of the function that installs, commits or updates pages, up to the
-# comment of the function after it.
-SET_END = ('    SpinlockReleaseIrq(&g_tableLock);\n    return status;\n}\n', '\n/**\n * @brief Maps a consecutive')
-COMMIT_END = (SET_END[0], '\n/**\n * @brief Reads mapping attributes')
-UPDATE_END = (SET_END[0], '\n/**\n * @brief Removes page entries')
+# Breakage of the lock holds and table synchronizations that a range of new
+# entries gets, and of the batches of a reservation. The same test must reject it.
+NEXT_ENTRY = '        (*installedOut)++;\n        address += ARM64_PAGE_SIZE;\n'
+INSTALL_END = ('    // installedOut tells the caller which pages remain installed after an error.\n'
+               '    __SynchronizeTables();\n    SpinlockReleaseIrq(&g_tableLock);\n')
+RESERVED_COUNT = '        *reservedOut += reserved;\n'
+RESERVE_STOP = '        if (status != OS_EOK) {\n            break;\n        }\n'
+BATCH_LIMIT = '        int batch = MIN(count - *reservedOut, (int)ARM64_TABLE_ENTRIES);'
+range_mutations = [
+    ('tables synchronized for each page', NEXT_ENTRY, NEXT_ENTRY + '        __SynchronizeTables();\n'),
+    ('lock taken for each page', NEXT_ENTRY,
+     NEXT_ENTRY + '        SpinlockReleaseIrq(&g_tableLock);\n        SpinlockAcquireIrq(&g_tableLock);\n'),
+    ('tables not synchronized', INSTALL_END, INSTALL_END.replace('    __SynchronizeTables();\n', '')),
+    ('tables synchronized without the lock', INSTALL_END,
+     INSTALL_END.replace('    __SynchronizeTables();\n', '') + '    __SynchronizeTables();\n'),
+    ('installed pages not counted', NEXT_ENTRY, '        address += ARM64_PAGE_SIZE;\n'),
+    ('reserved pages not counted', RESERVED_COUNT, '        reserved = MIN(reserved, 0);\n' + RESERVED_COUNT),
+    ('pages of a failed batch not counted', RESERVED_COUNT + RESERVE_STOP, RESERVE_STOP + RESERVED_COUNT),
+    ('reservation continued after an error', RESERVED_COUNT + RESERVE_STOP,
+     RESERVED_COUNT + RESERVE_STOP.replace('status != OS_EOK', 'status != OS_EOK && reserved == 0')),
+    ('reservation without a batch limit', BATCH_LIMIT, '        int batch = count - *reservedOut;'),
+    ('batch of one page too many', BATCH_LIMIT, BATCH_LIMIT.replace('ARM64_TABLE_ENTRIES', 'ARM64_TABLE_ENTRIES + 1')),
+    ('batch address not advanced', '        address += (vaddr_t)batch * ARM64_PAGE_SIZE;\n', ''),
+    ('reservation committed', '__EncodeAttributes(flags & ~MAPPING_COMMIT);', '__EncodeAttributes(flags);'),
+    ('occupied slot overwritten',
+     '        if (level != ARM64_TABLE_PAGE_LEVEL || *entry) {\n            status = OS_EEXISTS;',
+     '        if (level != ARM64_TABLE_PAGE_LEVEL) {\n            status = OS_EEXISTS;'),
+    ('occupied slot skipped',
+     '        if (level != ARM64_TABLE_PAGE_LEVEL || *entry) {\n            status = OS_EEXISTS;\n            break;\n        }',
+     '        if (level != ARM64_TABLE_PAGE_LEVEL || *entry) {\n            status = OS_EEXISTS;\n'
+     '            address += ARM64_PAGE_SIZE;\n            continue;\n        }'),
+    ('failed table allocation reported as an occupied slot',
+     '        if (!entry) {\n            status = OS_EOOM;', '        if (!entry) {\n            status = OS_EEXISTS;'),
+    ('first frame used for the whole range', '(physical ? physical[i] : 0)', '(physical ? physical[0] : 0)'),
+]
+
+# The end of the function that commits or updates pages, up to the comment of the
+# function after it.
+COMMIT_END = ('    SpinlockReleaseIrq(&g_tableLock);\n    return status;\n}\n', '\n/**\n * @brief Reads mapping attributes')
+UPDATE_END = (COMMIT_END[0], '\n/**\n * @brief Removes page entries')
+
+# The end of ArchMmuSetVirtualPages.
+SET_INSTALL = '    return __InstallEntries(space, address, physical, count, attributes, updatedOut);\n'
 
 
 def sync_after(end, sync):
@@ -152,12 +192,21 @@ def sync_after(end, sync):
     return ''.join(end), end[0].replace('    return status;', sync + '    return status;') + end[1]
 
 
+# Breakage of a reservation that needs two changes.
+batch_mutations = [
+    ('reserved pages of the last batch only',
+     [('    *reservedOut = 0;\n', '    int total = 0;\n    *reservedOut = 0;\n'),
+      (RESERVED_COUNT + RESERVE_STOP, '        total += reserved;\n        *reservedOut = reserved;\n' +
+       RESERVE_STOP.replace('status != OS_EOK', 'status != OS_EOK || total >= count'))]),
+]
+
 # Breakage that needs two changes: the sync moves behind the entries.
 order_mutations = [
     ('new pages mapped before their sync',
      [('if ((attributes & TABLE_VALID) && __IsUserCode(attributes) && count > 0) {', 'if (0) {'),
-      sync_after(SET_END, '    if (__IsUserCode(attributes)) {\n        __SyncCodeInFrame(physical[0], ARM64_PAGE_SIZE);\n'
-                          '        Arm64CodeSyncFinish();\n    }\n')]),
+      (SET_INSTALL, SET_INSTALL.replace('return', 'oserr_t status =') +
+       '    if (__IsUserCode(attributes)) {\n        __SyncCodeInFrame(physical[0], ARM64_PAGE_SIZE);\n'
+       '        Arm64CodeSyncFinish();\n    }\n    return status;\n')]),
     ('reserved pages committed before their sync',
      [('    __SyncReservedCode(space, address, physical, count);\n\n', ''),
       sync_after(COMMIT_END, '    __SyncCodeInFrame(physical[0], ARM64_PAGE_SIZE);\n    Arm64CodeSyncFinish();\n')]),
@@ -209,8 +258,8 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
             print('Rejected boot memory mutation:', name, flush=True)
 
         original = memory.read_text()
-        code_mutations = [(name, [(old, new)]) for name, old, new in table_mutations] + order_mutations
-        for name, replacements in code_mutations:
+        single_mutations = [(name, [(old, new)]) for name, old, new in table_mutations + range_mutations]
+        for name, replacements in single_mutations + batch_mutations + order_mutations:
             mutated = original
             for old, new in replacements:
                 assert mutated.count(old) == 1, name
@@ -219,5 +268,6 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
             mutant.write_text(mutated)
             result = run_tables(mutant, source, temporary / 'mutant', ['-w'])
             assert result.returncode != 0 and b'failed at' in result.stdout, name
-            print('Rejected code sync mutation:', name, flush=True)
-        print(f'Rejected {len(mutations)} boot memory and {len(code_mutations)} code sync mutations')
+            print('Rejected page table mutation:', name, flush=True)
+        print(f'Rejected {len(mutations)} boot memory, {len(table_mutations) + len(order_mutations)} code sync '
+              f'and {len(range_mutations) + len(batch_mutations)} page range mutations')

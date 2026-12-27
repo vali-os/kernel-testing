@@ -550,6 +550,116 @@ MUTATIONS = {
         'new': '',
         'fails': ['display-console'],
     },
+    # update_rows, and the backend kind of the display that needs it.
+    'rows-from-the-control-session': {
+        'file': 'console.c',
+        'old': '    if (session->Access != DisplaySessionConsole) {\n        return OS_EPERMISSIONS;\n    }\n',
+        'new': '',
+        'fails': ['display-console'],
+    },
+    'rows-of-a-list-not-taken': {
+        'file': 'console.c',
+        'old': 'output->Lists[0].State == DisplayListActive &&\n           output->Lists[0].Image == image;',
+        'new': 'output->Lists[0].Image == image;',
+        'fails': ['display-console'],
+    },
+    'rows-of-any-image': {
+        'file': 'console.c',
+        'old': ' &&\n           output->Lists[0].Image == image;',
+        'new': ' &&\n           (output->Lists[0].Image == image || true);',
+        'fails': ['display-console'],
+    },
+    'rows-of-the-newest-list': {
+        'file': 'console.c',
+        'old': 'output->Lists[0].Image == image;',
+        'new': 'output->Lists[output->ListCount - 1].Image == image;',
+        'fails': ['display-console'],
+    },
+    'rows-none': {
+        'file': 'console.c',
+        'old': 'if (rowCount == 0 || rowCount > image->Description.Height ||',
+        'new': 'if (rowCount > image->Description.Height ||',
+        'fails': ['display-console'],
+    },
+    'rows-more-than-the-image': {
+        'file': 'console.c',
+        'old': 'if (rowCount == 0 || rowCount > image->Description.Height ||',
+        'new': 'if (rowCount == 0 ||',
+        'fails': ['display-console'],
+    },
+    'rows-past-the-end': {
+        'file': 'console.c',
+        'old': 'firstRow > image->Description.Height - rowCount) {',
+        'new': 'firstRow >= image->Description.Height) {',
+        'fails': ['display-console'],
+    },
+    'rows-last-one-refused': {
+        'file': 'console.c',
+        'old': 'firstRow > image->Description.Height - rowCount) {',
+        'new': 'firstRow >= image->Description.Height - rowCount) {',
+        'fails': ['display-console'],
+    },
+    'rows-on-the-first-output-only': {
+        'file': 'console.c',
+        'old': '            shownOn++;\n',
+        'new': '            shownOn++;\n            break;\n',
+        'fails': ['display-console'],
+    },
+    'rows-dropped-without-the-bit-as-an-error': {
+        'file': 'console.c',
+        'old': '    if (ops->UpdateRows == NULL) {\n        return OS_EOK;',
+        'new': '    if (ops->UpdateRows == NULL) {\n        return OS_ENOTSUPPORTED;',
+        'fails': ['display-console'],
+    },
+    'rows-bit-never-set': {
+        'file': 'service.c',
+        'old': '    if (backend->Ops->UpdateRows != NULL) {',
+        'new': '    if (false) {',
+        'fails': ['display-console'],
+    },
+    'rows-bit-always-set': {
+        'file': 'service.c',
+        'old': '    if (backend->Ops->UpdateRows != NULL) {',
+        'new': '    if (true) {',
+        'fails': ['display-console', 'display-sessions', 'display-renders'],
+    },
+    'rows-every-refusal-logged': {
+        'file': 'requests.c',
+        'old': '    WARNING_ONCE(display_update_rows, ',
+        'new': '    WARNING(',
+        'fails': ['display-console'],
+    },
+    'rows-refusal-not-logged': {
+        'file': 'requests.c',
+        'old': '        __LogRefusedRows(status);\n',
+        'new': '        (void)__LogRefusedRows;\n',
+        'fails': ['display-console'],
+    },
+    'rows-late-call-warned': {
+        'file': 'requests.c',
+        'old': '    if (status == OS_ENOENT || status == OS_EBUSY) {',
+        'new': '    if (false) {',
+        'fails': ['display-console'],
+    },
+    'rows-lock-kept': {
+        'file': 'requests.c',
+        'old': ('&session, &image, firstRow, rowCount);\n'
+                '        DisplayRequestEnd(&request);\n'),
+        'new': '&session, &image, firstRow, rowCount);\n',
+        'fails': ['display-console'],
+    },
+    'firmware-kind-refused': {
+        'file': 'service.c',
+        'old': 'info->Backend > DisplayBackendFirmware) {',
+        'new': 'info->Backend > DisplayBackendBcm2712) {',
+        'fails': ['display-sessions'],
+    },
+    'unknown-kind-accepted': {
+        'file': 'service.c',
+        'old': 'info->Backend > DisplayBackendFirmware) {',
+        'new': 'info->Backend > DisplayBackendFirmware + 1) {',
+        'fails': ['display-sessions'],
+    },
     'console-forgotten-behind-client': {
         'file': 'state.c',
         'old': '    output->ListCount++;\n    DisplayConsoleOffScreen(output);\n',
@@ -740,8 +850,27 @@ MUTATIONS = {
     },
     'request-after-detach-served': {
         'file': 'protocol.c',
-        'old': '    if (g_binding.Server == NULL || g_binding.Server != message->server) {',
-        'new': '    if (false && g_binding.Server != message->server) {',
+        'old': '    if (g_binding.Server == NULL) {\n        return OS_ENOENT;\n    }\n    if (g_binding.Server != message->server) {',
+        'new': '    if (false) {',
+        'fails': ['display-sessions'],
+    },
+    'detach-unregisters-the-contract': {
+        'file': 'protocol.c',
+        'old': '    memset(&g_binding, 0, sizeof(g_binding));\n',
+        'new': ('    gracht_server_unregister_protocol(server, &ctt_display_server_protocol);\n'
+                '    memset(&g_binding, 0, sizeof(g_binding));\n'),
+        'fails': ['display-sessions'],
+    },
+    'rows-after-detach-logged': {
+        'file': 'protocol.c',
+        'old': '    if (lock == NULL) {\n        return OS_ENOENT;\n    }\n',
+        'new': '    if (lock == NULL) {\n        return OS_EPERMISSIONS;\n    }\n',
+        'fails': ['display-sessions'],
+    },
+    'attach-after-detach-refused': {
+        'file': 'protocol.c',
+        'old': 'if (result != 0 && errno != EEXIST) {',
+        'new': 'if (result != 0) {',
         'fails': ['display-sessions'],
     },
     'attach-without-lock': {
@@ -1146,8 +1275,96 @@ MUTATIONS = {
     'mesa-render-wait-unchecked': {
         'source': 'vali',
         'file': 'vali_display.c',
-        'old': 'if ((info.Features & VALI_DISPLAY_FEATURE_RENDER_WAIT) == 0) {',
-        'new': 'if (false) {',
+        'old': 'return (display->features & VALI_DISPLAY_FEATURE_RENDER_WAIT) != 0;',
+        'new': 'return display != NULL;',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-render-wait-of-another-bit': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': 'return (display->features & VALI_DISPLAY_FEATURE_RENDER_WAIT) != 0;',
+        'new': 'return display->features != 0;',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-render-wait-never-seen': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   display->features = info.Features;\n',
+        'new': '',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-device-of-the-log-wrong': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   return display->device_id;\n}',
+        'new': '   return display->device_id + 1;\n}',
+        'fails': ['display-mesa-client'],
+    },
+    # The plain present, for a client that draws with the CPU.
+    'mesa-plain-present-waits-on-rendering': {
+        'source': 'vali',
+        'file': 'vali_display_service.c',
+        'old': ('   return ctt_display_present(client, context, &args->session,\n'
+                '                              VALI_DISPLAY_OUTPUT, args->image,\n'
+                '                              args->request_id);'),
+        'new': ('   return ctt_display_present_rendered(client, context, &args->session,\n'
+                '                                       VALI_DISPLAY_OUTPUT, args->image,\n'
+                '                                       args->request_id, 0);'),
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-sent-once': {
+        'source': 'vali',
+        'file': 'vali_display_service.c',
+        'old': '   "present", VALI_DISPLAY_REPEAT,',
+        'new': '   "present", VALI_DISPLAY_SEND_ONCE,',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-answer-lost': {
+        'source': 'vali',
+        'file': 'vali_display_service.c',
+        'old': ('   status = vali_display_call_run(display, &vali_display_plain_present_call,\n'
+                '                                  &args, deadline, &attempts);\n'
+                '   if (status != OS_EOK)\n      return status;\n'
+                '   *answer = args.status;\n'),
+        'new': ('   status = vali_display_call_run(display, &vali_display_plain_present_call,\n'
+                '                                  &args, deadline, &attempts);\n'
+                '   if (status != OS_EOK)\n      return status;\n'
+                '   (void)answer;\n'),
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-id-after-refusal': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   if (status != OS_EOK || answer == OS_EOK)\n      display->next_request_id++;',
+        'new': '   (void)status;\n   (void)answer;\n   display->next_request_id++;',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-id-reused': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   if (status != OS_EOK || answer == OS_EOK)\n      display->next_request_id++;',
+        'new': '   if (status == OS_EOK && answer == OS_EOK)\n      display->next_request_id++;',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-id-kept': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   if (status != OS_EOK || answer == OS_EOK)\n      display->next_request_id++;',
+        'new': '   (void)answer;\n   if (status != OS_EOK)\n      display->next_request_id++;',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-image-unchecked': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '   image = vali_display_image_find(display, number, "present");\n   if (image == NULL)\n',
+        'new': '   image = &display->images[number == 0 ? 0 : number - 1];\n   if (image == NULL)\n',
+        'fails': ['display-mesa-client'],
+    },
+    'mesa-plain-present-refusal-not-logged': {
+        'source': 'vali',
+        'file': 'vali_display.c',
+        'old': '      mesa_loge("vali-display: present %llu of image %u answered status %u",',
+        'new': '      mesa_logd("vali-display: present %llu of image %u answered status %u",',
         'fails': ['display-mesa-client'],
     },
     'mesa-handle-not-imported': {
@@ -1212,15 +1429,19 @@ MUTATIONS = {
     'mesa-request-id-reused': {
         'source': 'vali',
         'file': 'vali_display.c',
-        'old': '      /* The service may have taken the present: the ID is never used again. */\n      display->next_request_id++;',
-        'new': '      /* The service may have taken the present: the ID is never used again. */',
+        'old': ('                                                  deadline, &answer);\n'
+                '   vali_display_end_request_id(display, status, answer);'),
+        'new': ('                                                  deadline, &answer);\n'
+                '   if (status == OS_EOK)\n      vali_display_end_request_id(display, status, answer);'),
         'fails': ['display-mesa-client'],
     },
     'mesa-request-id-kept': {
         'source': 'vali',
         'file': 'vali_display.c',
-        'old': '      return answer;\n   }\n   display->next_request_id++;\n   return OS_EOK;',
-        'new': '      return answer;\n   }\n   return OS_EOK;',
+        'old': ('                                                  deadline, &answer);\n'
+                '   vali_display_end_request_id(display, status, answer);'),
+        'new': ('                                                  deadline, &answer);\n'
+                '   if (status != OS_EOK)\n      vali_display_end_request_id(display, status, answer);'),
         'fails': ['display-mesa-client'],
     },
     'mesa-attach-no-wait': {

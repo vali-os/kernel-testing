@@ -15,7 +15,7 @@ __TestAccessBeginCpu(
         0,
         access->Length,
         SHMAccessHolderCpu,
-        write,
+        write ? SHMAccessModeWrite : SHMAccessModeRead,
         wait
     );
     if (status == OS_EOK) {

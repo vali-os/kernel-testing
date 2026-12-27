@@ -1,5 +1,6 @@
 /** Boot-only IPC acceptance workload. Runs inside netd; the fake lives in a
- * separate service. Assertions observe callbacks and snapshots of the existing
+ * separate service. The stack worker makes the registry calls (registry_worker.h).
+ * Assertions observe callbacks and snapshots of the existing
  * adapter executor, never bypassing the generated client or pool manager.
  */
 #include "fake.h"
@@ -64,9 +65,9 @@ static int ReleaseHeld(void)
 {
     unsigned read = atomic_load(&g_heldRead);
     while (read != atomic_load(&g_heldWrite)) {
-        oserr_t status = NetworkAdapterRegistryRxRelease(NETADAPTER_FAKE_DEVICE, 0,
-                                                         g_held[read % NETADAPTER_TEST_FRAMES].Instance,
-                                                         &g_held[read % NETADAPTER_TEST_FRAMES].Packet);
+        oserr_t status = NetTestRegistryRxRelease(NETADAPTER_FAKE_DEVICE, 0,
+                                                  g_held[read % NETADAPTER_TEST_FRAMES].Instance,
+                                                  &g_held[read % NETADAPTER_TEST_FRAMES].Packet);
         CHECK(status == OS_EOK);
         atomic_store(&g_heldRead, ++read);
     }
@@ -88,7 +89,7 @@ static int WaitState(enum NetAdapterState state, uint64_t run)
     NetAdapterSnapshot_t snapshot;
     for (unsigned i = 0; i < 3000; ++i) {
         CHECK(!atomic_load(&g_failed));
-        CHECK(NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
+        CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
         CHECK(snapshot.State != NET_ADAPTER_FAILED && snapshot.State != NET_ADAPTER_QUARANTINED);
         if (snapshot.State == state && snapshot.Run == run) return 0;
         Pause();
@@ -100,7 +101,7 @@ static int WaitState(enum NetAdapterState state, uint64_t run)
 static uint64_t Instance(void)
 {
     NetAdapterSnapshot_t snapshot;
-    CHECK(NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
+    CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
     return snapshot.InstanceId;
 }
 static int Traffic(unsigned base)
@@ -139,25 +140,25 @@ static int Exercise(void)
     }
     CHECK(driver != UUID_INVALID);
     NetworkAdapterRegistryHooks_t hooks = { .ReceivePacket = ReceivePacket, .Transmitted = Transmitted };
-    NetworkAdapterRegistrySetHooks(&hooks);
-    CHECK(NetworkAdapterRegistryTestAttach(NETADAPTER_FAKE_DEVICE, driver) == OS_EOK);
+    CHECK(NetTestRegistrySetHooks(&hooks) == OS_EOK);
+    CHECK(NetTestRegistryTestAttach(NETADAPTER_FAKE_DEVICE, driver) == OS_EOK);
     for (unsigned run = 1; run <= 2; ++run) {
         if (WaitState(NET_ADAPTER_RUNNING, run) || Traffic((run - 1) * NETADAPTER_TEST_FRAMES)) return -1;
-        CHECK(NetworkAdapterRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, false) == OS_EOK);
+        CHECK(NetTestRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, false) == OS_EOK);
         if (WaitState(NET_ADAPTER_STOPPED, run)) return -1;
         NetAdapterSnapshot_t snapshot;
-        CHECK(NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
+        CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
         CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.Buffers.RxOutstanding && !snapshot.PendingBatches);
         // Counters are asynchronously refreshed. Wait for them before asserting
         // that replay did not execute any frame twice in the remote process.
         for (unsigned i = 0; i < 3000 && snapshot.Counters.tx_packets < run * NETADAPTER_TEST_FRAMES; ++i) {
-            Pause(); CHECK(NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
+            Pause(); CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
         }
         CHECK(snapshot.Counters.tx_packets == run * NETADAPTER_TEST_FRAMES && snapshot.Counters.rx_packets == snapshot.Counters.tx_packets);
         CHECK(snapshot.Counters.tx_bytes == run * NETADAPTER_TEST_FRAMES * NETADAPTER_TEST_FRAME_BYTES &&
             snapshot.Counters.rx_bytes == snapshot.Counters.tx_bytes && !snapshot.Counters.rx_no_buffer);
         NOTICE("NETADAPTER IPC PASS run %u: payloads, exactly-once execution, stop and retirement", run);
-        if (run == 1) CHECK(NetworkAdapterRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, true) == OS_EOK);
+        if (run == 1) CHECK(NetTestRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, true) == OS_EOK);
     }
     return 0;
 }
@@ -168,11 +169,11 @@ static int Run(void* unused)
     int result = Exercise();
     // Every exit after attachment requests a safe close. Failure does not grant
     // permission to free an uncertain session; the core may quarantine it.
-    if (NetworkAdapterRegistryClose(NETADAPTER_FAKE_DEVICE, 0) == OS_EOK) {
+    if (NetTestRegistryClose(NETADAPTER_FAKE_DEVICE, 0) == OS_EOK) {
         NetAdapterSnapshot_t snapshot;
         bool closed = false;
         for (unsigned i = 0; i < 3000; ++i) {
-            oserr_t status = NetworkAdapterRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
+            oserr_t status = NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
             // The registry may already have destroyed the closed session, and the
             // port is then reported as missing. A quarantined session stays.
             if (status == OS_ENOENT) { closed = true; break; }

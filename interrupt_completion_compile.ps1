@@ -7,7 +7,8 @@ $root = (Resolve-Path "$PSScriptRoot/..").Path
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $output = (Resolve-Path $OutputDirectory).Path
 $includes = @()
-foreach ($include in @('kernel/include', 'boot/include', 'librt/libc/include',
+foreach ($include in @('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
+    'kernel/interrupts/chain/include', 'kernel/interrupts/core/include', 'boot/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'services/deviced', 'services/deviced/include', 'build/windows/protocols')) {
@@ -26,8 +27,14 @@ foreach ($arch in @('i386', 'x86_64', 'aarch64')) {
     } else {
         $flags += '-D__OSCONFIG_ACPI_SUPPORT'
     }
-    foreach ($source in @('kernel/interrupts/chain.c', 'kernel/interrupts/interrupts.c',
-        'kernel/interrupts/group.c', 'kernel/api/priv.c', 'kernel/api/entry.c',
+    foreach ($source in @('kernel/interrupts/resources/resources.c', 'kernel/interrupts/chain/chain.c',
+        'kernel/interrupts/controller/line.c', 'kernel/interrupts/controller/message.c',
+        'kernel/interrupts/controller/routing.c',
+        'kernel/interrupts/core/table.c', 'kernel/interrupts/core/oneshot.c',
+        'kernel/interrupts/core/lifecycle.c', 'kernel/interrupts/core/dispatch.c',
+        'kernel/interrupts/core/fast_table.c',
+        'kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',
+        'kernel/interrupts/group/reap.c', 'kernel/api/priv.c', 'kernel/api/entry.c',
         'librt/libddk/interrupts/interrupt.c', 'librt/libddk/interrupts/pci.c', 'librt/libddk/interrupts/bus.c',
         'testing/interrupt_contract_compile.c')) {
         $sourceFlags = @()

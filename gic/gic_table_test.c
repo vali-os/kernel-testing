@@ -76,7 +76,7 @@ __CheckClassicRange(void)
     assert(!__HasSlot(45));
 
     assert(__SetLayout(128, 0, 0) == OS_EOK);
-    assert(__HasSlot(0) && __HasSlot(INTERRUPT_LAPIC));
+    assert(__HasSlot(0) && __HasSlot(INTERRUPT_SCHEDULER));
     assert(__HasSlot(16) && __HasSlot(45) && __HasSlot(127));
     assert(!__HasSlot(128) && !__HasSlot(1019));
     __CheckOnlyReported(128, 0, 0);

@@ -26,14 +26,8 @@
 
 #include "display_session.h"
 
-/**
- * @brief Waits for the answer of a call. A call without an answer is dropped, so the IPC
- * client forgets it.
- * @param sent What the send of the call returned.
- * @param name The name of the call, for the log.
- */
-static oserr_t
-__Await(
+oserr_t
+DisplayClientAwait(
     _In_ struct vali_link_message* message,
     _In_ int                       sent,
     _In_ const char*               name)
@@ -77,7 +71,7 @@ __CloseSession(
     int                      result;
 
     result = ctt_display_close(GetGrachtClient(), &msg.base, &session->Reference);
-    status = __Await(&msg, result, "close");
+    status = DisplayClientAwait(&msg, result, "close");
     if (status != OS_EOK) {
         return status;
     }
@@ -119,7 +113,7 @@ DisplayClientOpen(
     int                      result;
 
     result = ctt_display_open(GetGrachtClient(), &msg.base, session->DeviceId, version, flags);
-    status = __Await(&msg, result, "open");
+    status = DisplayClientAwait(&msg, result, "open");
     if (status != OS_EOK) {
         return status;
     }
@@ -150,7 +144,7 @@ DisplayClientGetOutput(
     int                      result;
 
     result = ctt_display_get_output(GetGrachtClient(), &msg.base, &session->Reference, 0U);
-    status = __Await(&msg, result, "get_output");
+    status = DisplayClientAwait(&msg, result, "get_output");
     if (status != OS_EOK) {
         return status;
     }
@@ -170,7 +164,7 @@ DisplayClientGetMode(
     int                      result;
 
     result = ctt_display_get_mode(GetGrachtClient(), &msg.base, &session->Reference, 0U, index);
-    status = __Await(&msg, result, "get_mode");
+    status = DisplayClientAwait(&msg, result, "get_mode");
     if (status != OS_EOK) {
         return status;
     }

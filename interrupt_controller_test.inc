@@ -1,6 +1,80 @@
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
 #include <ddk/interrupts/bus.h>
+// A line controller needs all four operations. The caller's table is copied. A
+// line that no controller has is refused when it is reserved, also when the
+// architecture moved it there. A software interrupt has no controller, its
+// enable, disable and release touch no hardware, and it can't be one-shot.
+static void
+__TestLineControllers(void)
+{
+    struct InterruptLineOperations operations;
+    InterruptDescriptor_t          descriptor = { .Line = 120, .Pin = INTERRUPT_NONE };
+    InterruptControllerResource_t  resource;
+    SystemInterrupt_t*             entry;
+    char                           expected[128];
+    uuid_t                         id = 0xdead;
+    unsigned int                   enables = g_enableCalls;
+    unsigned int                   disables = g_disableCalls;
+
+    CHECK(CreateInterruptController(13, 120, 2, NULL, NULL) == OS_EINVALPARAMS);
+    for (int missing = 0; missing < 4; missing++) {
+        operations = g_testLineOperations;
+        switch (missing) {
+            case 0: operations.SetEnabled = NULL; break;
+            case 1: operations.CheckOneShot = NULL; break;
+            case 2: operations.Mask = NULL; break;
+            default: operations.Unmask = NULL; break;
+        }
+        CHECK(CreateInterruptController(13, 120, 2, &operations, &g_testLineContext) == OS_EINVALPARAMS);
+        CHECK(GetInterruptControllerByLine(120) == NULL);
+    }
+
+    // No controller has line 120. The message names the line.
+    snprintf(expected, sizeof(expected), "no interrupt controller has line 120 (flags 0x%x)", INTERRUPT_KERNEL);
+    __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_ENOTSUPPORTED);
+    CHECK(id == UUID_INVALID && g_matchingDiagnostics == 1);
+    g_captureDiagnostics = 0;
+
+    operations = g_testLineOperations;
+    CHECK(CreateInterruptController(13, 120, 2, &operations, &g_testLineContext) == OS_EOK);
+    memset(&operations, 0, sizeof(operations));
+    g_registryAllocations++;
+
+    // The architecture moves line 121 to line 122, which no controller has, and
+    // line 119 to line 120, which has one.
+    g_resolvedLine = 122;
+    descriptor.Line = 121;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_ENOTSUPPORTED && id == UUID_INVALID);
+    g_resolvedLine = 120;
+    descriptor.Line = 119;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOK && descriptor.Line == 120);
+    entry = InterruptGet(id);
+    CHECK(entry->Routing.Controller == GetInterruptControllerByLine(120) && entry->Routing.Line == 120);
+    InterruptPut(entry);
+    CHECK(InterruptUnregister(id) == OS_EOK);
+    g_resolvedLine = INTERRUPT_NONE;
+
+    // Line 120 has a controller, but a software interrupt never uses it.
+    descriptor.Line = 120;
+    descriptor.ResourceTable.Handler = __CountHandler;
+    id = InterruptRegister(&descriptor, INTERRUPT_KERNEL | INTERRUPT_SOFT);
+    CHECK(id != UUID_INVALID);
+    entry = InterruptGet(id);
+    resource = entry->Routing;
+    InterruptPut(entry);
+    CHECK(resource.Controller == NULL);
+    CHECK(InterruptControllerCheckOneShot(&resource) == OS_ENOTSUPPORTED);
+    CHECK(InterruptSetEnabled(id, 0) == OS_EOK && InterruptSetEnabled(id, 1) == OS_EOK);
+    CHECK(InterruptUnregister(id) == OS_EOK);
+    CHECK(InterruptControllerRelease(&resource, 0) == OS_EOK);
+    CHECK(g_enableCalls == enables && g_disableCalls == disables);
+    __CheckEmpty();
+    puts("Line controllers: four operations needed, lines without a controller refused, software interrupts "
+         "without one passed");
+}
+
 // Exercise real component lookup, syscall copies, descriptor allocation and groups.
 static void
 __TestMixedControllerComponents(void)
@@ -9,28 +83,30 @@ __TestMixedControllerComponents(void)
     SystemInterruptController_t* last;
     SystemInterruptController_t* message;
 
-    CHECK(GetNextInterruptController(NULL)->Type == SystemInterruptControllerMessage);
+    CHECK(g_interruptControllers->Type == SystemInterruptControllerMessage);
     CHECK(GetInterruptControllerByLine(0) == NULL);
-    CHECK(CreateInterruptController(0, -1, 1, 0) == OS_EINVALPARAMS);
-    CHECK(CreateInterruptController(0, 0, 0, 0) == OS_EINVALPARAMS);
-    CHECK(CreateInterruptController(0, INT_MAX, 2, 0) == OS_EINVALPARAMS);
+    CHECK(__CreateLineController(0, -1, 1) == OS_EINVALPARAMS);
+    CHECK(__CreateLineController(0, 0, 0) == OS_EINVALPARAMS);
+    CHECK(__CreateLineController(0, INT_MAX, 2) == OS_EINVALPARAMS);
     g_failAllocation = 1;
-    CHECK(CreateInterruptController(0, 32, 16, 0) == OS_EOOM);
+    CHECK(__CreateLineController(0, 32, 16) == OS_EOOM);
     g_failAllocation = 0;
-    CHECK(CreateInterruptController(g_testMessageDomain, 32, 16, 0x1000) == OS_EOK);
-    CHECK(CreateInterruptController(12, INT_MAX, 1, 0x2000) == OS_EOK);
+    CHECK(__CreateLineController(g_testMessageDomain, 32, 16) == OS_EOK);
+    CHECK(__CreateLineController(12, INT_MAX, 1) == OS_EOK);
     g_registryAllocations += 2;
     first = GetInterruptControllerByLine(32);
-    last = GetNextInterruptController(first);
+    last = first->Link;
+    // The list keeps the order in which the controllers were created.
+    CHECK(g_interruptControllers->Link == first);
     CHECK(first->Id == g_testMessageDomain && last->Id == 12);
-    CHECK(GetNextInterruptController(last) == NULL);
+    CHECK(last->Link == NULL);
     CHECK(GetInterruptControllerByLine(32) == first && GetInterruptControllerByLine(47) == first);
     CHECK(GetInterruptControllerByLine(48) == NULL && GetInterruptControllerByLine(INT_MAX) == last);
-    CHECK(GetPinOffsetByLine(47) == 15 && GetPinOffsetByLine(INTERRUPT_NONE) == INTERRUPT_NONE);
+    CHECK(GetInterruptControllerByLine(INTERRUPT_NONE) == NULL);
     CHECK(InterruptMessageControllerLookup(g_testMessageDomain, 0, &message) == OS_EOK);
     CHECK(message != first && message->Type == SystemInterruptControllerMessage);
     __CheckEmpty();
-    puts("Mixed controllers: line iteration and lookup remain separate from message domain IDs passed");
+    puts("Mixed controllers: creation order and line lookup remain separate from message domain IDs passed");
 }
 
 static void
@@ -108,7 +184,7 @@ __TestControllerBoundary(void)
     CHECK(ScInterruptAllocate(&request, &first) == OS_ENOENT);
     request.ControllerID = 0;
     CHECK(InterruptGroupCreate(&request, 1, &first) == OS_EOK);
-    CHECK(InterruptGroupRelease(first.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, first.Handle) == OS_EOK);
     g_messageVectors = 0;
     __CheckEmpty();
     puts("Message domains: privilege, copy faults, read-only resolution, caller-independent IDs and shared x86 pool passed");
@@ -123,6 +199,8 @@ struct __TestMessageController {
     unsigned int Retirements;
     unsigned int ActiveReleases;
     int FailRelease;
+    // The token of one message whose release fails, or 0.
+    uintptr_t FailReleaseOf;
 };
 
 static uint32_t
@@ -161,7 +239,7 @@ __TestControllerEnable(
     _In_ int                                  enable)
 {
     (void)context;
-    return InterruptConfigure(resource, enable);
+    return __TestConfigure(resource, enable);
 }
 
 static oserr_t
@@ -173,7 +251,7 @@ __TestControllerRelease(
     struct __TestMessageController* controller = context;
 
     CHECK(resource->Token != 0 && controller->Resources != 0);
-    if (controller->FailRelease) {
+    if (controller->FailRelease || resource->Token == controller->FailReleaseOf) {
         return OS_EUNKNOWN;
     }
     controller->Resources--;
@@ -201,7 +279,7 @@ __SelfReleaseMessageHandler(
     (void)table;
     CHECK(InterruptGetActiveStatus());
     CHECK(InterruptUnregister(self->Id) == OS_EOK);
-    CHECK(InterruptReserveMessage(self->Domain, 0, INTERRUPT_KERNEL, &rejected, &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(self->Domain, 0, INTERRUPT_KERNEL, &rejected, &message) == OS_EBUSY);
     return IRQSTATUS_HANDLED;
 }
 
@@ -287,11 +365,11 @@ __TestControllerBackends(void)
     CHECK(left.Resources == 0 && right.Resources == 0);
 
     // An occupied core slot rolls back only the new backend allocation.
-    CHECK(InterruptReserveMessage(leftDomain, 0, INTERRUPT_KERNEL, &reservation, &coreMessage) == OS_EOK);
+    CHECK(__ReserveTestMessage(leftDomain, 0, INTERRUPT_KERNEL, &reservation, &coreMessage) == OS_EOK);
     releases = left.Releases;
-    CHECK(InterruptReserveMessage(leftDomain, 0, INTERRUPT_KERNEL, &rejected, &coreMessage) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(leftDomain, 0, INTERRUPT_KERNEL, &rejected, &coreMessage) == OS_EBUSY);
     CHECK(rejected == UUID_INVALID && left.Resources == 1 && left.Releases == releases + 1);
-    CHECK(InterruptBind(reservation, &resources) == OS_EOK);
+    CHECK(InterruptBind(reservation, &resources, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(reservation, 1) == OS_EOK);
     CHECK(InterruptRelease(reservation, 1) == OS_EINVALPARAMS);
     CHECK(InterruptSetEnabled(reservation, 0) == OS_EOK);
@@ -305,28 +383,28 @@ __TestControllerBackends(void)
     CHECK(InterruptRelease(reservation, 1) == OS_EOK);
     CHECK(left.Resources == 0 && left.Retirements == 1);
     entry = InterruptGet(reservation);
-    CHECK(entry != NULL && entry->ControllerReleased);
+    CHECK(entry != NULL && entry->SlotState == InterruptControllerSlotReleased);
     CHECK(entry->GroupEnabled == &g_retiredGroupEnabled);
     InterruptPut(entry);
-    CHECK(InterruptBind(reservation, &resources) == OS_EBUSY);
+    CHECK(InterruptBind(reservation, &resources, NULL) == OS_EBUSY);
     CHECK(InterruptSetEnabled(reservation, 1) == OS_EINVALPARAMS);
-    CHECK(InterruptReserveMessage(leftDomain, 0, INTERRUPT_KERNEL, &rejected, &coreMessage) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(leftDomain, 0, INTERRUPT_KERNEL, &rejected, &coreMessage) == OS_EBUSY);
     releases = left.Releases;
     // Harness shutdown removes the tombstone without releasing the backend twice.
     CHECK(InterruptUnregister(reservation) == OS_EOK);
     CHECK(left.Releases == releases && left.Resources == 0);
 
-    CHECK(InterruptReserveMessage(leftDomain, 0, INTERRUPT_KERNEL, &self.Id, &coreMessage) == OS_EOK);
+    CHECK(__ReserveTestMessage(leftDomain, 0, INTERRUPT_KERNEL, &self.Id, &coreMessage) == OS_EOK);
     self.Domain = leftDomain;
     entry = InterruptGet(self.Id);
     entry->Context = &self;
     InterruptPut(entry);
     resources.Handler = __SelfReleaseMessageHandler;
-    CHECK(InterruptBind(self.Id, &resources) == OS_EOK);
+    CHECK(InterruptBind(self.Id, &resources, NULL) == OS_EOK);
     CHECK(InterruptSetEnabled(self.Id, 1) == OS_EOK);
     InterruptHandle(NULL, LOWORD(self.Id));
     CHECK(left.ActiveReleases == 2 && left.Resources == 0);
-    CHECK(InterruptReserveMessage(leftDomain, 0, INTERRUPT_KERNEL, &reservation, &coreMessage) == OS_EOK);
+    CHECK(__ReserveTestMessage(leftDomain, 0, INTERRUPT_KERNEL, &reservation, &coreMessage) == OS_EOK);
     CHECK(InterruptUnregister(reservation) == OS_EOK);
     CHECK(DeviceInterruptMessageControllerResolve(&query, &sentinel) == OS_EOK && sentinel == rightDomain);
     __CheckEmpty();
@@ -360,10 +438,10 @@ __CreateLateWritesGroup(
     CHECK(InterruptGroupCreate(&request, kernelHandlers, &result) == OS_EOK && result.Count == 2);
     for (i = 0; i < 2; i++) {
         indices[i] = LOWORD(g_groups->Vectors[i].Id);
-        CHECK(InterruptGroupBind(result.Handle, i, &resources) == OS_EOK);
+        CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, i, &resources) == OS_EOK);
     }
     if (enable) {
-        CHECK(InterruptGroupSetEnabled(result.Handle, 1) == OS_EOK);
+        CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
         calls = g_handlerCalls;
         for (i = 0; i < 2; i++) {
             InterruptHandle(NULL, indices[i]);
@@ -513,10 +591,10 @@ __TestLateWrites(void)
     // plainly on both controllers.
     retirements = arrive.Retirements + dropped.Retirements;
     handle = __CreateLateWritesGroup(arriveId, 1, 1, indices);
-    CHECK(InterruptGroupRelease(handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, handle) == OS_EOK);
     __CheckLateWritesFree(indices);
     handle = __CreateLateWritesGroup(droppedId, 1, 1, indices);
-    CHECK(InterruptGroupRelease(handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, handle) == OS_EOK);
     __CheckLateWritesFree(indices);
     handle = __CreateLateWritesGroup(arriveId, 0, 0, indices);
     CHECK(ScInterruptRelease(handle) == OS_EOK);
@@ -529,6 +607,56 @@ __TestLateWrites(void)
     g_identityClone = 0;
     __CheckEmpty();
     puts("Late writes: Arrive keeps enabled user slots, Dropped gives them out again, unknown values refused passed");
+}
+
+// A group that can't be created gives its reservations back. When the controller
+// refuses one of them, the log names the reservation, which stays, and the other
+// one is still released. The group is freed, so the one that stays must not point
+// at its enable flag.
+static void
+__TestDiscardFailure(void)
+{
+    static struct __TestMessageController function = { .Base = 236, .FailReleaseOf = 1 };
+    const InterruptMessageControllerIdentity_t identity = {
+        .Version = 1, .Kind = InterruptMessageControllerKindDeviceTree, .FirmwareNode = 1236
+    };
+    const struct InterruptMessageBackend backend = {
+        .Operations = { __TestControllerCapacity, __TestControllerReserve,
+                        __TestControllerEnable, __TestControllerRelease },
+        .Context = &function
+    };
+    InterruptGroupRequest_t request = { .Minimum = 2, .Optimal = 2, .Kind = InterruptSourceMessage };
+    InterruptGroupResult_t  result = { 0 };
+    SystemInterrupt_t*      kept;
+    char                    expected[128];
+    uint32_t                generation = g_groupGeneration;
+    uuid_t                  id;
+
+    CHECK(CreateInterruptMessageController(&identity, &backend, &request.ControllerID) == OS_EOK);
+    g_registryAllocations++;
+
+    // Both messages are reserved, and then no group handle is left.
+    g_groupGeneration = UINT32_MAX >> 16U;
+    __CaptureDiagnostics("__DiscardReservedGroup: InterruptRelease id", OSSYSLOGLEVEL_ERROR);
+    CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOOM);
+    g_captureDiagnostics = 0;
+    g_groupGeneration = generation;
+    CHECK(g_matchingDiagnostics == 1 && function.Releases == 1 && function.Resources == 1);
+
+    kept = atomic_load(&__TableEntry(236)->Descriptor);
+    CHECK(kept != NULL && !atomic_load(&kept->Enabled));
+    CHECK(kept->GroupEnabled == NULL);
+    CHECK(atomic_load(&__TableEntry(237)->Descriptor) == NULL);
+    id = kept->Id;
+    snprintf(expected, sizeof(expected), "__DiscardReservedGroup: InterruptRelease id %u failed, it stays reserved: %u",
+             id, OS_EUNKNOWN);
+    CHECK(strstr(g_lastMatch, expected) != NULL);
+
+    // Only the test can release it now.
+    function.FailReleaseOf = 0;
+    CHECK(InterruptRelease(id, 0) == OS_EOK && function.Resources == 0);
+    __CheckEmpty();
+    puts("Discarded group: a failed release is logged, stays reserved and does not stop the others passed");
 }
 
 // Create a PciFunction controller for segment and requesterId on the test
@@ -553,15 +681,15 @@ __RegisterPciFunctionController(
     return CreateInterruptMessageController(&identity, &backend, idOut);
 }
 
-/** @brief How the model of the architecture hook answers. */
+/** @brief How the model of a registered CreateController answers. */
 enum __TestPciHookAnswer {
-    // Answer g_pciHookStatus and create nothing, as x86 does with
-    // OS_ENOTSUPPORTED.
+    // Answer g_pciHookStatus and create nothing, as generic AArch64 does with
+    // OS_ENOTSUPPORTED for a function without an ITS.
     TestPciHookFail,
     // Create the controller and answer its ID, as generic AArch64 does.
     TestPciHookCreate,
     // Create the controller as another caller would, then answer OS_EEXISTS,
-    // as the hook does for the caller that comes second.
+    // as the platform does for the caller that comes second.
     TestPciHookRace
 };
 
@@ -573,12 +701,12 @@ static uint16_t                        g_pciHookRequesterId;
 static uuid_t                          g_pciHookOtherId;
 static struct __TestMessageController  g_pciHookBackend = { .Base = 250 };
 
-// Model of ArchInterruptCreatePciMessageController. The production versions
-// live in kernel/arch. The hook allocates and takes a mutex, so the interrupt
-// core must call it without its controller lock. A held lock would also
-// deadlock the registration below.
-oserr_t
-ArchInterruptCreatePciMessageController(
+// Model of CreateController in InterruptPciMessageOperations. The production
+// version is in kernel/arch/aarch64/interrupts/gic/its/pci.c. It allocates and
+// takes a mutex, so the interrupt core must call it without its controller
+// lock. A held lock would also deadlock the registration below.
+static oserr_t
+__TestPciHookCreateController(
     _In_  uint32_t segment,
     _In_  uint16_t requesterId,
     _Out_ uuid_t*  idOut)
@@ -599,6 +727,99 @@ ArchInterruptCreatePciMessageController(
         default:
             return g_pciHookStatus;
     }
+}
+
+// Model of GetDoorbellPage in InterruptPciMessageOperations. The page names the
+// function, so a call for another function shows.
+static oserr_t
+__TestPciHookGetDoorbellPage(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _Out_ uint64_t* doorbellPageOut)
+{
+    CHECK(g_spinlocksHeld == 0);
+    if (g_pciHookStatus != OS_EOK) {
+        return g_pciHookStatus;
+    }
+    *doorbellPageOut = ((uint64_t)segment << 32) | ((uint64_t)requesterId << 12);
+    return OS_EOK;
+}
+
+// The calls that a second registration tries to bring in. They must never run.
+static oserr_t
+__TestPciOtherCreateController(
+    _In_  uint32_t segment,
+    _In_  uint16_t requesterId,
+    _Out_ uuid_t*  idOut)
+{
+    CHECK(0);
+    return OS_EUNKNOWN;
+}
+
+static oserr_t
+__TestPciOtherGetDoorbellPage(
+    _In_  uint32_t  segment,
+    _In_  uint16_t  requesterId,
+    _Out_ uint64_t* doorbellPageOut)
+{
+    CHECK(0);
+    return OS_EUNKNOWN;
+}
+
+// A platform registers its calls for PCI functions once. Until then no function
+// has a controller or a doorbell of its own, as on x86 and the Raspberry Pi. A
+// table with a missing call is refused and registers nothing, and a second
+// table is refused and changes nothing. Leaves the model registered for
+// __TestPciFunctionHook.
+static void
+__TestPciFunctionRegistration(void)
+{
+    const InterruptMessageControllerIdentity_t query = {
+        .Version = 1, .Kind = InterruptMessageControllerKindPciFunction, .FirmwareNode = 4, .RequesterId = 0x0310
+    };
+    const struct InterruptPciMessageOperations noCreate = { .GetDoorbellPage = __TestPciHookGetDoorbellPage };
+    const struct InterruptPciMessageOperations noDoorbell = { .CreateController = __TestPciHookCreateController };
+    const struct InterruptPciMessageOperations other = {
+        .CreateController = __TestPciOtherCreateController, .GetDoorbellPage = __TestPciOtherGetDoorbellPage
+    };
+    struct InterruptPciMessageOperations operations = {
+        .CreateController = __TestPciHookCreateController, .GetDoorbellPage = __TestPciHookGetDoorbellPage
+    };
+    uint64_t     page = 0xdead;
+    uuid_t       id = 0xdead;
+    unsigned int calls = g_pciHookCalls;
+
+    // Nothing is registered, also after each refused table.
+    CHECK(InterruptMessageControllerResolve(&query, &id) == OS_ENOTSUPPORTED);
+    CHECK(InterruptPciMessageGetDoorbellPage(4, 0x0310, &page) == OS_ENOTSUPPORTED);
+    CHECK(InterruptPciMessageRegisterOperations(NULL) == OS_EINVALPARAMS);
+    CHECK(InterruptPciMessageRegisterOperations(&noCreate) == OS_EINVALPARAMS);
+    CHECK(InterruptPciMessageRegisterOperations(&noDoorbell) == OS_EINVALPARAMS);
+    CHECK(InterruptMessageControllerResolve(&query, &id) == OS_ENOTSUPPORTED);
+    CHECK(InterruptPciMessageGetDoorbellPage(4, 0x0310, &page) == OS_ENOTSUPPORTED);
+    CHECK(id == 0xdead && page == 0xdead && g_pciHookCalls == calls);
+
+    // The table is copied, so the caller's one may go away.
+    CHECK(InterruptPciMessageRegisterOperations(&operations) == OS_EOK);
+    memset(&operations, 0, sizeof(operations));
+
+    // The answers of the platform are passed on.
+    g_pciHookAnswer = TestPciHookFail;
+    g_pciHookStatus = OS_EDEVFAULT;
+    CHECK(InterruptMessageControllerResolve(&query, &id) == OS_EDEVFAULT);
+    CHECK(InterruptPciMessageGetDoorbellPage(4, 0x0310, &page) == OS_EDEVFAULT);
+    CHECK(id == 0xdead && page == 0xdead && g_pciHookCalls == ++calls);
+    g_pciHookStatus = OS_EOK;
+    CHECK(InterruptPciMessageGetDoorbellPage(4, 0x0310, &page) == OS_EOK && page == 0x400310000ULL);
+
+    // The first table stays in use.
+    CHECK(InterruptPciMessageRegisterOperations(&other) == OS_EEXISTS);
+    CHECK(InterruptPciMessageGetDoorbellPage(4, 0x0311, &page) == OS_EOK && page == 0x400311000ULL);
+    g_pciHookStatus = OS_ENOTSUPPORTED;
+    CHECK(InterruptMessageControllerResolve(&query, &id) == OS_ENOTSUPPORTED);
+    CHECK(id == 0xdead && g_pciHookCalls == ++calls);
+    __CheckEmpty();
+    puts("PciFunction registration: none answers not supported, incomplete and second tables refused passed");
 }
 
 // The PciFunction kind names one PCI function by segment (FirmwareNode) and
@@ -708,7 +929,7 @@ __TestPciFunctionIdentity(void)
     puts("PciFunction identity: 16-bit segment and requester ID, one controller per function, duplicates refused passed");
 }
 
-// The resolve path asks the architecture hook only for a PciFunction identity
+// The resolve path asks the platform (the hook) only for a PciFunction identity
 // that has no controller, passes its answers on, and closes the race between
 // two callers for one function.
 static void
@@ -832,10 +1053,10 @@ __TestCommonMessageReservations(void)
     CHECK(g_handlerCalls == calls + 1);
 
     CHECK(InterruptGroupCreate(&request, 1, &group) == OS_EOK);
-    CHECK(InterruptGroupGetMessage(group.Handle, 0, &message) == OS_EOK);
+    CHECK(InterruptGroupGetMessage(InterruptGroupCallerKernel, group.Handle, 0, &message) == OS_EOK);
     CHECK(message.Address == descriptor.MsiAddress && message.Data == 225);
     CHECK(InterruptReserve(&automatic, INTERRUPT_KERNEL | INTERRUPT_MSI, &rejected) == OS_EBUSY);
-    CHECK(InterruptGroupRelease(group.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, group.Handle) == OS_EOK);
     CHECK(InterruptReserve(&automatic, INTERRUPT_KERNEL | INTERRUPT_MSI, &second) == OS_EOK);
     CHECK(automatic.Line == 225 && automatic.MsiValue == 225);
     CHECK(InterruptUnregister(second) == OS_EOK);
@@ -861,10 +1082,10 @@ __TestLocalReservationBeforeDiscovery(void)
     SystemInterrupt_t* entry;
     uuid_t id;
 
-    CHECK(GetMachine()->InterruptController == NULL);
+    CHECK(g_interruptControllers == NULL);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_SOFT, &id) == OS_EOK);
     entry = InterruptGet(id);
-    CHECK(entry->Routing.Controller->Type == SystemInterruptControllerLocal);
+    CHECK(entry->Routing.Controller == NULL);
     InterruptPut(entry);
     CHECK(InterruptUnregister(id) == OS_EOK);
     __CheckEmpty();

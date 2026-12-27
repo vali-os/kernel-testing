@@ -7,6 +7,13 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Lines of usercopy.c that several mutations change.
+UNLOCK = "    MutexUnlock(&context->UserCopyLock);\n"
+CODE_SYNC = "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n"
+PAGE_LOOP = "    for (index = 0; index < pageCount; index++) {\n"
+VALIDATE = "    status = __ValidateUserCopyPages(space, address - offset, pageCount, toUser);\n"
+COPY_END = "        ArchCopyFromUser(destination, source, length);\n    }\n" + UNLOCK
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -44,17 +51,66 @@ def main():
                                       "} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK && false) {")
             mutations.update({
                 "code sync outside the lock": (
-                    "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n    __EndUserAccess(context, allocation);",
-                    "    __EndUserAccess(context, allocation);\n    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);"),
-                "code sync left out": (
-                    "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n", ""),
+                    CODE_SYNC + UNLOCK, UNLOCK + CODE_SYNC),
+                "code sync left out": (CODE_SYNC, ""),
                 "code sync of a read-only page": (
-                    "    bool                 toUser = false;", "    bool                 toUser = true;"),
+                    "    bool              toUser = false;", "    bool              toUser = true;"),
                 "uncommitted pages": (
                     "if ((attributes & (MAPPING_USERSPACE | MAPPING_COMMIT)) != (MAPPING_USERSPACE | MAPPING_COMMIT) ||",
                     "if (!(attributes & MAPPING_USERSPACE) ||"),
+                "kernel pages": (
+                    "if ((attributes & (MAPPING_USERSPACE | MAPPING_COMMIT)) != (MAPPING_USERSPACE | MAPPING_COMMIT) ||",
+                    "if (!(attributes & MAPPING_COMMIT) ||"),
+                "trap pages": ("MAPPING_TRAPPAGE | MAPPING_DEVICE", "MAPPING_DEVICE"),
+                "missing page table reported as it is": (
+                    "                return OS_EINVALPARAMS;\n            }\n            return status;",
+                    "                return status;\n            }\n            return status;"),
+                "lookup error ignored": (
+                    "            return status;\n        }\n\n        // Only committed",
+                    "        }\n\n        // Only committed"),
+                "first page not checked": (PAGE_LOOP, PAGE_LOOP.replace("index = 0", "index = 1")),
+                "last page not checked": (PAGE_LOOP, PAGE_LOOP.replace("index < pageCount", "index + 1 < pageCount")),
+                "only the first page checked": (PAGE_LOOP, PAGE_LOOP.replace("index < pageCount", "index < 1")),
+                "middle pages not checked": (
+                    PAGE_LOOP, PAGE_LOOP.replace("index++", "index += pageCount > 2 ? pageCount - 1 : 1")),
+                "a page checked twice": (
+                    "        attributes = 0;\n",
+                    "        attributes = 0;\n"
+                    "        (void)GetMemorySpaceAttributes(space, pageAddress, pageSize, &attributes);\n"),
+                "offset in the first page ignored": (
+                    "(length - 1 + offset) / pageSize + 1", "(length - 1) / pageSize + 1"),
+                "one page too many checked": (
+                    "(length - 1 + offset) / pageSize + 1", "(length - 1 + offset) / pageSize + 2"),
+                "refused range copied": (
+                    VALIDATE, VALIDATE + "    status = OS_EOK;\n"),
+                "allocation record looked up": (
+                    VALIDATE, "    (void)MSAllocationLookup(context, address);\n" + VALIDATE),
+                "allocation record referenced": (
+                    VALIDATE, "    (void)MSAllocationAcquire(context, address);\n" + VALIDATE),
+                "allocation list locked": (
+                    VALIDATE, "    MutexLock(&context->SyncObject);\n    MutexUnlock(&context->SyncObject);\n" + VALIDATE),
+                "allocation made for a copy": (
+                    VALIDATE, "    kfree(kmalloc(pageCount));\n" + VALIDATE),
+                "lock taken twice": (
+                    VALIDATE, "    if (wait) {\n        MutexUnlock(&context->UserCopyLock);\n"
+                    "        MutexLock(&context->UserCopyLock);\n    }\n" + VALIDATE),
+                "no-wait copy waits": ("    if (wait) {\n", "    if (true) {\n"),
+                "no-wait copy tries again": (
+                    "} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK) {",
+                    "} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK &&\n"
+                    "               MutexTryLock(&context->UserCopyLock) != OS_EOK) {"),
                 "lock kept after a refused range": (
-                    "error:\n    __EndUserAccess(context, allocation);", "error:"),
+                    "        MutexUnlock(&context->UserCopyLock);\n        return status;", "        return status;"),
+                "lock kept after a copy": (COPY_END, COPY_END.replace(UNLOCK, "")),
+                "arch routines exchanged": (
+                    "    if (toUser) {\n        ArchCopyToUser(destination, source, length);",
+                    "    if (!toUser) {\n        ArchCopyToUser(destination, source, length);"),
+                "one arch routine for both directions": (
+                    "        ArchCopyFromUser(destination, source, length);",
+                    "        ArchCopyToUser(destination, source, length);"),
+                "copy outside the lock": (
+                    "    if (toUser) {\n        ArchCopyToUser(destination, source, length);",
+                    UNLOCK + "    if (toUser) {\n        ArchCopyToUser(destination, source, length);"),
             })
             check_mutations(flags, test, binary, environment, output, source, mutations,
                               "USER_COPY_SOURCE", "usercopy-mutant.c")

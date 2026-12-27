@@ -352,13 +352,13 @@ __TestQueuedSignals(void)
     __Queue(SIGUSR1, 0, 2);
     g_pushResults[0] = OS_EBUSY;
     g_pushResultCount = 1;
-    SignalProcessQueued(&g_thread, &g_userContext);
+    __Check(SignalProcessQueued(&g_thread, &g_userContext) == OS_EBUSY, 38);
     __Check(g_pushCount == 1 && g_errors == 0, 9);
     __Check(__QueuedBytes() == 2 * sizeof(ThreadSignal_t), 10);
     __Check(atomic_load(&g_thread.Signaling.Pending) == 2, 11);
     g_pushResultCount = 0;
     g_pushCount = 0;
-    SignalProcessQueued(&g_thread, &g_userContext);
+    __Check(SignalProcessQueued(&g_thread, &g_userContext) == OS_EOK, 39);
     __Check(g_pushCount == 2 && g_pushes[0].Argument == 1 && g_pushes[1].Argument == 2, 12);
     __Check(atomic_load(&g_thread.Signaling.Pending) == 0, 13);
 
@@ -404,6 +404,18 @@ __TestDeliveryCases(void)
     __Check(g_pushCount == 0 && g_expedites == 1, 27);
     g_userContext.Pc = USER_CODE;
     g_current = &g_thread;
+
+    // CASE 1.1: a thread sends a signal to itself. That is a system call, so the
+    // core has no interrupted context. The signal waits for the end of the call,
+    // where SyscallHandle adds it.
+    __Reset();
+    g_interruptContext = NULL;
+    g_expedites = 0;
+    __Check(SignalSend(g_thread.Handle, SIGUSR1, NULL) == OS_EOK, 28);
+    __Check(g_pushCount == 0 && g_expedites == 0 && atomic_load(&g_thread.Signaling.Pending) == 1, 29);
+    SignalProcessQueued(&g_thread, &interrupted);
+    __Check(g_pushCount == 1 && g_pushes[0].Context == &interrupted, 36);
+    __Check(atomic_load(&g_thread.Signaling.Pending) == 0 && g_errors == 0, 37);
 }
 
 // Signals from another core share the one message of the thread. Its callback

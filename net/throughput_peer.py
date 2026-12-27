@@ -27,7 +27,8 @@ each run. The guest logs the same THROUGHPUT line with side=guest:
   sent          datagrams that the sender gave to its socket
   datagrams     datagrams that the receiver counted. bytes, rate (datagrams per
                 second) and mbit are about these, and only about their payload.
-                What still arrives in the second after the load counts as well.
+                What still arrives in the second after the load counts as well,
+                until the peer ends the run.
   lost          sent minus datagrams
   gaps          how often datagrams were missing in front of one that arrived
   late          datagrams that arrived after a later one
@@ -277,10 +278,16 @@ class Peer:
                 return self.guest
         raise PeerError(f"no hello from {wanted or 'a guest'} in {timeout:.0f} seconds")
 
-    def request(self, data, kind, run):
-        """Send a message to the guest until the answer of the given kind arrives. Returns (values, address)."""
+    def request(self, data, kind, run, stops_counting=False):
+        """Send a message to the guest until the answer of the given kind arrives. Returns (values, address).
+
+        With stops_counting the message goes to the data port first. There it stands behind the load
+        and stops the counting of the guest, so its log and its answer hold the same numbers.
+        """
         deadline = time.monotonic() + ANSWER_LIMIT
         while time.monotonic() < deadline:
+            if stops_counting:
+                self.control.sendto(data, self.guest_data)
             self.control.sendto(data, self.guest)
             retry = time.monotonic() + RETRY_INTERVAL
             while time.monotonic() < retry:
@@ -342,7 +349,8 @@ class Peer:
                 if process is not None and process.is_alive():
                     process.kill()
         drops = socket_drops(self.data_port) - drops
-        guest, _ = self.request(message(END, directions, size, run, values=(sent, sent_us, received)), RESULT, run)
+        guest, _ = self.request(message(END, directions, size, run, values=(sent, sent_us, received)), RESULT, run,
+                                stops_counting=True)
         record = {"run": run, "direction": direction, "throughput": [], "latency": {
             "direction": direction, "size": size, **latency(times, probes)}}
         prefix = "both-" if direction == "both" else ""

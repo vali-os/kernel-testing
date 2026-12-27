@@ -289,6 +289,14 @@ SHMReferenceForExport(
     return OS_ENOTSUPPORTED;
 }
 
+uuid_t
+SHMViewBufferID(
+    _In_ const SHMView_t* view)
+{
+    (void)view;
+    return UUID_INVALID;
+}
+
 #endif
 
 oserr_t

@@ -76,7 +76,9 @@ def main():
 #define _In_
 #define TRACE(...) ((void)0)
 #define THREADING_FORKED 1
+#define OS_EOK 0
 #define OS_EINVALPARAMS 4
+#define OS_EBUSY 10
 #define CONTEXT_SC_FUNC(c) ((c)->Index)
 #define CONTEXT_SC_ARG0(c) ((c)->Arguments[0])
 #define CONTEXT_SC_ARG1(c) ((c)->Arguments[1])
@@ -100,7 +102,8 @@ static OSAsyncContext_t* ThreadSyscallContext(Thread_t* thread) { assert(0); ret
 static int MarkHandle(unsigned int handle, int flags) { assert(0); return 0; }
 static void ThreadExitIfRequested(void) { }
 static _Noreturn void ThreadExit(int exitCode) { assert(0); for (;;) { } }
-static void SignalProcessQueued(Thread_t* thread, Context_t* context) { g_signals++; }
+static oserr_t SignalProcessQueued(Thread_t* thread, Context_t* context) { g_signals++; return OS_EOK; }
+static void ArchThreadYield(void) { assert(0); }
 '''
     prelude += "#define SYSTEM_CALL_COUNT " + str(count) + "\n"
     expected_handlers = {handler for _, handler, _, _ in calls}

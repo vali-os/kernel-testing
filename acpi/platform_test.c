@@ -19,7 +19,6 @@
 // byte buffers so ASan catches reads beyond a declared table prefix or entry.
 #include <arch/acpi.h>
 #include <component/cpu.h>
-#include <component/ic.h>
 #include <machine.h>
 #include "../../kernel/components/cpu_private.h"
 #include <log.h>
@@ -29,6 +28,7 @@
 #include <string.h>
 #include <arm64/acpi.h>
 #include <arm64/gic-ids.h>
+#include <os/types/interrupt.h>
 #include "../../kernel/arch/aarch64/firmware/acpi/tables.h"
 
 static SystemMachine_t g_machine;
@@ -38,7 +38,6 @@ static ACPI_TABLE_FADT g_fadt;
 static ACPI_TABLE_GTDT g_gtdt;
 static uint8_t g_madt[32768];
 static unsigned int g_registered;
-static unsigned int g_controllers;
 // The table reader never releases a table, so each lookup hands out an exactly
 // sized copy that stays until the next case. ASan still catches a read past
 // the table.
@@ -53,7 +52,6 @@ static oserr_t g_consoleStatus = OS_ENOENT;
 static oserr_t g_serialStatus = OS_EOK;
 static oserr_t g_iortStatus;
 static unsigned int g_uma;
-static oserr_t g_controllerStatus;
 static const char* g_missing;
 static int g_allocationsBeforeFailure = -1;
 static unsigned int g_allocations;
@@ -152,7 +150,7 @@ ArmIortInitialize(
 {
     (void)table;
     (void)tableStatus;
-    assert(!g_registered && !g_controllers);
+    assert(!g_registered);
     g_iortCalls++;
     return g_iortStatus;
 }
@@ -170,19 +168,9 @@ CpuCoreRegister(
 {
     assert(cpu == &g_machine.Processor && cpu->NumberOfCores > 1);
     assert(id == ++g_registered && state == CpuStateShutdown && !external);
-    assert(g_controllers == 1 && g_iortCalls == 1);
-}
-oserr_t
-CreateInterruptController(
-    _In_ uuid_t    id,
-    _In_ int       base,
-    _In_ int       count,
-    _In_ uintptr_t address)
-{
-    assert(id == 42 && base == 0 && count == ARM64_GIC_LINE_COUNT && address == g_distributorAddress);
-    assert(!g_registered);
-    g_controllers++;
-    return g_controllerStatus;
+    assert(g_iortCalls == 1);
+    // The platform is published before the first CPU is registered.
+    assert(g_arm64Platform.Gic.Distributor == g_distributorAddress);
 }
 oserr_t
 AcpiTableFind(
@@ -264,10 +252,9 @@ __Reset(void)
     memset(&g_fadt, 0, sizeof(g_fadt));
     memset(&g_gtdt, 0, sizeof(g_gtdt));
     memset(g_madt, 0, sizeof(g_madt));
-    g_registered = g_controllers = g_consoleCalls = g_serialCalls = g_flushes = g_uma = 0;
+    g_registered = g_consoleCalls = g_serialCalls = g_flushes = g_uma = 0;
     g_consoleStatus = OS_ENOENT;
     g_serialStatus = OS_EOK;
-    g_controllerStatus = OS_EOK;
     g_iortStatus = OS_ENOENT;
     g_iortCalls = 0;
     g_missing = NULL;
@@ -336,10 +323,10 @@ __Reject(void)
 {
     assert(ArchAcpiInitialize() != OS_EOK);
     assert(g_consoleCalls == 1);
-    assert(!g_registered && !g_controllers && !g_uma && !g_allocations);
+    assert(!g_registered && !g_uma && !g_allocations);
     assert(g_machine.Processor.NumberOfCores == 1);
     assert(g_cores[0].PlatformData.Affinity == 0x100);
-    assert(!g_arm64Platform.Gic.Distributor && !g_arm64Platform.TimerInterrupt);
+    assert(!g_arm64Platform.Gic.Distributor && !g_arm64Platform.Gic.GicId && !g_arm64Platform.TimerInterrupt);
     assert(g_arm64Platform.Uart == 0x9000000);
 }
 #include "its_madt_test.inc"
@@ -408,6 +395,7 @@ __GicV4MadtTests(void)
     __BuildGicV4Madt(ACPI_MADT_GIC_VERSION_V4);
     assert(ArchAcpiInitialize() == OS_EOK);
     assert(g_arm64Platform.Gic.Version == ARM64_GIC_VERSION_3);
+    assert(g_arm64Platform.Gic.GicId == 42);
     assert(g_arm64Platform.Gic.Distributor == 0x17000000 && !g_arm64Platform.Gic.RegionCount);
     assert(g_machine.Processor.NumberOfCores == 18 && g_registered == 17);
     for (i = 0; i < 18; i++) {
@@ -458,6 +446,7 @@ main(void)
     assert(g_cores[2].PlatformData.Affinity == 0xff);
     assert(g_cores[2].PlatformData.EnableMethod == ARM64_CPU_ENABLE_PSCI);
     assert(g_arm64Platform.PsciConduit == VBOOT_PSCI_SMC);
+    assert(g_arm64Platform.Gic.GicId == 42);
     assert(g_arm64Platform.Uart == 0x9000000);
     assert(g_arm64Platform.TimerInterrupt == 30);
     assert(g_arm64Platform.TimerFlags == (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_TRIGGERMODE));
@@ -631,13 +620,8 @@ main(void)
     __Checksum(madt);
     __Reject();
 
-    __Reset();
-    g_controllerStatus = OS_EOOM;
-    assert(ArchAcpiInitialize() == OS_EOOM);
-    assert(g_controllers == 1 && !g_registered && !g_uma && !g_arm64Platform.Gic.Distributor);
-    __FreeLookups();
     // Maximum supported topology succeeds; one more CPU is rejected without
-    // registering a controller or publishing even the earlier valid records.
+    // publishing even the earlier valid records.
     __Reset();
     __SetCpuCount(8);
     assert(ArchAcpiInitialize() == OS_EOK && g_registered == 7);

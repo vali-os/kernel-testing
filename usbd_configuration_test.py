@@ -5,7 +5,9 @@ device in usbd on a POSIX host.
 Builds testing/usbd_enumeration_steps_test.c, which includes the real
 services/usbd/devices.c and configuration.c, and testing/usbd_subtree_test.c,
 which adds hubs.c, controllers.c and port_event.c for the removal of a hub with
-devices behind it. Both run under the address and undefined behavior sanitizers.
+devices behind it. testing/usbd_driver_ended_test.c includes topology.c and main.c
+for the event of deviced about a class driver that ended, with a model of the jobs of
+usbd. All run under the address and undefined behavior sanitizers.
 With --mutation-check each change below is made to a copy of the usbd sources,
 and the test that covers it must fail for every one.
 """
@@ -166,7 +168,60 @@ SUBTREE_MUTATIONS = [
      '            pending->HubDeviceId = parent->DeviceId;\n', ''),
     ('a hub that is not on a port is registered', 'hubs.c',
      '    if (hub->DeviceAddress == 0) {', '    if (false) {'),
+    ('a device whose driver has ended stays', 'port_event.c',
+     '    __EmptyPort(controller, port);\n}\n\nvoid\nUsbCoreDriverEnded(', '    __EmptyPort(controller, port);\n}\n\nvoid\n'
+     'UsbCoreDriverEnded(uuid_t id) { }\nvoid\n__Unused('),
+    ('the port of a device whose driver has ended stays connected', 'port_event.c',
+     '    port->Enabled   = 0;\n    port->Connected = 0;\n}\n\nvoid\nUsbCorePortError', '}\n\nvoid\nUsbCorePortError'),
+    ('a device that is gone is an error', 'port_event.c',
+     '        DEBUG("[usb] the driver of device', '        ERROR("[usb] the driver of device'),
+    ('any device is taken for the one of the event', 'hubs.c',
+     'hub->Ports[i]->Device->DeviceId == search->DeviceId) {', 'true) {'),
+    ('no device is found', 'hubs.c',
+     '    if (deviceId != UUID_INVALID) {\n        hashtable_enumerate', '    if (false) {\n        hashtable_enumerate'),
+    ('a device without an ID is found', 'hubs.c',
+     '    if (deviceId != UUID_INVALID) {\n        hashtable_enumerate', '    if (true) {\n        hashtable_enumerate'),
+    ('the port stays on after the driver has ended', 'port_event.c',
+     '    UsbCoreDevicesDisablePort(controller, hub, port);\n', ''),
+    ('the port is disabled before the removal', 'port_event.c',
+     '    speed = port->Device->Base.speed;\n    __EmptyPort(controller, port);\n',
+     '    speed = port->Device->Base.speed;\n    UsbHubDisablePort(hub->DriverId, hubDeviceId, port->Address);\n'
+     '    __EmptyPort(controller, port);\n    return;\n'),
+    ('a SuperSpeed port is disabled', 'port_event.c',
+     '    if (speed >= USBSPEED_SUPER) {\n        return;\n    }\n', ''),
+    ('every way to an empty port disables it', 'port_event.c',
+     '    port->Enabled   = 0;\n    port->Connected = 0;\n}\n\nvoid\nUsbCorePortError',
+     '    port->Enabled   = 0;\n    port->Connected = 0;\n'
+     '    UsbHubDisablePort(controller->DriverId, controller->Device->Id, port->Address);\n}\n\nvoid\nUsbCorePortError'),
+    ('a port that cannot be disabled is forgotten', 'devices.c',
+     '    *pending = (struct UsbEnumerationRecovery) {', '    (void)(struct UsbEnumerationRecovery) {'),
+    ('a port that cannot be disabled is not logged', 'devices.c',
+     '    WARNING("[usb] [%u:%u] the port cannot be disabled (%u), this',
+     '    TRACE("[usb] [%u:%u] the port cannot be disabled (%u), this'),
+    ('the record of another port is overwritten', 'devices.c',
+     '    if (pending->Pending) {\n        WARNING("[usb]', '    if (false) {\n        WARNING("[usb]'),
+    ('a second port that cannot be disabled is not logged', 'devices.c',
+     '        WARNING("[usb] [%u:%u] the port cannot be disabled (%u) and stays on',
+     '        TRACE("[usb] [%u:%u] the port cannot be disabled (%u) and stays on'),
 ]
+
+# The mutations that usbd_driver_ended_test.c must reject.
+EVENT_MUTATIONS = [
+    ('the handler of the event waits for the worker', 'topology.c',
+     '    if (usched_job_queue(__DriverEndedJob, (void*)(uintptr_t)deviceId) == UUID_INVALID) {',
+     '    __DriverEndedJob((void*)(uintptr_t)deviceId, NULL);\n    if (false) {'),
+    ('the event is dropped', 'topology.c',
+     '            UsbCoreDriverEnded(command->Data.Target.DeviceId);\n', ''),
+    ('a job that could not be queued is not logged', 'topology.c',
+     '        ERROR("USB: the driver of device', '        TRACE("USB: the driver of device'),
+    ('the event has no handler', 'topology.c', '    .driver_ended = __OnDriverEnded\n', '    0\n'),
+    ('the events are registered after the service', 'main.c',
+     '    if (sys_device_client_register(GetGrachtClient(), &g_usbDeviceEvents) != 0) {',
+     '    gracht_server_register_protocol(startupOptions->Server, &sys_usb_server_protocol);\n'
+     '    if (sys_device_client_register(GetGrachtClient(), &g_usbDeviceEvents) != 0) {'),
+]
+
+TESTS = ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c', 'usbd_driver_ended_test.c')
 
 
 def build_and_run(directory, generated, test='usbd_enumeration_steps_test.c'):
@@ -189,7 +244,7 @@ def mirror(directory):
                     ignore=shutil.ignore_patterns('docs'))
     (directory / 'testing').mkdir()
     (directory / 'librt').symlink_to(ROOT / 'librt')
-    for test in ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c'):
+    for test in TESTS:
         shutil.copy(ROOT / 'testing' / test, directory / 'testing')
 
 
@@ -209,7 +264,7 @@ def main():
 
         clean = temporary / 'clean'
         mirror(clean)
-        for test in ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c'):
+        for test in TESTS:
             result = build_and_run(clean, generated, test)
             if result is None or result.returncode != 0:
                 print(result.stdout.decode() if result else 'timeout')
@@ -220,6 +275,7 @@ def main():
 
         mutations = [('usbd_enumeration_steps_test.c', *mutation) for mutation in MUTATIONS]
         mutations += [('usbd_subtree_test.c', *mutation) for mutation in SUBTREE_MUTATIONS]
+        mutations += [('usbd_driver_ended_test.c', *mutation) for mutation in EVENT_MUTATIONS]
         for number, (test, name, file, old, new) in enumerate(mutations):
             directory = temporary / f'mutant-{number}'
             mirror(directory)

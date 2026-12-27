@@ -44,6 +44,7 @@ TARGETS = ('egl-window-platform-test', 'egl-window-program-test')
 
 PLATFORM = 'drivers/dri2/platform_vali.c'
 HEADER = 'drivers/dri2/egl_dri2.h'
+SURFACELESS = 'drivers/dri2/platform_surfaceless.c'
 
 
 def fault(old, new, file=PLATFORM, source='egl', fails=('egl-window-platform',)):
@@ -68,8 +69,8 @@ MUTATIONS = {
 
 ''', ''),
     'render-point-ignored': fault('''back->display_image, render_point,
-                                          deadline);''', '''back->display_image, 0,
-                                          deadline);'''),
+                                        deadline);''', '''back->display_image, 0,
+                                        deadline);'''),
     'no-pacing': fault('''   } else if (!dri2_vali_wait_presented(dri2_surf)) {''', '''   } else if (false) {'''),
     'no-invalidate': fault('''   error = dri2_vali_choose_back(dri2_surf);
    dri_invalidate_drawable(dri2_surf->dri_drawable);
@@ -228,7 +229,25 @@ MUTATIONS = {
       dri_invalidate'''),
 
     # The start.
-    'other-renderers-tried': fault('   if (disp->Options.ForceSoftware || disp->Options.Zink)\n', '   if (false)\n'),
+    'other-renderers-tried': fault('   if (disp->Options.Zink)\n', '   if (false)\n'),
+    'display-without-the-wait-taken': fault(
+        '   if (!software &&\n       !vali_display_can_wait_on_rendering(dri2_dpy->vali_dpy)) {', '   if (false) {'),
+    'refused-display-another-error': fault('''      return _eglError(EGL_NOT_INITIALIZED,
+                       "the display cannot wait''', '''      return _eglError(EGL_BAD_ALLOC,
+                       "the display cannot wait'''),
+    'no-screen-another-error': fault('return _eglError(EGL_NOT_INITIALIZED, "failed to create the screen");',
+                                     'return _eglError(EGL_BAD_ALLOC, "failed to create the screen");'),
+    'no-display-another-error': fault('return _eglError(EGL_NOT_INITIALIZED, "failed to open the display");',
+                                      'return _eglError(EGL_BAD_ALLOC, "failed to open the display");'),
+    'zink-another-error': fault('''      return _eglError(EGL_NOT_INITIALIZED,
+                       "the Vali platform has''', '''      return _eglError(EGL_BAD_ALLOC,
+                       "the Vali platform has'''),
+    'native-display-another-error': fault('''      return _eglError(EGL_NOT_INITIALIZED,
+                       "the native display''', '''      return _eglError(EGL_BAD_ALLOC,
+                       "the native display'''),
+    'refused-display-not-logged': fault('''      _eglLog(_EGL_WARNING,
+              "vali: display device %u cannot wait''', '''      _eglLog(_EGL_DEBUG,
+              "vali: display device %u cannot wait'''),
     'every-format-offered': fault('gl_config->color_format != PIPE_FORMAT_BGRX8888_UNORM ||', 'false ||'),
     'multisampling-offered': fault('          gl_config->samples > 1)\n', '          false)\n'),
     'native-window-unchecked': fault('   if ((uintptr_t)native_window != VALI_NATIVE_WINDOW) {', '   if (false) {'),
@@ -252,10 +271,103 @@ MUTATIONS = {
     'display-kept': fault('   (void)vali_display_close(dri2_dpy->vali_dpy, deadline);\n', ''),
     'teardown-missing': fault('      dri2_teardown_vali(dri2_dpy);\n', '', 'drivers/dri2/egl_dri2.c'),
 
+    # The software mode (the software parts of the rules 1, 3, 8 and 9, and rule 14).
+    'software-looks-for-a-gpu': fault('   const bool software = disp->Options.ForceSoftware;',
+                                      '   const bool software = false;'),
+    'software-with-the-image-loader': fault('''   &dri2_vali_swrast_loader_extension.base,
+''', '''   &dri2_vali_swrast_loader_extension.base,
+   &dri2_vali_image_loader_extension.base,
+'''),
+    'software-needs-the-wait': fault(
+        '   if (!software &&\n       !vali_display_can_wait_on_rendering(dri2_dpy->vali_dpy)) {',
+        '   if (!vali_display_can_wait_on_rendering(dri2_dpy->vali_dpy)) {'),
+    'software-asks-for-the-v3d': fault('strdup(software ? "swrast" : "v3d")', 'strdup("v3d")'),
+    'v3d-asks-for-the-software': fault('strdup(software ? "swrast" : "v3d")', 'strdup("swrast")'),
+    'software-screen-named-v3d': fault('software ? "software" : "V3D");', 'software ? "V3D" : "V3D");'),
+    'software-shares-images': fault('''   if (dri2_vali_is_software(dri2_dpy))
+      return true;
+''', ''),
+    'software-waits-on-rendering': fault('''   if (dri2_vali_is_software(dri2_dpy))
+      return vali_display_present(''', '''   if (false)
+      return vali_display_present('''),
+    'v3d-does-not-wait-on-rendering': fault('''   if (dri2_vali_is_software(dri2_dpy))
+      return vali_display_present(''', '''   if (true)
+      return vali_display_present('''),
+    'frame-not-copied': fault('   if (error == EGL_SUCCESS && software)\n',
+                              '   if (error == EGL_SUCCESS && software && false)\n'),
+    'frame-copied-before-the-turn': fault('''   error = dri2_vali_wait_turn(dri2_surf);
+   if (error == EGL_SUCCESS && software)
+      error = dri2_vali_copy_frame(dri2_surf);
+''', '''   error = software ? dri2_vali_copy_frame(dri2_surf) : EGL_SUCCESS;
+   if (error == EGL_SUCCESS)
+      error = dri2_vali_wait_turn(dri2_surf);
+'''),
+    'missing-frame-shown': fault('return dri2_surf->vali_copied ? EGL_SUCCESS : EGL_BAD_SURFACE;',
+                                 'return EGL_SUCCESS;'),
+    'older-copy-counts': fault('   dri2_surf->vali_copied = false;\n', ''),
+    'kept-frame-not-shown': fault('      if (error != EGL_SUCCESS || !software)\n', '      if (true)\n'),
+    'old-drawing-shown': fault('      if (error != EGL_SUCCESS || !software)\n', '      if (error != EGL_SUCCESS)\n'),
+    'copy-not-cut-to-the-width': fault('   w = MIN2(w, dri2_surf->base.Width - x);\n', ''),
+    'copy-not-cut-to-the-height': fault('   h = MIN2(h, dri2_surf->base.Height - y);\n', ''),
+    'copy-cut-without-the-place': fault('MIN2(w, dri2_surf->base.Width - x)', 'MIN2(w, dri2_surf->base.Width)'),
+    'copy-cut-without-the-row': fault('MIN2(h, dri2_surf->base.Height - y)', 'MIN2(h, dri2_surf->base.Height)'),
+    'copy-before-the-window': fault('   if (!back || x < 0 || y < 0)\n', '   if (!back)\n'),
+    'copy-without-an-image': fault('   if (!back || x < 0 || y < 0)\n      return;\n',
+                                   '   if (!back)\n      back = &dri2_surf->vali_buffers[0];\n'
+                                   '   if (x < 0 || y < 0)\n      return;\n'),
+    'copy-of-half-the-row': fault('      memcpy(target, data, (size_t)w * VALI_PIXEL_BYTES);',
+                                  '      memcpy(target, data, (size_t)w * VALI_PIXEL_BYTES / 2);'),
+    'copy-upside-down': fault('''      target += back->stride;
+      data += stride;
+''', '''      target = (char *)back->pixels + (size_t)(h - 2 - row) * back->stride;
+      data += stride;
+'''),
+    'image-rows-without-the-gap': fault('      target += back->stride;\n',
+                                        '      target += dri2_surf->base.Width * VALI_PIXEL_BYTES;\n'),
+    'driver-rows-of-the-window': fault('      data += stride;\n', '      data += w * VALI_PIXEL_BYTES;\n'),
+    'front-buffer-not-filled': fault('   memset(data, 0, (size_t)w * h * VALI_PIXEL_BYTES);\n', ''),
+    'drawable-of-another-size': fault('   *h = dri2_surf->base.Height;\n', '   *h = dri2_surf->base.Width;\n'),
+    'graphics-blamed-in-software': fault('''                                dri2_vali_is_software(dri2_dpy)
+''', '''                                false
+'''),
+    'output-blamed-with-a-v3d': fault('''                                dri2_vali_is_software(dri2_dpy)
+''', '''                                true
+'''),
+    'software-loses-a-graphics-session': fault('''      if (!dri2_vali_is_software(dri2_dpy))
+         dri2_vali_lose_display(''', '''      if (true)
+         dri2_vali_lose_display('''),
+    'lost-graphics-session-ignored': fault('''      if (!dri2_vali_is_software(dri2_dpy))
+         dri2_vali_lose_display(''', '''      if (false)
+         dri2_vali_lose_display('''),
+
+    # The searches of the surfaceless platform.
+    'surfaceless-searches-for-software': fault(
+        '   if (!disp->Options.Zink && !disp->Options.ForceSoftware)\n', '   if (!disp->Options.Zink)\n', SURFACELESS),
+    'surfaceless-searches-for-zink': fault(
+        '   if (!disp->Options.Zink && !disp->Options.ForceSoftware)\n', '   if (!disp->Options.ForceSoftware)\n',
+        SURFACELESS),
+    'surfaceless-never-searches': fault(
+        '   if (!disp->Options.Zink && !disp->Options.ForceSoftware)\n', '   if (false)\n', SURFACELESS),
+
     # The checks of the board program.
     'program-ignores-pixels': program_fault('        if (color != points[i].Color) {', '        if (false) {'),
     'program-ignores-pace': program_fault(
-        '    if (mean < window->Pace.MeanMinUs || mean > window->Pace.MeanMaxUs) {', '    if (false) {'),
+        '    if (mean < pace->MeanMinUs || mean > pace->MeanMaxUs) {', '    if (false) {'),
+    'program-takes-slow-frames': program_fault(
+        '    if (mean < pace->MeanMinUs || mean > pace->MeanMaxUs) {', '    if (mean < pace->MeanMinUs) {'),
+    'program-takes-fast-frames': program_fault(
+        '    if (mean < pace->MeanMinUs || mean > pace->MeanMaxUs) {', '    if (mean > pace->MeanMaxUs) {'),
+    'program-never-software': program_fault(
+        'strstr((const char*)renderer, __SOFTWARE_RENDERER) != NULL', 'false'),
+    'program-always-software': program_fault(
+        'strstr((const char*)renderer, __SOFTWARE_RENDERER) != NULL', 'true'),
+    'program-software-draws-for-seconds': program_fault(
+        'window->Renderer == __RendererSoftware ? __SOFTWARE_FRAMES : ', ''),
+    'program-software-draws-fewer-frames': program_fault(
+        '#define __SOFTWARE_FRAMES 60U', '#define __SOFTWARE_FRAMES 50U'),
+    'program-software-takes-fast-frames': program_fault('        if (mean < pace->MeanMinUs) {', '        if (false) {'),
+    'program-software-refuses-slow-frames': program_fault(
+        '        if (mean < pace->MeanMinUs) {', '        if (mean < pace->MeanMinUs || mean > pace->MeanMaxUs) {'),
     'program-draws-upside-down': program_fault(
         '(GLint)(scene->Height - square.Top - GLES_WINDOW_CORNER)', '(GLint)square.Top'),
     'program-triangle-points-down': program_fault('{ 0.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f }',

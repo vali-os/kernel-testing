@@ -305,7 +305,7 @@ __TestFirmwareFailures(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim,
     g_prepareMappingStatus = OS_EOOM;
     __ExpectFirmwareRefused(manager, handle, sim, &request, OS_EOOM, 4,
                             "__MapFirmwareRange: domain");
-    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: DMATranslatedDomainMapFirmwareMemory domain") != NULL);
+    assert(strstr(g_lastBoundError, "DMAManagerPrepareDomain: DMATranslatedDomainMapFirmwareMemory domain") != NULL);
     assert(strstr(g_lastBoundError, "2 ranges failed: 9") != NULL);
 
     control.FailurePoint = DMAIOMMUSimFailureInstallEntry;

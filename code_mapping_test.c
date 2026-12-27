@@ -57,12 +57,15 @@ oserr_t ScCreateMemorySpaceMapping(uuid_t, struct MemoryMappingParameters*, void
 #define EVENT_LIMIT    16
 #define FRAME_BASE     0x80000000UL
 #define HEAP_BASE      0x500000000000UL
+#define HEAP_SIZE      0x100000000UL
 #define CODE_BASE      0x400000000000UL
 #define LOADER_CONTEXT 7
 #define TARGET_CONTEXT 8
 #define TARGET_SPACE   9
 #define CODE_PAGES     3
 #define CODE_SIZE      (CODE_PAGES * PAGE)
+#define CODE_REGION    (16 * PAGE)
+#define KERNEL_ADDRESS 0xffff800000000000UL
 
 // One entry of the fake page table. Space is NULL while the entry is free.
 struct __Page {
@@ -97,6 +100,12 @@ static struct MSContext g_loaderContext;
 static struct MSContext g_targetContext;
 static SystemMachine_t  g_machine;
 static Mutex_t*         g_heldLocks[4];
+
+// Stands for kernel memory that a caller passes as the address of a result.
+static uint8_t g_kernelOutput[64];
+
+// The number of copies to user memory that succeed. Negative means all of them.
+static int g_copiesLeft;
 
 void*
 kmalloc(
@@ -144,6 +153,50 @@ MutexUnlock(
 
     assert(index != -1);
     g_heldLocks[index] = NULL;
+}
+
+// The real copies only take pages that the page table maps for the user, and the
+// variables of this test are not in the fake one. So the linker sends the copies
+// here. Every variable counts as user memory except g_kernelOutput.
+static bool
+__IsKernelOutput(
+    _In_ const void* address)
+{
+    return (uintptr_t)address >= (uintptr_t)&g_kernelOutput[0] &&
+        (uintptr_t)address < (uintptr_t)&g_kernelOutput[0] + sizeof(g_kernelOutput);
+}
+
+oserr_t
+__wrap_MemorySpaceCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length)
+{
+    // A copy takes the lock of the context, so the caller must not hold it.
+    for (size_t i = 0; i < SIZEOF_ARRAY(g_heldLocks); i++) {
+        assert(g_heldLocks[i] == NULL);
+    }
+    if (userBuffer == NULL || __IsKernelOutput(userBuffer) || g_copiesLeft == 0) {
+        return OS_EINVALPARAMS;
+    }
+    if (g_copiesLeft > 0) {
+        g_copiesLeft--;
+    }
+    memcpy(userBuffer, kernelBuffer, length);
+    return OS_EOK;
+}
+
+oserr_t
+__wrap_MemorySpaceCopyFromUser(
+    _Out_ void*       kernelBuffer,
+    _In_  const void* userBuffer,
+    _In_  size_t      length)
+{
+    if (userBuffer == NULL || __IsKernelOutput(userBuffer)) {
+        return OS_EINVALPARAMS;
+    }
+    memcpy(kernelBuffer, userBuffer, length);
+    return OS_EOK;
 }
 
 // The allocation lists are not shared between threads here.
@@ -237,6 +290,30 @@ SHMViewValidateMapping(
     (void)offset;
     (void)length;
     (void)flags;
+    assert(!"shared memory is not used in this test");
+    return OS_ENOTSUPPORTED;
+}
+
+uuid_t
+SHMViewBufferID(
+    _In_ const SHMView_t* view)
+{
+    (void)view;
+    assert(!"shared memory is not used in this test");
+    return UUID_INVALID;
+}
+
+oserr_t
+SHMViewValidatePhysicalPages(
+    _In_ const SHMView_t* view,
+    _In_ size_t           offset,
+    _In_ const uintptr_t* pages,
+    _In_ size_t           pageCount)
+{
+    (void)view;
+    (void)offset;
+    (void)pages;
+    (void)pageCount;
     assert(!"shared memory is not used in this test");
     return OS_ENOTSUPPORTED;
 }
@@ -577,6 +654,9 @@ __ResetFixture(void)
     g_nextHeapAddress = HEAP_BASE;
     g_heapEmpty = false;
     g_eventCount = 0;
+    g_copiesLeft = -1;
+    g_machine.MemoryMap.UserCode = (SystemMemoryRange_t) { .Start = CODE_BASE, .Length = CODE_REGION };
+    g_machine.MemoryMap.UserHeap = (SystemMemoryRange_t) { .Start = HEAP_BASE, .Length = HEAP_SIZE };
 }
 
 // Checks that no lock was left held and forgets the events so far.
@@ -711,6 +791,7 @@ static void
 __TestPartialRemoval(void)
 {
     vaddr_t copy;
+    oserr_t status;
 
     __ResetFixture();
     copy = __MapForLoader(CODE_SIZE, MEMORY_READ | MEMORY_EXECUTABLE);
@@ -718,11 +799,17 @@ __TestPartialRemoval(void)
     __ExpectSyncedFree(copy, PAGE, PAGE, OS_EINCOMPLETE);
     __ExpectSyncedFree(copy + 2 * PAGE, PAGE, PAGE, OS_EOK);
 
-    // A length past the end syncs up to the end of the mapping. The clear
-    // reports the page that does not exist.
+    // A length past the end is refused. Nothing is synced or cleared, and the
+    // copy can still be removed.
     __ResetFixture();
     copy = __MapForLoader(CODE_SIZE, MEMORY_READ | MEMORY_EXECUTABLE);
-    __ExpectSyncedFree(copy + PAGE, CODE_SIZE, 2 * PAGE, OS_ENOENT);
+    status = ScMemoryFree(copy + PAGE, CODE_SIZE);
+    assert(status == OS_EINVALPARAMS && g_eventCount == 0);
+    for (size_t offset = 0; offset < CODE_SIZE; offset += PAGE) {
+        assert(__FindPage(&g_loaderSpace, copy + offset) != NULL);
+    }
+    __EndStep();
+    __ExpectSyncedFree(copy, CODE_SIZE, CODE_SIZE, OS_EOK);
     puts("code mapping: a partial removal syncs that part");
 }
 
@@ -792,6 +879,92 @@ __TestOtherMappings(void)
     puts("code mapping: other mappings are not synced");
 }
 
+// Nothing may be mapped or allocated in either space.
+static void
+__ExpectNothingMapped(void)
+{
+    for (int i = 0; i < PAGE_LIMIT; i++) {
+        assert(g_pages[i].Space == NULL);
+    }
+    assert(g_framesInUse == 0);
+    assert(list_count(&g_loaderContext.Allocations) == 0);
+    assert(list_count(&g_targetContext.Allocations) == 0);
+    __EndStep();
+}
+
+// The caller picks the address in the target, so it must be user memory.
+static void
+__TestTargetRange(void)
+{
+    static const struct {
+        uintptr_t Address;
+        size_t    Length;
+    } ranges[] = {
+        { KERNEL_ADDRESS, PAGE },
+        { CODE_BASE + CODE_REGION, PAGE },
+        { CODE_BASE + CODE_REGION - PAGE, 2 * PAGE },
+        { CODE_BASE + CODE_REGION - PAGE, PAGE + 1 },
+        { CODE_BASE - PAGE + 5, 2 * PAGE }
+    };
+    struct MemoryMappingParameters parameters;
+    void*                          copy = NULL;
+    oserr_t                        status;
+
+    __ResetFixture();
+    for (size_t i = 0; i < SIZEOF_ARRAY(ranges); i++) {
+        parameters = (struct MemoryMappingParameters) {
+            .VirtualAddress = ranges[i].Address, .Length = ranges[i].Length, .Flags = MEMORY_READ
+        };
+        status = ScCreateMemorySpaceMapping(TARGET_SPACE, &parameters, &copy);
+        assert(status == OS_EINVALPARAMS && copy == NULL);
+        assert(parameters.VirtualAddress == ranges[i].Address);
+        __ExpectNothingMapped();
+    }
+
+    status = ScCreateMemorySpaceMapping(TARGET_SPACE, (void*)&g_kernelOutput[0], &copy);
+    assert(status == OS_EINVALPARAMS && copy == NULL);
+    __ExpectNothingMapped();
+
+    // The last page of the region, by an address inside it.
+    parameters = (struct MemoryMappingParameters) {
+        .VirtualAddress = CODE_BASE + CODE_REGION - PAGE + 5, .Length = PAGE, .Flags = MEMORY_READ
+    };
+    status = ScCreateMemorySpaceMapping(TARGET_SPACE, &parameters, &copy);
+    assert(status == OS_EOK && copy != NULL);
+    assert(parameters.VirtualAddress == CODE_BASE + CODE_REGION - PAGE);
+    __EndStep();
+    puts("code mapping: a target outside of user memory is refused");
+}
+
+// The loader must learn both addresses. Otherwise both mappings go again.
+static void
+__TestResultCopies(void)
+{
+    struct MemoryMappingParameters parameters = {
+        .VirtualAddress = CODE_BASE, .Length = CODE_SIZE, .Flags = MEMORY_READ | MEMORY_EXECUTABLE
+    };
+    void*   copy = NULL;
+    oserr_t status;
+
+    for (int copies = 0; copies < 2; copies++) {
+        __ResetFixture();
+        g_copiesLeft = copies;
+        status = ScCreateMemorySpaceMapping(TARGET_SPACE, &parameters, &copy);
+        assert(status == OS_EINVALPARAMS && copy == NULL);
+        g_eventCount = 0;
+        __ExpectNothingMapped();
+    }
+
+    __ResetFixture();
+    status = ScCreateMemorySpaceMapping(TARGET_SPACE, &parameters, (void**)&g_kernelOutput[0]);
+    assert(status == OS_EINVALPARAMS);
+    for (size_t i = 0; i < sizeof(g_kernelOutput); i++) {
+        assert(g_kernelOutput[i] == 0);
+    }
+    __ExpectNothingMapped();
+    puts("code mapping: mappings that cannot be reported are removed");
+}
+
 int
 main(void)
 {
@@ -800,5 +973,7 @@ main(void)
     __TestPartialRemoval();
     __TestRefusedRemoval();
     __TestOtherMappings();
+    __TestTargetRange();
+    __TestResultCopies();
     return 0;
 }

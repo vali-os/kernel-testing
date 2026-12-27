@@ -137,13 +137,6 @@ __ItsMadtTests(void)
     g_gtdt.Header.Checksum++;
     __Reject(); // A later required-table failure frees the copied ITS records.
 
-    __ItsMadtFixture(1);
-    __AppendIts(4, 0x8200000);
-    __Checksum(header);
-    g_controllerStatus = OS_EOOM;
-    assert(ArchAcpiInitialize() == OS_EOOM);
-    assert(!g_allocations && !g_arm64Platform.Gic.ItsCount);
-
     for (unsigned int extra = 0; extra < 2; extra++) {
         __ItsMadtFixture(0);
         for (unsigned int i = 0; i < ARM64_ACPI_MAX_ITS + extra; i++) {

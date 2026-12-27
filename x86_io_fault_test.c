@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test of the I/O permission map refresh in the x86 general protection
- * fault handler (kernel/arch/x86/interrupts/tss.c). It builds the
+ * fault handler (kernel/arch/x86/exceptions/tss.c). It builds the
  * production TssUpdateOnFault together with the production TssIoNeedsUpdate
  * and TssUpdateIo of the gdt.c of the build's width. x86_io_fault_test.py
  * builds it as an AMD64 program (x64/gdt.c) and as an i386 program
@@ -30,7 +30,7 @@
 #include <string.h>
 
 #ifndef IO_FAULT_SOURCE
-#define IO_FAULT_SOURCE "../kernel/arch/x86/interrupts/tss.c"
+#define IO_FAULT_SOURCE "../kernel/arch/x86/exceptions/tss.c"
 #endif
 
 #ifndef GDT_SOURCE

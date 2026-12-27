@@ -139,6 +139,17 @@ DisplayTestStartWithoutRender(
     _In_  const char*                suite);
 
 /**
+ * @brief DisplayTestStartWith with a backend that copies images to the screen
+ * (DisplayTestCopyingBackendCalls), as the display on the framebuffer of the
+ * firmware does.
+ */
+void
+DisplayTestStartCopying(
+    _Out_ struct DisplayTestFixture*      fixture,
+    _In_  const char*                     suite,
+    _In_  const struct DisplayDeviceInfo* info);
+
+/**
  * @brief Detaches the contract and destroys the service. While scanout
  * still reads images, it lets the hardware model take its newest lists.
  * Checks that every storage was freed exactly once, and never while the
@@ -343,6 +354,18 @@ DisplayTestPresentRendered(
     _In_ const struct ctt_displayobjectref*  image,
     _In_ uint64_t                            requestId,
     _In_ uint64_t                            renderPoint);
+
+/**
+ * @brief Sends update_rows, which has no answer, and lets the server handle it.
+ */
+void
+DisplayTestUpdateRows(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ uint32_t                            firstRow,
+    _In_ uint32_t                            rowCount);
 
 /**
  * @brief Creates one 64x32 image with the given creation ID. It must

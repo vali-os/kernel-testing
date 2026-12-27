@@ -35,9 +35,9 @@ MEMORY_MAP = Path("kernel/arch/x86/components/memory-map.c")
 OPTION = "-DVALI_X86_IOMMU"
 RESERVED_OPTION = "-DVALI_X86_IOMMU_RESERVED_MEMORY"
 # What the test builds next to the files that backend_test.py copies.
-EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
+EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/include/x86/iommu/units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
                Path("kernel/arch/x86/iommu/dmar.h"), HOOKS, SEGMENT_HOOK, BOOT_UNITS, MEMORY_MAP,
-               Path("kernel/memory/dma/iommu/faults.h"), Path("kernel/memory/dma/iommu/start.h"),
+               Path("kernel/memory/dma/iommu/start.h"),
                Path("testing/iommu/boot_units_fakes.inc"), Path("testing/vtd/units_test.c"))
 # Calls that units_test.c sends to the register model or to a plain window.
 WRAPPED = ("SystemMemoryReleaseAllocation", "LogAppendMessage", "X86MapDevice", "VTDTestRead32",
@@ -386,6 +386,7 @@ def build(output, options):
              # A mutation can leave a local variable or a helper unused.
              "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
+    flags += ["-I" + str(output / "kernel/arch/x86/iommu/include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
@@ -394,8 +395,10 @@ def build(output, options):
     sources = [output / backend_test.VTD / name for name in backend_test.BACKEND_SOURCES]
     sources += [output / backend_test.TESTS / name for name in ("model.c", "register_model.c", "units_test.c")]
     sources += [output / "kernel/arch/x86/iommu/dmar.c", output / MEMORY_MAP]
-    sources += [output / backend_test.IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c",
-                                                                "page-table.c", "unit-base.c", "unit.c")]
+    sources += [output / backend_test.IOMMU / "backend" / name for name in ("memory.c", "deadline.c",
+                                                                          "mapping.c", "page-table.c",
+                                                                          "unit-base.c")]
+    sources += [output / backend_test.IOMMU / "unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
                                          "librt/libds/list.c")]
     binary = output / "x86-units-test"
@@ -427,7 +430,8 @@ def compile_target(output):
              "-std=gnu11", "-fms-extensions", "-ffreestanding",
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
-    for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
+    for directory in ("kernel/include", "kernel/arch/x86/iommu/include", "boot/include",
+                      "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
     builds = ((amd64, UNITS, []), (amd64, HOOKS, []), (amd64, SEGMENT_HOOK, []),
@@ -438,7 +442,7 @@ def compile_target(output):
         subprocess.run(flags + [target] + options + ["-c", str(ROOT / source), "-o", str(output / "units.obj")],
                        check=True)
     header = output / "header.c"
-    header.write_text('#include "' + str(ROOT / "kernel/arch/x86/iommu/units.h") + '"\n')
+    header.write_text('#include "' + str(ROOT / "kernel/arch/x86/iommu/include/x86/iommu/units.h") + '"\n')
     subprocess.run(flags + [amd64, "-fsyntax-only", str(header)], check=True)
     print("x86 IOMMU units: AMD64 and i386 production compilation and standalone header passed", flush=True)
 

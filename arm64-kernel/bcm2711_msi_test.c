@@ -111,7 +111,7 @@ __Child(InterruptFunctionTable_t* functions, void* context)
         g_removePeer = UUID_INVALID;
         // The parent already captured this child's pending bit. Core retirement
         // must stop the slot being reused until the entire snapshot is done.
-        CHECK(InterruptReserveMessage(g_domainId, 1, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
+        CHECK(__ReserveTestMessage(g_domainId, 1, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
     }
     if (g_inject) {
         g_registers[0x4500 / 4] |= g_inject;
@@ -174,11 +174,11 @@ __TestAddressSelection(
             CHECK(controller->MessageAddress == (1ULL << 36) - 4);
         } else {
             CHECK(controller->MessageAddress == 0);
-            CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL,
+            CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL,
                 &id, &message) == cases[i].Status);
             CHECK(g_writes == writes && g_liveDescriptors == baseline);
             CHECK(atomic_load(&controller->State) == BcmMsiUninitialized);
-            CHECK(atomic_load(&controller->Claimed) == 0);
+            CHECK(atomic_load(&controller->AllocatedMask) == 0);
         }
     }
 }
@@ -203,49 +203,49 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
     __HostReady(base, order);
     originalBar = g_registers[0x4034 / 4];
     g_domainId = domain->Id;
-    CHECK(InterruptReserveMessage(domain->Id, 32, INTERRUPT_KERNEL, &id, &message) == OS_EINVALPARAMS);
+    CHECK(__ReserveTestMessage(domain->Id, 32, INTERRUPT_KERNEL, &id, &message) == OS_EINVALPARAMS);
     // No receiver write is permitted while host reset/link/window setup is incomplete.
     g_registers[0x9210 / 4] = 3;
     writes = g_writes;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
     CHECK(g_writes == writes);
     g_registers[0x9210 / 4] = 0;
     g_registers[0x4068 / 4] = 0x80;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
     g_registers[0x4068 / 4] = 0xb0;
     g_registers[0x406c / 4] = 0x0302;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
     g_registers[0x406c / 4] = 0x0303;
     g_registers[0x402c / 4] = 1;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
     g_registers[0x402c / 4] = 0;
     g_registers[0x4034 / 4] = 0;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
     g_registers[0x4034 / 4] = 22;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
     g_registers[0x4034 / 4] = 21;
     g_registers[0x4038 / 4] = 0;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_ENOTSUPPORTED);
     g_registers[0x4038 / 4] = (uint32_t)(base >> 32);
     g_registers[0x4034 / 4] = originalBar;
     atomic_store(&controller->State, BcmMsiStarting);
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
     atomic_store(&controller->State, BcmMsiUninitialized);
     CHECK(g_writes == writes);
     g_failReadbackOffset = 0x4044;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
     g_failReadbackOffset = 0;
     CHECK(g_registers[0x4044 / 4] == 0 && g_registers[0x450c / 4] == UINT32_MAX);
     g_failReadbackOffset = 0x4048;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
     g_failReadbackOffset = 0;
     CHECK(g_registers[0x4044 / 4] == 0 && g_registers[0x450c / 4] == UINT32_MAX);
     CHECK(atomic_load(&controller->State) == BcmMsiUninitialized);
     g_failEnableCall = g_enableCalls + 1;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EUNKNOWN);
     g_failEnableCall = 0;
     CHECK(atomic_load(&controller->State) == BcmMsiUninitialized);
-    CHECK(g_liveDescriptors == baseline && controller->Claimed == 0);
+    CHECK(g_liveDescriptors == baseline && controller->AllocatedMask == 0);
 
     // Group allocation failure at each stage must release every hardware bit.
     for (index = 1; index <= 33; index++) {
@@ -253,23 +253,23 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
         g_failAllocationCall = index;
         CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOOM);
         g_failAllocationCall = 0;
-        CHECK(controller->Claimed == 0 && g_liveDescriptors == baseline);
+        CHECK(controller->AllocatedMask == 0 && g_liveDescriptors == baseline);
     }
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK && result.Count == 32);
-    CHECK(InterruptGroupRelease(result.Handle) == OS_EOK && controller->Claimed == 0);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK && controller->AllocatedMask == 0);
     domain->Message.Backend.Operations.AllocateOrdinal = __OutOfRangeIndex;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EINVALPARAMS);
-    CHECK(controller->Claimed == 0 && g_liveDescriptors == baseline);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EINVALPARAMS);
+    CHECK(controller->AllocatedMask == 0 && g_liveDescriptors == baseline);
     CHECK(sparse_array_lookup(&g_interruptTable, MAX_SUPPORTED_INTERRUPTS) == NULL);
     domain->Message.Backend.Operations.AllocateOrdinal = __BcmMsiAllocate;
     for (index = 0; index < 32; index++) {
-        CHECK(InterruptReserveMessage(domain->Id, index, INTERRUPT_KERNEL, &ids[index], &message) == OS_EOK);
+        CHECK(__ReserveTestMessage(domain->Id, index, INTERRUPT_KERNEL, &ids[index], &message) == OS_EOK);
         CHECK(LOWORD(ids[index]) == 1024 + index);
         CHECK(message.Address == address && message.Data == (0x6540 | index));
         entry = InterruptGet(ids[index]);
         entry->Context = (void*)(uintptr_t)index;
         InterruptPut(entry);
-        CHECK(InterruptBind(ids[index], &resources) == OS_EOK);
+        CHECK(InterruptBind(ids[index], &resources, NULL) == OS_EOK);
         CHECK(InterruptSetEnabled(ids[index], 1) == OS_EOK);
     }
     CHECK(g_registers[0x4044 / 4] == ((uint32_t)address | 1));
@@ -279,7 +279,7 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
     // Exhaustion/collision must not acknowledge another owner's pending bit.
     g_registers[0x4500 / 4] = 1;
     writes = g_writes;
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &id, &message) == OS_EBUSY);
     CHECK(g_writes == writes && g_registers[0x4500 / 4] == 1);
     __Dispatch(UINT32_MAX, UINT32_MAX);
     CHECK(InterruptSetEnabled(ids[7], 0) == OS_EOK);
@@ -294,25 +294,25 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
     __Dispatch(0, 0);
     g_removePeer = ids[1];
     __Dispatch(3, 1);
-    CHECK(InterruptReserveMessage(domain->Id, 1, INTERRUPT_KERNEL, &ids[1], &message) == OS_EOK);
+    CHECK(__ReserveTestMessage(domain->Id, 1, INTERRUPT_KERNEL, &ids[1], &message) == OS_EOK);
     g_selfRemove = ids[0];
     __Dispatch(1, 1);
-    CHECK(InterruptReserveMessage(domain->Id, 0, INTERRUPT_KERNEL, &ids[0], &message) == OS_EOK);
+    CHECK(__ReserveTestMessage(domain->Id, 0, INTERRUPT_KERNEL, &ids[0], &message) == OS_EOK);
     for (index = 0; index < 32; index++) {
         CHECK(InterruptRelease(ids[index], 0) == OS_EOK);
     }
     // A stale edge is cleared on fresh ownership, before the new handler binds.
     g_registers[0x4500 / 4] = 1;
-    CHECK(InterruptReserveMessage(domain->Id, 0, 0, &id, &message) == OS_EOK);
+    CHECK(__ReserveTestMessage(domain->Id, 0, 0, &id, &message) == OS_EOK);
     CHECK(g_registers[0x4500 / 4] == 0);
     CHECK(InterruptRelease(id, 1) == OS_EOK);
-    CHECK(InterruptReserveMessage(domain->Id, 0, 0, &ids[0], &message) == OS_EBUSY);
+    CHECK(__ReserveTestMessage(domain->Id, 0, 0, &ids[0], &message) == OS_EBUSY);
     __Dispatch(1, 0);
     // Explicit shutdown cleanup of the core tombstone and permanent backend.
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(InterruptSetEnabled(controller->ParentId, 0) == OS_EOK);
     atomic_store(&controller->State, BcmMsiUninitialized);
-    atomic_store(&controller->Claimed, 0);
+    atomic_store(&controller->AllocatedMask, 0);
     CHECK(g_liveDescriptors == baseline);
 }
 
@@ -327,6 +327,7 @@ main(int argc, char** argv)
     const DeviceTreeNode_t* gic = NULL;
     struct Arm64Bcm2711MsiRoute route;
     struct Arm64Bcm2711MsiRoute sentinel;
+    SystemInterruptController_t* gicController;
     SystemInterruptController_t* domain;
     struct __BcmMsiController* controller;
     InterruptDescriptor_t occupied = { .Line = 180, .Pin = INTERRUPT_NONE };
@@ -351,6 +352,10 @@ main(int argc, char** argv)
     }
     CHECK(gic);
     g_testResolveIndex = 180;
+    // The board has registered the GIC before the message controller starts. It
+    // has the parent line and stays the first controller of the list.
+    CHECK(__CreateLineController(gic->Phandle, 0, 1020) == OS_EOK);
+    gicController = g_interruptControllers;
     baseline = g_liveDescriptors;
     if (atoi(argv[3])) {
         for (node = tree->Nodes; node; node = node->NextNode) {
@@ -367,7 +372,7 @@ main(int argc, char** argv)
             g_failAllocationCall = index;
             CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EOOM);
             g_failAllocationCall = 0;
-            CHECK(g_liveDescriptors == baseline && GetMachine()->InterruptController == NULL);
+            CHECK(g_liveDescriptors == baseline && gicController->Link == NULL);
         }
         g_failMap = 1;
         CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EOOM);
@@ -383,7 +388,7 @@ main(int argc, char** argv)
     }
     status = Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020);
     CHECK(status == (oserr_t)atoi(argv[2]) && g_writes == 0);
-    domain = GetMachine()->InterruptController;
+    domain = gicController->Link;
     CHECK((domain != NULL) == !!atoi(argv[3]));
     if (domain) {
         query.FirmwareNode = domain->Message.Source.FirmwareNode;
@@ -400,9 +405,10 @@ main(int argc, char** argv)
         CHECK(InterruptUnregister(controller->ParentId) == OS_EOK);
         kfree(controller);
         kfree(domain);
-        GetMachine()->InterruptController = NULL;
+        gicController->Link = NULL;
     }
     CHECK(g_liveDescriptors == baseline);
+    kfree(gicController);
     DeviceTreeDestroy(tree);
     CHECK(g_liveDescriptors == 0);
     printf("BCM2711 MSI checks passed: %s\n", argv[1]);

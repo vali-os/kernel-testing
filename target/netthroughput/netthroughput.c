@@ -28,8 +28,9 @@
  *   2. The guest resets its counters and answers that it is ready.
  *   3. The load runs. The guest counts what it receives, or sends as fast as its
  *      socket takes datagrams, or both. It also sends probes of the peer back.
- *   4. The peer ends the run and says what it sent and received. The guest logs
- *      one line per direction and answers with its counters.
+ *   4. The peer ends the run and says what it sent and received. The same message on
+ *      the data socket stops the counting. The guest logs one line per direction
+ *      and answers with its counters.
  *
  * The peer can be stopped and started again at any time.
  *
@@ -93,6 +94,13 @@ enum RunState {
     RUN_REPORTED
 };
 
+enum ReceiverState {
+    // Data datagrams are not counted, so the counters do not change.
+    RECEIVER_STOPPED,
+    // The datagrams of the run are counted.
+    RECEIVER_COUNTING
+};
+
 enum SenderState {
     SENDER_IDLE,
     SENDER_RUNNING
@@ -111,10 +119,14 @@ typedef struct Run {
 
 /**
  * @brief What the receive job has counted in the run Run. The control job sets
- * everything back before it answers MESSAGE_READY, and the peer sends no data of the
- * run before that answer. After that only the receive job writes.
+ * everything back while State is RECEIVER_STOPPED, and sets RECEIVER_COUNTING last. The
+ * peer sends no data of the run before the MESSAGE_READY that follows. From then on
+ * only the receive job writes. It stops at the MESSAGE_END in its own socket. That
+ * message is behind every datagram that arrived before it, so all of them are
+ * counted, and every later read of the counters gives the same numbers.
  */
 typedef struct ReceiveCounters {
+    _Atomic(int)      State;
     _Atomic(uint32_t) Run;
     _Atomic(uint32_t) Size;
     _Atomic(uint32_t) Datagrams;
@@ -282,12 +294,23 @@ __CountDatagram(
     MessageHeader_t header;
     uint32_t        next;
 
-    if (!MessageReadHeader(&g_receiveBuffer[0], length, &header) || header.Type != MESSAGE_DATA) {
+    // Nothing is counted between two runs. This is read first, as the control job
+    // sets it last.
+    if (atomic_load_explicit(&g_received.State, memory_order_acquire) != RECEIVER_COUNTING) {
+        return;
+    }
+    if (!MessageReadHeader(&g_receiveBuffer[0], length, &header) ||
+        (header.Type != MESSAGE_DATA && header.Type != MESSAGE_END)) {
         __Count(&g_received.Bad);
         return;
     }
     // A datagram of an earlier run can still arrive.
-    if (header.Run != atomic_load_explicit(&g_received.Run, memory_order_acquire)) {
+    if (header.Run != atomic_load_explicit(&g_received.Run, memory_order_relaxed)) {
+        return;
+    }
+    if (header.Type == MESSAGE_END) {
+        // The release makes the counters visible to the control job.
+        atomic_store_explicit(&g_received.State, RECEIVER_STOPPED, memory_order_release);
         return;
     }
     if (length != atomic_load_explicit(&g_received.Size, memory_order_relaxed)) {
@@ -375,14 +398,16 @@ __HandleRun(
         g_sent.Datagrams = 0;
         g_sent.Microseconds = 0;
         g_sent.Failed = 0;
+        atomic_store(&g_received.State, RECEIVER_STOPPED);
         atomic_store(&g_received.Datagrams, 0);
         atomic_store(&g_received.NextSequence, 0);
         atomic_store(&g_received.Gaps, 0);
         atomic_store(&g_received.Late, 0);
         atomic_store(&g_received.Bad, 0);
         atomic_store(&g_received.Size, header->Size);
-        // The run number comes last, as the receive job starts to count with it.
         atomic_store(&g_received.Run, header->Run);
+        // The state comes last, as the receive job starts to count with it.
+        atomic_store(&g_received.State, RECEIVER_COUNTING);
 
         if ((header->Directions & THROUGHPUT_SEND) != 0 && __StartSending() != OS_EOK) {
             // The failure is in the counters, which the peer gets at the end.
@@ -472,10 +497,11 @@ __HandleEnd(
     MessageHeader_t result = *header;
     uint8_t         message[MESSAGE_SIZE] = { 0 };
 
-    // Without an answer the peer asks again, so a sender that is not done yet only
-    // delays the result.
+    // Without an answer the peer asks again. So a sender that is not done yet, or a
+    // receive job that has not reached the end of its socket, only delays the result.
     if (g_run.State == RUN_NONE || header->Run != g_run.Header.Run ||
-        atomic_load(&g_sent.State) != SENDER_IDLE) {
+        atomic_load(&g_sent.State) != SENDER_IDLE ||
+        atomic_load(&g_received.State) != RECEIVER_STOPPED) {
         return;
     }
     if (g_run.State == RUN_ACTIVE) {

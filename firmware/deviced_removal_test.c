@@ -17,7 +17,12 @@
 #define __REGISTRANT 0x4444444400000041ULL
 #define __STRANGER   0x5555555500000041ULL
 
+// The connection of the registering process to deviced.
+#define __REGISTRANT_CLIENT 77
+
 #define __DRIVER_HANDLE 850U
+
+static const struct DmDeviceRegistrant g_registrant = { __REGISTRANT, __REGISTRANT_CLIENT };
 
 // What the driver was asked, and what deviced answered the last request with.
 static unsigned int g_asked;
@@ -86,12 +91,14 @@ sys_device_register_response(struct gracht_message* message, oserr_t result, con
     return 0;
 }
 
+// A message of a process, or of a sender without credentials (0).
 static struct gracht_message
 __Message(uint64_t principal)
 {
     struct gracht_message message;
 
     memset(&message, 0, sizeof(message));
+    message.client = __REGISTRANT_CLIENT;
     if (principal != 0) {
         message.security.source = GRACHT_SECURITY_KERNEL;
         message.security.principal = principal;
@@ -274,7 +281,7 @@ __SecondRemoval(void)
     CHECK(child != NULL);
     child->Length = sizeof(*child);
     child->ParentId = g_hookDevice;
-    CHECK(DmDeviceCreate(child, 0, __REGISTRANT, &id) == OS_ENOENT);
+    CHECK(DmDeviceCreate(child, 0, &g_registrant, &id) == OS_ENOENT);
     free(child);
 }
 
@@ -289,6 +296,18 @@ __TestSecondRemoval(void)
     CHECK(__Unregister(g_hookDevice, __REGISTRANT, 0) == OS_EOK && g_asked == 1 && g_devices.count == 0);
     __ClearFixture();
     puts("Removal: a second removal, a request and a child are refused while the driver is asked passed");
+}
+
+// The registering process was told once, about this device alone.
+static void
+__CheckRegistrantTold(uuid_t id)
+{
+    char text[256];
+
+    CHECK(g_endedCount == 1 && g_endedEvents[0].DeviceId == id && g_endedEvents[0].Client == __REGISTRANT_CLIENT);
+    snprintf(text, sizeof(text), "DmDeviceDriverLost: device %u: process %llu is told that the driver has ended",
+             id, (unsigned long long)__REGISTRANT);
+    __CheckLine(OSSYSLOGLEVEL_TRACE, text);
 }
 
 struct __AnswerCase {
@@ -378,6 +397,9 @@ __TestWithoutDriver(void)
     puts("Removal: a device without a driver, and one whose driver still starts passed");
 }
 
+// A request of a driver that runs in deviced while a test goes on.
+static DmDevice_t* g_openRequest;
+
 static struct __TestDriver* g_exitingDriver;
 static unsigned int         g_exitAtSleep;
 
@@ -426,8 +448,11 @@ __TestDriverEndsWhileAsked(void)
         CHECK(__Unregister(id, __REGISTRANT, DEVICE_UNREGISTER_FLAG_DMA_ENDED) == OS_EOK);
         CHECK(g_asked == 1 && g_devices.count == 1);
         // The other USB device has lost its driver too, but nothing proves that
-        // its controller has stopped.
+        // its controller has stopped. The registering process hears of that one, and
+        // not of the device it is removing.
         CHECK(DmDeviceFindLocked(second)->State == DmDeviceNoDriver);
+        CHECK(DmDeviceFindLocked(second)->ClientNotice == DmClientNoticeDue);
+        __CheckRegistrantTold(second);
         __CheckClientsTold(id);
         snprintf(text, sizeof(text), "DmDeviceDriverLost: device %u is being removed, its removal cleans up after "
                  "the driver", id);
@@ -529,6 +554,8 @@ __TestRemovalDuringExitJob(void)
     printf("overlapping cleanups: %u rounds, removal answered %u, %u errors\n",
            rounds, g_answer, __CountLevel(OSSYSLOGLEVEL_ERROR));
     CHECK(rounds < 10 && g_answer == OS_EOK && g_asked == 0);
+    // The exit job had no proof and told no client. The removal has it.
+    __CheckClientsTold(g_overlapDevice);
     CHECK(DmDeviceFindLocked(g_overlapDevice) == NULL);
     __CheckQuiet();
     __ClearFixture();
@@ -550,9 +577,213 @@ __TestRemovalAfterExitJobGaveUp(void)
     __RunQueuedJobs();
     CHECK(request->State == DmDeviceDriverEnded && request->DriverId == __DRIVER_HANDLE);
     DmDeviceRequestRelease(request);
-    CHECK(__Unregister(id, __REGISTRANT, 0) == OS_EOK && g_asked == 0 && g_devices.count == 0);
+    // The bus must end the transfers of the driver all the same.
+    __CheckRegistrantTold(id);
+    CHECK(g_goneCount == 0);
+    CHECK(__Unregister(id, __REGISTRANT, DEVICE_UNREGISTER_FLAG_DMA_ENDED) == OS_EOK);
+    CHECK(g_asked == 0 && g_devices.count == 0);
+    __CheckClientsTold(id);
     __ClearFixture();
     puts("Removal: a device that the exit job gave up on passed");
+}
+
+// Lets the process of a driver end, and runs the job of its exit.
+static void
+__EndProcess(struct __TestDriver* driver)
+{
+    __DeliverExit(driver->Driver->Process, driver->Driver->Principal, 0, 0);
+    __RunQueuedJobs();
+}
+
+// The driver of a device ends. The process that registered the device is told, once
+// the driver is cleared. It removes the device, and the clients hear of it then, when
+// the bus has given the proof.
+static void
+__TestDriverEndedFirst(void)
+{
+    static const unsigned int flags[] = { DEVICE_UNREGISTER_FLAG_DMA_ENDED, 0 };
+
+    for (unsigned int i = 0; i < 2; i++) {
+        struct __TestDriver* driver = __RemovalFixture();
+        uuid_t               id = __UsbDevice(__REGISTRANT, UUID_INVALID);
+        DmDevice_t*          device = DmDeviceFindLocked(id);
+
+        __Bind(id, driver);
+        __EndProcess(driver);
+        __CheckRegistrantTold(id);
+        CHECK(device->State == DmDeviceNoDriver && device->DriverId == UUID_INVALID && device->Protocols.count == 0);
+        CHECK(g_goneCount == 0 && device->ClientNotice == DmClientNoticeDue);
+
+        // A second event of processd changes nothing.
+        __EndProcess(driver);
+        CHECK(g_endedCount == 1);
+
+        CHECK(__Unregister(id, __REGISTRANT, flags[i]) == OS_EOK && g_asked == 0 && g_devices.count == 0);
+        if (flags[i] != 0) {
+            __CheckClientsTold(id);
+            __CheckRemovedLine(id, UUID_INVALID, OS_EOK, "stopped", 0);
+        } else {
+            CHECK(g_goneCount == 0);
+        }
+        CHECK(g_endedCount == 1);
+        __CheckQuiet();
+        __ClearFixture();
+    }
+    puts("Driver ended: the registering process is told, and the clients when it removes the device passed");
+}
+
+// Clients that do not know the device, or were told already, get nothing.
+static void
+__TestNoNotice(void)
+{
+    struct __TestDriver* driver = __RemovalFixture();
+    uuid_t               id = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    Device_t*            description = calloc(1, sizeof(*description));
+
+    // The driver announced no protocol.
+    DmDeviceFindLocked(id)->DriverId = driver->Driver->Handle;
+    DmDeviceFindLocked(id)->DriverPrincipal = driver->Driver->Principal;
+    CHECK(__RegisterDeviceForDriver(driver->Driver, id) == OS_EOK);
+    __EndProcess(driver);
+    __CheckRegistrantTold(id);
+    CHECK(__Unregister(id, __REGISTRANT, DEVICE_UNREGISTER_FLAG_DMA_ENDED) == OS_EOK && g_goneCount == 0);
+    __ClearFixture();
+
+    // The DMA of another kind of device ends with its driver. The clients are told
+    // at once, and not again.
+    driver = __RemovalFixture();
+    CHECK(description != NULL);
+    description->Length = sizeof(*description);
+    __UsbDevice(__REGISTRANT, UUID_INVALID);
+    CHECK(DmDeviceCreate(description, 0, &g_registrant, &id) == OS_EOK);
+    __Bind(id, driver);
+    __EndProcess(driver);
+    __CheckRegistrantTold(id);
+    __CheckClientsTold(id);
+    CHECK(__Unregister(id, __REGISTRANT, DEVICE_UNREGISTER_FLAG_DMA_ENDED) == OS_EOK && g_goneCount == 1);
+    __ClearFixture();
+
+    // A lease that is still held means that DMA may run, whatever the bus says.
+    driver = __RemovalFixture();
+    id = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    __Bind(id, driver);
+    __EndProcess(driver);
+    CHECK(DmDeviceFindLocked(id)->ClientNotice == DmClientNoticeDue);
+    DmDeviceFindLocked(id)->DmaLeases = 1;
+    CHECK(DmDeviceReleaseDriver(id, DmDmaProofBus) == OS_EOK && g_goneCount == 0);
+    DmDeviceFindLocked(id)->DmaLeases = 0;
+    CHECK(DmDeviceReleaseDriver(id, DmDmaProofBus) == OS_EOK && g_goneCount == 1);
+    // The clients are told once.
+    CHECK(DmDeviceReleaseDriver(id, DmDmaProofBus) == OS_EOK && g_goneCount == 1);
+    __ClearFixture();
+    puts("Driver ended: no second device_update, none without a protocol and none with a lease passed");
+}
+
+// Who is not told that a driver has ended.
+static void
+__TestRegistrantNotTold(void)
+{
+    struct __TestDriver* driver = __RemovalFixture();
+    uuid_t               published = __Device(UUID_INVALID, NULL);
+    uuid_t               anonymous = __UsbDevice(0, UUID_INVALID);
+    uuid_t               queued = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    uuid_t               own = __UsbDevice(driver->Driver->Principal, UUID_INVALID);
+
+    // A device of deviced itself, one of a sender without credentials, one that the
+    // driver never got, and one that the driver registered itself.
+    __Bind(published, driver);
+    __Bind(anonymous, driver);
+    __Bind(own, driver);
+    DmDeviceFindLocked(queued)->State = DmDeviceDriverRequested;
+    CHECK(__RegisterDeviceForDriver(driver->Driver, queued) == OS_EOK);
+    __EndProcess(driver);
+    CHECK(driver->Driver->State == DmDriverState_EXITED && g_endedCount == 0);
+    CHECK(DmDeviceFindLocked(own)->State == DmDeviceNoDriver);
+    CHECK(DmDeviceFindLocked(queued)->State == DmDeviceNoDriver);
+    __CheckQuiet();
+    __ClearFixture();
+
+    // During a system shutdown the devices are left as they are.
+    driver = __RemovalFixture();
+    __Bind(__UsbDevice(__REGISTRANT, UUID_INVALID), driver);
+    CHECK(DmDriversShutdownBegin() == DmShutdownNone);
+    __EndProcess(driver);
+    CHECK(driver->Driver->State == DmDriverState_EXITED && g_endedCount == 0);
+    __ClearFixture();
+    puts("Driver ended: a published device, a queued one, one of the driver itself and a shutdown passed");
+}
+
+// The registration of the client and the send can fail. Each gives one warning.
+static void
+__TestRegistrantUnreachable(void)
+{
+    struct __TestDriver* driver = __RemovalFixture();
+    uuid_t               id;
+
+    // The device works without the event.
+    g_failRegisterClient = 1;
+    id = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    CHECK(__CountLevel(OSSYSLOGLEVEL_WARNING) == 1 && DmDeviceFindLocked(id)->RegistrantClient == GRACHT_CONN_INVALID);
+    __Bind(id, driver);
+    __EndProcess(driver);
+    CHECK(g_endedCount == 0 && __CountLevel(OSSYSLOGLEVEL_WARNING) == 2);
+    CHECK(__Unregister(id, __REGISTRANT, 0) == OS_EOK);
+    __ClearFixture();
+
+    driver = __RemovalFixture();
+    id = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    __Bind(id, driver);
+    g_failEnded = 1;
+    __EndProcess(driver);
+    CHECK(g_endedCount == 1 && __CountLevel(OSSYSLOGLEVEL_WARNING) == 1);
+    CHECK(DmDeviceFindLocked(id)->State == DmDeviceNoDriver);
+    __ClearFixture();
+    puts("Driver ended: a client that cannot be registered and a failed send passed");
+}
+
+static uuid_t g_innerDevice;
+
+// The registering process removes the second device of the ended driver, before the
+// exit job has reached it. A hub with another hub behind it is such a case.
+static void
+__RemoveInnerInSleep(void)
+{
+    if (g_innerDevice != UUID_INVALID) {
+        uuid_t id = g_innerDevice;
+
+        g_innerDevice = UUID_INVALID;
+        CHECK(DmDeviceFindLocked(id)->State == DmDeviceDriverRequested);
+        CHECK(__Unregister(id, __REGISTRANT, DEVICE_UNREGISTER_FLAG_DMA_ENDED) == OS_EOK);
+        CHECK(DmDeviceFindLocked(id) == NULL);
+    }
+    if (g_openRequest != NULL) {
+        DmDeviceRequestRelease(g_openRequest);
+        g_openRequest = NULL;
+    }
+}
+
+static void
+__TestRemovalBeforeExitJob(void)
+{
+    struct __TestDriver* driver = __RemovalFixture();
+    uuid_t               outer = __UsbDevice(__REGISTRANT, UUID_INVALID);
+    uuid_t               inner = __UsbDevice(__REGISTRANT, UUID_INVALID);
+
+    __Bind(outer, driver);
+    __Bind(inner, driver);
+    // The request holds the exit job up at the first device.
+    CHECK(DmDeviceRequestAcquire(outer, &g_openRequest) == OS_EOK);
+    g_innerDevice = inner;
+    g_sleepHook = __RemoveInnerInSleep;
+    __EndProcess(driver);
+    // The ended driver was not asked, and nobody handled the device a second time.
+    CHECK(g_asked == 0 && DmDeviceFindLocked(outer)->State == DmDeviceNoDriver);
+    __CheckClientsTold(inner);
+    __CheckRegistrantTold(outer);
+    __CheckQuiet();
+    g_sleepHook = NULL;
+    __ClearFixture();
+    puts("Driver ended: a device that is removed before the exit job reaches it passed");
 }
 
 // Any process can register a device of another kind than USB. The DMA of such a
@@ -567,7 +798,7 @@ __TestToldForEveryKind(void)
 
     CHECK(description != NULL);
     description->Length = sizeof(*description);
-    CHECK(DmDeviceCreate(description, 0, __REGISTRANT, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(description, 0, &g_registrant, &id) == OS_EOK);
     CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionGeneric);
     __Bind(id, driver);
     // The same device gets the event when its driver ends (__DmaHasEnded).
@@ -581,7 +812,7 @@ __TestToldForEveryKind(void)
     description = calloc(1, sizeof(*description));
     CHECK(description != NULL);
     description->Length = sizeof(*description);
-    CHECK(DmDeviceCreate(description, 0, __REGISTRANT, &id) == OS_EOK);
+    CHECK(DmDeviceCreate(description, 0, &g_registrant, &id) == OS_EOK);
     __Bind(id, driver);
     CHECK(__Unregister(id, __REGISTRANT, 0) == OS_EOK && g_asked == 2 && g_goneCount == 1);
 
@@ -667,7 +898,7 @@ __TestLastDeviceId(void)
     CHECK(device != NULL);
     device->Length = sizeof(*device);
     for (unsigned int i = 0; i < 2; i++) {
-        CHECK(DmDeviceCreate(device, 0, __REGISTRANT, &id) == OS_EOVERFLOW && id == UUID_INVALID);
+        CHECK(DmDeviceCreate(device, 0, &g_registrant, &id) == OS_EOVERFLOW && id == UUID_INVALID);
     }
     free(device);
     CHECK(g_devices.count == 1 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 2);
@@ -691,6 +922,8 @@ __TestRemovalAfterExitJob(void)
     (void)__ExitDriver("exit-first", 0x7010, 516, __ExitPrincipal(16), 1, 917);
     exitDevice = &g_exitDevices[0];
     DmDeviceFindLocked(exitDevice->Id)->RegistrantPrincipal = __REGISTRANT;
+    DmDeviceFindLocked(exitDevice->Id)->RegistrantClient = __REGISTRANT_CLIENT;
+    (void)__UsbDevice(__REGISTRANT, UUID_INVALID);
     __DeliverExit(516, __ExitPrincipal(16), 0, 0);
     __RunQueuedJobs();
     CHECK(exitDevice->Lost == 1 && g_goneCount == 1);
@@ -698,13 +931,12 @@ __TestRemovalAfterExitJob(void)
     // The DMA record belongs to the test, so the removal must not free it.
     g_dmDmaState.Devices = NULL;
     CHECK(__Unregister(exitDevice->Id, __REGISTRANT, 0) == OS_EOK);
-    CHECK(g_asked == 0 && exitDevice->Lost == 1 && g_goneCount == 1 && g_devices.count == 0);
+    CHECK(g_asked == 0 && exitDevice->Lost == 1 && g_goneCount == 1 && g_devices.count == 1);
     __CheckQuiet();
     __ClearFixture();
     puts("Removal: the steps of the exit job do not run a second time passed");
 }
 
-static DmDevice_t*  g_openRequest;
 static unsigned int g_returnAtSleep;
 
 static void
@@ -781,6 +1013,11 @@ main(void)
     __TestRemovalDuringExitJob();
     __TestRemovalAfterExitJobGaveUp();
     __TestRemovalAfterExitJob();
+    __TestDriverEndedFirst();
+    __TestNoNotice();
+    __TestRegistrantNotTold();
+    __TestRegistrantUnreachable();
+    __TestRemovalBeforeExitJob();
     __TestToldForEveryKind();
     __TestClientsTold();
     __TestLastDeviceId();

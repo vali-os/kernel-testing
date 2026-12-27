@@ -20,6 +20,7 @@
  */
 
 #include <bus/pci/host-private.h>
+#include <bus/pci/config.h>
 #include <bus/pci/device.h>
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/interrupts.h>
@@ -118,8 +119,10 @@ PciProbeBars(
     _In_  uint32_t           headerType,
     _Out_ struct PciBar      bars[PCI_BAR_COUNT])
 {
-    (void)host;
-    (void)device;
+    // The probe tells a host bridge from the class that the scan passes on.
+    CHECK(device->Base.Class == PciRead8(host, device->Bus, device->Slot, device->Function, PCI_CLASS_OFFSET));
+    CHECK(device->Base.Subclass == PciRead8(host, device->Bus, device->Slot, device->Function,
+        PCI_SUBCLASS_OFFSET));
     (void)headerType;
     memset(bars, 0, sizeof(struct PciBar) * PCI_BAR_COUNT);
 }
@@ -218,17 +221,38 @@ struct __HwNode {
     int          FaultOnExtendedRead;
     int          IgnoreBusNumberWrites;
     int          DeadCapabilityReads;
+    // The command register reads all ones.
+    int          DeadCommandReads;
+    // The bus numbers read all ones after this many reads, or never when 0.
+    unsigned int DeadBusNumbersAfter;
+    // Writes to the expansion ROM register, and whether they are lost.
+    unsigned int RomWrites;
+    int          StuckRom;
     // Offset of the PCI Express capability, or 0 without one.
     uint8_t      ExpressOffset;
     uint8_t      Config[PCI_EXPRESS_CONFIG_SPACE_SIZE];
 };
 
 static struct __HwNode g_hw[MAX_NODES];
+
+#define PCI_AML_CONFIG g_hw
+#include "pci_aml_model.inc"
+
+static uint8_t*
+__AmlCommand(
+    _In_ unsigned int index)
+{
+    return index < MAX_NODES && g_hw[index].Used ? &g_hw[index].Config[PCI_COMMAND_OFFSET] : NULL;
+}
+
 static PciHost_t       g_host;
 static PciDevice_t     g_root;
 static unsigned int    g_configReads;
 // Reads that touch the link status or slot status register of a function.
 static unsigned int    g_portStatusReads;
+// Reads of the bus numbers of a function with DeadBusNumbersAfter set. It is
+// not in the node, as the AML model compares the nodes.
+static unsigned int    g_busNumberReads;
 
 static uint16_t
 __ReadLe16(
@@ -367,6 +391,7 @@ __HwRead(
     struct __HwNode* node;
 
     CHECK(++g_configReads < 20000);
+    __AmlAccess();
     node = __RouteConfig(-1, host->Identification.BusStart, bus, slot, function);
     if (node == NULL) {
         return (size_t)-1;
@@ -375,6 +400,13 @@ __HwRead(
         CHECK(0 && "standard capability walk read into extended configuration space");
     }
     if (node->DeadCapabilityReads && reg >= PCI_CAPABILITY_LIST_MIN_OFFSET) {
+        return (size_t)-1;
+    }
+    if (node->DeadCommandReads && reg == PCI_COMMAND_OFFSET) {
+        return (size_t)-1;
+    }
+    if (node->DeadBusNumbersAfter != 0 && reg == PCI_BRIDGE_BUS_NUMBERS_OFFSET &&
+        ++g_busNumberReads > node->DeadBusNumbersAfter) {
         return (size_t)-1;
     }
     if (__IsPortStatusRead(node, reg, width)) {
@@ -402,12 +434,20 @@ __HwWrite(
 {
     struct __HwNode* node;
 
+    __AmlAccess();
+    __AmlCheckWrite();
     node = __RouteConfig(-1, host->Identification.BusStart, bus, slot, function);
     if (node == NULL) {
         return;
     }
     if (node->IgnoreBusNumberWrites && reg == PCI_BRIDGE_BUS_NUMBERS_OFFSET) {
         return;
+    }
+    if (reg == PCI_ROM_OFFSET || reg == PCI_BRIDGE_ROM_OFFSET) {
+        node->RomWrites++;
+        if (node->StuckRom) {
+            return;
+        }
     }
 
     if (width == 1) {
@@ -446,6 +486,7 @@ __ResetModel(
     _In_ uint8_t busStart,
     _In_ uint8_t busEnd)
 {
+    __AmlCheckEnd();
     __FreeDiscoveredDevices();
     memset(g_hw, 0, sizeof(g_hw));
     memset(&g_host, 0, sizeof(g_host));
@@ -455,6 +496,7 @@ __ResetModel(
     g_failAllocationAt = 0;
     g_configReads = 0;
     g_portStatusReads = 0;
+    g_busNumberReads = 0;
     g_warnings = 0;
     g_traces = 0;
     g_warningSubstring = NULL;
@@ -1186,7 +1228,19 @@ __TestAttachAfterPlacement(void)
     device = g_pciDevices.head->value;
     CHECK(device->AttachmentStatus == OS_EOK);
 
-    // BARs that need nothing are attached during the scan on either host.
+    // A complete ACPI host may still move a BAR that looks fine, so every handled
+    // function waits there.
+    for (g_barNeedsAddress = 0; g_barNeedsAddress < 2; g_barNeedsAddress++) {
+        __ResetModel(0, 16);
+        (void)__AddFunction(-1, 0, 0, 0x3000, 0, 0);
+        g_host.Resources.Policy = PciHostWindowsKeepAndFill;
+        PciCheckBus(&g_root, 0);
+        CHECK(g_pciDevices.count == 1 && g_attachCalls == 1);
+        device = g_pciDevices.head->value;
+        CHECK(device->AttachmentStatus == OS_EBUSY && device->Attachment == NULL);
+    }
+
+    // BARs that need nothing are attached during the scan on the other hosts.
     __ResetModel(0, 16);
     (void)__AddFunction(-1, 0, 0, 0x3000, 0, 0);
     g_barNeedsAddress = 0;
@@ -1254,6 +1308,139 @@ __TestTranslatedHostPreparation(void)
     __FreeDiscoveredDevices();
 }
 
+// AML runs whenever the scan does not hold the critical section. It must see
+// finished registers only, and none of its own changes may be lost. The scan
+// turns ACS on, turns bus mastering and INTx off, handles a function and
+// numbers a bridge here.
+static void
+__TestCriticalSection(void)
+{
+    int rootPort;
+    int endpoint;
+    int plain;
+    int pending;
+    int behind;
+
+    __ResetModel(0, 16);
+    g_host.AcpiRootId = 3;
+    g_host.AcpiDmaStatus = OS_EOK;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    __BuildFirmwareState(&rootPort, &endpoint, &plain);
+    pending = __AddFunction(-1, 9, 0, 0x4000, 1, 0);
+    behind = __AddFunction(pending, 0, 0, 0x4001, 0, 0);
+    __WriteLe16(&g_hw[behind].Config[PCI_COMMAND_OFFSET], PCI_COMMAND_BUSMASTER);
+    g_useHandler = 1;
+
+    __AmlStart();
+    PciCheckBus(&g_root, 0);
+    PciNumberPendingBridges(&g_host);
+    __AmlStop();
+    CHECK(g_pciDevices.count == 5);
+    CHECK(__AcsControl(rootPort) == PCI_ACS_ISOLATION_BITS && __AcsControl(endpoint) == PCI_ACS_ISOLATION_BITS);
+    CHECK(__Command(endpoint) == (PCI_COMMAND_MMIO | PCI_COMMAND_INTDISABLE));
+    CHECK(__Command(behind) == PCI_COMMAND_INTDISABLE);
+    g_useHandler = 0;
+    __FreeDiscoveredDevices();
+}
+
+// A register that can't be read ends its group early. The critical section must
+// be free afterwards, or AML and every driver would wait for ever.
+static void
+__TestUnreadableRegisters(void)
+{
+    PciDevice_t* device;
+    int          dead;
+    int          behind;
+
+    // The command register of a function on a translated host.
+    __ResetModel(0, 16);
+    g_host.AcpiRootId = 3;
+    g_host.AcpiDmaStatus = OS_EOK;
+    g_host.AcpiDma.Flags = ACPI_PCI_DMA_TRANSLATED;
+    dead = __AddFunction(-1, 0, 0, 0x5000, 0, 0);
+    g_hw[dead].DeadCommandReads = 1;
+    (void)__AddFunction(-1, 1, 0, 0x5001, 0, 0);
+    g_warningSubstring = "command register of 0:0:0.0 could not be read";
+    __AmlStart();
+    PciCheckBus(&g_root, 0);
+    __AmlStop();
+    CHECK(g_warnings == 1 && g_warningSubstringMatches == 1);
+    CHECK(g_pciDevices.count == 2);
+
+    // The bus numbers of a bridge that gets new ones. The header and the scan
+    // of the secondary bus read them, and the third read is the one before the
+    // write.
+    __ResetModel(0, 16);
+    dead = __AddFunction(-1, 0, 0, 0x5002, 1, 0);
+    g_hw[dead].DeadBusNumbersAfter = 2;
+    behind = __AddFunction(dead, 0, 0, 0x5003, 0, 0);
+    g_warningSubstring = "__PciWriteBusNumbers: bus numbers of 0:0:0.0 could not be read";
+    __AmlStart();
+    PciCheckBus(&g_root, 0);
+    PciNumberPendingBridges(&g_host);
+    __AmlStop();
+    CHECK(g_busNumberReads == 3);
+    CHECK(g_warnings == 1 && g_warningSubstringMatches == 1);
+    CHECK(__ReadLe32(&g_hw[dead].Config[PCI_BRIDGE_BUS_NUMBERS_OFFSET]) == 0);
+    CHECK(g_hw[behind].Used && g_pciDevices.count == 1);
+    device = g_pciDevices.head->value;
+    CHECK(device->BusNumbers == PciBridgeBusesUnavailable);
+    __FreeDiscoveredDevices();
+}
+
+// The scan turns an expansion ROM off that firmware left on, on an ACPI host. The
+// address stays, and nothing is written to any other ROM register.
+static void
+__TestExpansionRom(void)
+{
+    static const struct {
+        uint8_t  HeaderType;
+        uint32_t Rom;
+        uint32_t BridgeRom;
+        int      IsWritten;
+    } cases[] = {
+        { PCI_HEADER_TYPE_NORMAL, 0xC0000001, 0x12345601, 1 },
+        { PCI_HEADER_TYPE_NORMAL | PCI_HEADER_TYPE_MULTIFUNCTION, 0xC0000001, 0, 1 },
+        { PCI_HEADER_TYPE_NORMAL, 0xC0000000, 0x12345601, 0 },
+        { PCI_HEADER_TYPE_NORMAL, 0xFFFFFFFF, 0, 0 },
+        { PCI_HEADER_TYPE_BRIDGE, 0x12345601, 0xC0000001, 2 },
+        { PCI_HEADER_TYPE_BRIDGE, 0x12345601, 0xC0000000, 0 },
+        { PCI_HEADER_TYPE_CARDBUS, 0xC0000001, 0xC0000001, 0 },
+    };
+    int node;
+
+    for (size_t i = 0; i < SIZEOF_ARRAY(cases); i++) {
+        for (unsigned int acpi = 0; acpi < 2; acpi++) {
+            __ResetModel(0, 16);
+            g_host.AcpiRootId = acpi;
+            node = __AddFunction(-1, 0, 0, 0x6000, 0, 0);
+            g_hw[node].Config[PCI_HEADER_TYPE_OFFSET] = cases[i].HeaderType;
+            __WriteLe32(&g_hw[node].Config[PCI_ROM_OFFSET], cases[i].Rom);
+            __WriteLe32(&g_hw[node].Config[PCI_BRIDGE_ROM_OFFSET], cases[i].BridgeRom);
+            __AmlStart();
+            PciCheckBus(&g_root, 0);
+            __AmlStop();
+            CHECK(g_warnings == 0 && g_pciDevices.count == 1);
+            CHECK(g_hw[node].RomWrites == (acpi && cases[i].IsWritten ? 1 : 0));
+            CHECK(__ReadLe32(&g_hw[node].Config[PCI_ROM_OFFSET]) ==
+                (acpi && cases[i].IsWritten == 1 ? cases[i].Rom & ~1U : cases[i].Rom));
+            CHECK(__ReadLe32(&g_hw[node].Config[PCI_BRIDGE_ROM_OFFSET]) ==
+                (acpi && cases[i].IsWritten == 2 ? cases[i].BridgeRom & ~1U : cases[i].BridgeRom));
+        }
+    }
+
+    // A ROM that stays on has one warning.
+    __ResetModel(0, 16);
+    g_host.AcpiRootId = 1;
+    node = __AddFunction(-1, 0, 0, 0x6000, 0, 0);
+    __WriteLe32(&g_hw[node].Config[PCI_ROM_OFFSET], 0xC0000001);
+    g_hw[node].StuckRom = 1;
+    g_warningSubstring = "expansion ROM of 0:0:0.0 stays on, register 0xc0000001";
+    PciCheckBus(&g_root, 0);
+    CHECK(g_warnings == 1 && g_warningSubstringMatches == 1 && g_pciDevices.count == 1);
+    __FreeDiscoveredDevices();
+}
+
 int
 main(void)
 {
@@ -1264,9 +1451,13 @@ main(void)
     __TestScanRecovery();
     __TestTranslatedHostPreparation();
     __TestAttachAfterPlacement();
+    __TestCriticalSection();
+    __TestUnreadableRegisters();
+    __TestExpansionRom();
+    __AmlCheckEnd();
     puts("PCI link scan: capabilities, link checks, down links that read as all ones, slot limits, "
          "bridge numbering, scan recovery, "
-         "translated host preparation and attach after BAR placement passed");
+         "translated host preparation, attach after BAR placement, the critical section, unreadable registers and expansion ROMs passed");
     return 0;
 }
 

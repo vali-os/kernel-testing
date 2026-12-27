@@ -16,13 +16,16 @@
  *
  * Board test service for the native Raspberry Pi 4 and 5 display driver.
  * Finds the display driver through deviced, opens a control session, creates
- * two 1920x1080 XRGB8888 images, paints image 0 red, displays it, flips to
- * image 1, verifies presented and released events, and leaves image 1
- * visible on HDMI0.
+ * two XRGB8888 images of the size of the output's mode, paints image 0 red,
+ * displays it, flips to image 1, verifies presented and released events, and
+ * leaves image 1 visible on HDMI0.
  *
  * A service gets no command line, so the mode is built into the program as
  * the text DISPLAYTEST_ARGUMENTS (testing/sdtransfer_image.py --arguments):
  * - "" or "color-bars": the CPU paints SMPTE color bars into image 1.
+ * - "color-bars-end": as color-bars, and the process ends 10 seconds later without
+ *   close. The log of syslogd then comes back to the screen. For the run on QEMU
+ *   (testing/fb_display_boot.py).
  * - "gpu-present": the program shares image 1 with the graphics service
  *   (share_image), and the V3D renders a square into it (gpu_present.c).
  *   The program waits for the GPU jobs itself, then presents image 1. That
@@ -51,6 +54,9 @@
  * - "hotplug": the program asks for the HDMI cable to be pulled and put back, and checks
  *   the events of the display module and the pictures around them (hotplug.c, HP11 of
  *   docs/display-hotplug-design.md).
+ * - "console-back": the program lets the screen go back to the log of syslogd, first after
+ *   its own session and then after a child process that crashed with its picture on the
+ *   screen (console_back.c, stage 7c of docs/display-console-design.md).
  *
  * Every mode tries apply_state again while the display module answers that an earlier
  * list was not taken yet (apply.c).
@@ -81,6 +87,7 @@
 #include "../displayclient/device_search.h"
 #include "../displayclient/display_session.h"
 #include "apply.h"
+#include "console_back.h"
 #include "gpu_present.h"
 #include "graphics_end.h"
 #include "hotplug.h"
@@ -95,6 +102,10 @@
 #define __STRIDE_ALIGNMENT 64U
 #define __ALIGN_UP(value, alignment) ((((value) + (alignment) - 1U) / (alignment)) * (alignment))
 #define __EVENT_WAIT_SECONDS 5U
+
+// How long the color-bars-end mode leaves the bars on the screen. The boot runner looks at
+// the log a few times a second and stops the machine for its picture.
+#define __BARS_HOLD_SECONDS 10U
 
 // How long the gpu-present mode waits for the GPU jobs. The 16 clears of one
 // tile each take far less. The driver's hang check resets a GPU that does
@@ -114,20 +125,20 @@
 // none.
 #define __PRESENT_REQUEST_ID 1ULL
 
-// The contract version of the session-end, the modes and the hotplug mode, the newest
-// one.
+// The contract version of the session-end, the modes, the hotplug and the console-back
+// mode, the newest one.
 // Every version carries the token of the session handle in the reply of open.
 #define __DISPLAY_NEWEST_VERSION 3U
 
 // The path processd starts the program from (services/processd/services/
-// discover.c), which the session-end and the graphics-end mode start their
-// child from as well.
+// discover.c), which the session-end, the graphics-end and the console-back mode
+// start their child from as well.
 #define __PROGRAM_PATH "/initfs/services/displaytest.dll"
 
 // The longest command line the program reads, and the child's arguments.
 #define __COMMAND_LINE_BYTES 256U
 
-// The child_exited events the session-end and the graphics-end mode keep.
+// The child_exited events that the modes with a child keep.
 #define __CHILD_EXITS 4U
 
 // The output_changed events that are kept until the hotplug mode takes them. A cable that
@@ -147,12 +158,14 @@ static_assert(sizeof(struct vali_link_message) <= sizeof(union V3dTestMessage),
 enum __Mode {
     __ModeUnknown = 0,
     __ModeColorBars,
+    __ModeColorBarsEnd,
     __ModeGpuPresent,
     __ModeGpuRenderWait,
     __ModeSessionEnd,
     __ModeGraphicsEnd,
     __ModeModes,
-    __ModeHotplug
+    __ModeHotplug,
+    __ModeConsoleBack
 };
 
 struct __DisplayEvents {
@@ -186,9 +199,9 @@ enum __ChildExitState {
 };
 
 /**
- * The child_exited events of the session-end and the graphics-end mode, from
- * the event handler, which runs on the job of the Gracht server. An event can come before the
- * answer to the spawn, so they are kept by process and looked up later.
+ * The child_exited events of the session-end, the graphics-end and the console-back mode,
+ * from the event handler, which runs on the job of the Gracht server. An event can come
+ * before the answer to the spawn, so they are kept by process and looked up later.
  */
 struct __ChildExits {
     struct usched_mtx Lock;
@@ -455,15 +468,19 @@ __ReleaseImage(
     _In_ const struct ctt_displayobjectref*  image)
 {
     struct vali_link_message msg = VALI_MSG_INIT_HANDLE(driverId);
-    oserr_t                  status = OS_EOK;
+    oserr_t                  status;
+    oserr_t                  answer = OS_EOK;
     int                      result;
 
     result = ctt_display_release_image(GetGrachtClient(), &msg.base, session, image);
-    if (result != 0 ||
-        gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC) != 0 ||
-        ctt_display_release_image_result(GetGrachtClient(), &msg.base, &status) != 0 ||
-        status != OS_EOK) {
-        ERROR("displaytest: releasing the image in slot %u failed: status=%u ipc=%i", image->Slot, status, result);
+    status = DisplayClientAwait(&msg, result, "release_image");
+    if (status != OS_EOK) {
+        ERROR("displaytest: the image in slot %u may not be released", image->Slot);
+        return;
+    }
+    result = ctt_display_release_image_result(GetGrachtClient(), &msg.base, &answer);
+    if (result != 0 || answer != OS_EOK) {
+        ERROR("displaytest: releasing the image in slot %u failed: status=%u ipc=%i", image->Slot, answer, result);
     }
 }
 
@@ -528,14 +545,9 @@ __CreateImage(
     desc.Offset = 0U;
 
     result = ctt_display_create_image(GetGrachtClient(), &msg.base, session, creationId, &desc);
-    if (result != 0) {
-        ERROR("displaytest: sending create_image failed: %i", result);
-        return OS_EPROTOCOL;
-    }
-    result = gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    if (result != 0) {
-        ERROR("displaytest: awaiting create_image failed: %i", result);
-        return OS_EPROTOCOL;
+    status = DisplayClientAwait(&msg, result, "create_image");
+    if (status != OS_EOK) {
+        return status;
     }
     result = ctt_display_create_image_result(GetGrachtClient(), &msg.base, &status, &ref, &wireToken, &size);
     if (result != 0) {
@@ -766,6 +778,9 @@ __ParseMode(
     if (strcmp(arguments, "") == 0 || strcmp(arguments, "color-bars") == 0) {
         return __ModeColorBars;
     }
+    if (strcmp(arguments, "color-bars-end") == 0) {
+        return __ModeColorBarsEnd;
+    }
     if (strcmp(arguments, "gpu-present") == 0) {
         return __ModeGpuPresent;
     }
@@ -783,6 +798,9 @@ __ParseMode(
     }
     if (strcmp(arguments, "hotplug") == 0) {
         return __ModeHotplug;
+    }
+    if (strcmp(arguments, "console-back") == 0) {
+        return __ModeConsoleBack;
     }
     return __ModeUnknown;
 }
@@ -915,14 +933,9 @@ __ApplyOnce(
 
     result = ctt_display_apply_state(GetGrachtClient(), &msg.base, &apply->Display->Session.Reference, 0U,
                                      &apply->State);
-    if (result != 0) {
-        ERROR("displaytest: sending apply_state failed: %i", result);
-        return OS_EPROTOCOL;
-    }
-    result = gracht_client_await(GetGrachtClient(), &msg.base, GRACHT_AWAIT_ASYNC);
-    if (result != 0) {
-        ERROR("displaytest: awaiting apply_state failed: %i", result);
-        return OS_EPROTOCOL;
+    status = DisplayClientAwait(&msg, result, "apply_state");
+    if (status != OS_EOK) {
+        return status;
     }
     result = ctt_display_apply_state_result(GetGrachtClient(), &msg.base, &status);
     if (result != 0) {
@@ -1078,21 +1091,51 @@ __ShareImage(
     return OS_EOK;
 }
 
-static void
+/**
+ * @brief Shows image 0 in red and then the color bars.
+ * @return OS_EOK after the PASS line. A failure is logged.
+ */
+static oserr_t
 __RunColorBars(
     _In_ const struct __Display* display)
 {
     struct __TestImage images[2];
+    oserr_t            status;
 
     memset(images, 0, sizeof(images));
-    if (__ShowFirstImage(display, images) != OS_EOK) {
-        return;
+    status = __ShowFirstImage(display, images);
+    if (status != OS_EOK) {
+        return status;
     }
     __PaintColorBars(&images[1]);
-    if (__FlipToSecondImage(display, images) != OS_EOK) {
-        return;
+    status = __FlipToSecondImage(display, images);
+    if (status != OS_EOK) {
+        return status;
     }
     NOTICE("displaytest: PASS color bars active on HDMI0");
+    return OS_EOK;
+}
+
+/**
+ * @brief Runs the color-bars mode, leaves the bars on the screen for a while and ends the
+ * process without close. A run that failed does not end it, as in the color-bars mode.
+ */
+static void
+__RunColorBarsEnd(
+    _In_ const struct __Display* display)
+{
+    if (__RunColorBars(display) != OS_EOK) {
+        return;
+    }
+    if (usched_job_sleep_us((uint64_t)__BARS_HOLD_SECONDS * 1000000U) != 0) {
+        ERROR("displaytest: FAIL color-bars-end: sleeping while the color bars are shown failed: %i", errno);
+        return;
+    }
+
+    // syslogd draws the debug level, but not the level of NOTICE. So this line is on the
+    // screen when the log is back, and an old frame of the log does not have it.
+    DEBUG("displaytest: color-bars-end: ending without close, the log should come back to the screen");
+    exit(0);
 }
 
 /**
@@ -1960,6 +2003,80 @@ __RunHotplug(
     (void)DisplayHotplugRun(&calls);
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// The calls of the console-back mode on Vali (console_back.h). Their context is the one of
+// the modes mode, and the session and the child are handled as in the session-end mode.
+
+static oserr_t
+__ConsoleBackOpen(
+    _In_  void*     context,
+    _Out_ uint32_t* modeCountOut)
+{
+    struct __ModesContext* modes = context;
+    oserr_t                status;
+
+    status = __SessionEndOpenControl(modes->Display);
+    if (status != OS_EOK) {
+        return status;
+    }
+    *modeCountOut = modes->Display->ModeCount;
+    return OS_EOK;
+}
+
+static oserr_t
+__ConsoleBackClose(
+    _In_ void* context)
+{
+    struct __ModesContext* modes = context;
+
+    return __SessionEndCloseControl(modes->Display);
+}
+
+static oserr_t
+__ConsoleBackSpawnChild(
+    _In_  void*   context,
+    _Out_ uuid_t* childOut)
+{
+    _CRT_UNUSED(context);
+
+    // As in the session-end mode, the child gets display-control and the manifest of the
+    // program gives grant-control (displaytest-session-end.yaml).
+    return __SpawnChild(DISPLAY_CONSOLE_BACK_CHILD_ARGUMENTS, CAPABILITY_DISPLAY_CONTROL, childOut);
+}
+
+static struct DisplayConsoleBackCalls
+__ConsoleBackCalls(
+    _In_ struct __ModesContext* context)
+{
+    struct DisplayConsoleBackCalls calls = {
+        .Context = context,
+        .Modes = __ModesCalls(context),
+        .Open = __ConsoleBackOpen,
+        .Close = __ConsoleBackClose,
+        .SpawnChild = __ConsoleBackSpawnChild,
+        .WaitChildExit = __SessionEndWaitChild,
+        .EndProcess = __SessionEndEndProcess
+    };
+    return calls;
+}
+
+/**
+ * @brief The console-back mode of the program. It found the display and has no session: the
+ * log is on the screen first.
+ */
+static void
+__RunConsoleBack(
+    _In_ struct __Display* display)
+{
+    struct __ModesContext          context = { .Display = display };
+    struct DisplayConsoleBackCalls calls = __ConsoleBackCalls(&context);
+
+    if (__RegisterForChildExits() != OS_EOK) {
+        return;
+    }
+    (void)DisplayConsoleBackRun(&calls);
+}
+
 // The case of the child, and the token of the image for a child of the
 // graphics-end mode, read from its command line by ServiceInitialize.
 static enum DisplaySessionEndCase g_childCase;
@@ -2012,6 +2129,28 @@ __DisplayTestGraphicsChildMain(
     DisplayGraphicsEndChildRun(&calls, &g_graphicsEnd, g_childCase, &g_childImage);
 }
 
+/**
+ * @brief The main job of the child of the console-back mode. A child that cannot find the
+ * display ends with exit(1), which the program sees.
+ */
+static void
+__DisplayTestConsoleBackChildMain(
+    _In_ void* argument,
+    _In_ void* cancellationToken)
+{
+    struct __Display               display;
+    struct __ModesContext          context = { .Display = &display };
+    struct DisplayConsoleBackCalls calls = __ConsoleBackCalls(&context);
+
+    _CRT_UNUSED(argument);
+    _CRT_UNUSED(cancellationToken);
+    if (__SubscribeToDevices() != OS_EOK || __FindDisplay(&display) != OS_EOK) {
+        ERROR("displaytest-child: FAIL console-back: the display was not found");
+        exit(1);
+    }
+    DisplayConsoleBackChildRun(&calls);
+}
+
 static void
 __DisplayTestMain(
     _In_ void* argument,
@@ -2026,8 +2165,8 @@ __DisplayTestMain(
 
     NOTICE("displaytest: starting, arguments \"%s\"", DISPLAYTEST_ARGUMENTS);
     if (mode == __ModeUnknown) {
-        ERROR("displaytest: FAIL unknown mode \"%s\", use color-bars, gpu-present, gpu-render-wait, session-end, "
-              "graphics-end, modes or hotplug", DISPLAYTEST_ARGUMENTS);
+        ERROR("displaytest: FAIL unknown mode \"%s\", use color-bars, color-bars-end, gpu-present, gpu-render-wait, "
+              "session-end, graphics-end, modes, hotplug or console-back", DISPLAYTEST_ARGUMENTS);
         return;
     }
     if (__SubscribeToDevices() != OS_EOK) {
@@ -2041,6 +2180,14 @@ __DisplayTestMain(
         }
         return;
     }
+
+    // The log has the screen first in the console-back mode, so it opens no session yet.
+    if (mode == __ModeConsoleBack) {
+        if (__FindDisplay(&display) == OS_EOK) {
+            __RunConsoleBack(&display);
+        }
+        return;
+    }
     if (mode == __ModeGpuRenderWait) {
         version = __DISPLAY_RENDER_WAIT_VERSION;
     } else if (mode == __ModeModes || mode == __ModeHotplug) {
@@ -2050,7 +2197,9 @@ __DisplayTestMain(
         return;
     }
     if (mode == __ModeColorBars) {
-        __RunColorBars(&display);
+        (void)__RunColorBars(&display);
+    } else if (mode == __ModeColorBarsEnd) {
+        __RunColorBarsEnd(&display);
     } else if (mode == __ModeGpuPresent) {
         __RunGpuPresent(&display);
     } else if (mode == __ModeGraphicsEnd) {
@@ -2066,8 +2215,9 @@ __DisplayTestMain(
 
 /**
  * @brief Picks the main job of this process from its command line: the
- * program's own, or that of a child of the session-end or the graphics-end
- * mode, whose options go to g_childCase and g_childImage.
+ * program's own, or that of a child of the session-end, the graphics-end or the
+ * console-back mode. The options of the first two go to g_childCase and
+ * g_childImage.
  */
 static usched_task_fn
 __PickMainJob(void)
@@ -2082,6 +2232,9 @@ __PickMainJob(void)
         return __DisplayTestMain;
     }
     commandLine[sizeof(commandLine) - 1U] = '\0';
+    if (DisplayConsoleBackIsChild(commandLine)) {
+        return __DisplayTestConsoleBackChildMain;
+    }
     status = DisplaySessionEndChildCase(commandLine, &g_childCase);
     if (status == OS_EINVALPARAMS) {
         ERROR("displaytest-child: FAIL unknown case in \"%s\"", commandLine);

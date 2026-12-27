@@ -331,7 +331,7 @@ class FakeReplugGuest:
         self.say("debug", f"[usb] [0:4] full-speed device 0525:a4a2 class 02 at address 1, registered as device "
                           f"{self.device}")
         if fault == "full table":
-            self.say("error", f"NetworkAdapterRegistryDiscoverLocked: no free slots device={self.device} port=0")
+            self.say("error", f"__DiscoverPort: no free slots device={self.device} port=0")
             return
         self.say("debug", f"netadapter device={self.device} port=0 is running: instance={self.instance} mac=52")
 

@@ -122,7 +122,7 @@ TestWorstCases(void)
     CHECK(Check(&last, &current));
     current.PassOverruns = 6;
     CheckWorstCase(&last, &current, &current.PassMax);
-    CheckWorstCase(&last, &current, &current.LockWaitMax);
+    CheckWorstCase(&last, &current, &current.EndPassMax);
     CheckWorstCase(&last, &current, &current.TimerLateMax);
 }
 
@@ -140,7 +140,7 @@ TestOncePerSecond(void)
     // second is over, and is not lost.
     current.Time = START + 1;
     current.PassMax = 3 * BUDGET;
-    current.LockWaitMax = 3 * BUDGET;
+    current.EndPassMax = 3 * BUDGET;
     current.TimerLateMax = 3 * BUDGET;
     current.PassOverruns = 2;
     CHECK(!Check(&last, &current));
@@ -161,7 +161,7 @@ TestQuietSystem(void)
     CHECK(!Check(&last, &current));
     for (i = 1; i <= 1000; i++) {
         current.PassMax = i * (BUDGET / 1000);
-        current.LockWaitMax = i * (BUDGET / 1000);
+        current.EndPassMax = i * (BUDGET / 1000);
         current.TimerLateMax = i * (BUDGET / 1000);
         CHECK(!CheckNextSecond(&last, &current));
     }

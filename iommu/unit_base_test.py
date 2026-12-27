@@ -10,8 +10,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 IOMMU = Path("kernel/memory/dma/iommu")
-BASE = IOMMU / "unit-base.c"
-DMA = Path("kernel/memory/dma")
+BACKEND = IOMMU / "backend"
+BASE = BACKEND / "unit-base.c"
 # The test replaces the kernel mutex with a mock that records the holder.
 MUTEX = """#ifndef __VALI_MUTEX_H__
 #define __VALI_MUTEX_H__
@@ -28,8 +28,8 @@ void MutexUnlock(Mutex_t*);
 def prepare(output):
     # Mutations run on a source copy. The copy keeps the repository layout, so
     # the relative includes of the sources resolve as they do in a normal build.
-    paths = [IOMMU / name for name in ("unit-base.c", "memory.c", "unit.c")]
-    paths += [DMA / name for name in ("private.h", "iova.h")]
+    paths = [BACKEND / name for name in ("unit-base.c", "memory.c")]
+    paths += [IOMMU / name for name in ("unit.c", "unit_internal.h")]
     paths += [Path("testing/iommu/unit_base_test.c")]
     for source in paths:
         target = output / source
@@ -57,7 +57,7 @@ def host_run(output, mutation=None):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
-    sources = [output / "testing/iommu/unit_base_test.c", output / BASE, output / IOMMU / "memory.c",
+    sources = [output / "testing/iommu/unit_base_test.c", output / BASE, output / BACKEND / "memory.c",
                output / IOMMU / "unit.c", ROOT / "kernel/components/memory.c",
                ROOT / "kernel/utils/memory_stack.c", ROOT / "librt/libds/list.c"]
     binary = output / "unit-base-test"

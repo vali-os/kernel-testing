@@ -335,7 +335,7 @@ __TestDomainCreateRefusals(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* 
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
     bad = request; bad.Devices[1] = 1701;
     assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
-    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: invalid request") != NULL);
+    assert(strstr(g_lastBoundError, "DMAManagerPrepareDomain: invalid request") != NULL);
     g_failCopy = 0;
     assert(ScDmaDomainCreate(handle, &request, &id) == OS_EINVALPARAMS);
     assert(strstr(g_lastBoundError, "ScDmaDomainCreate: MemorySpaceCopyFromUser") != NULL);
@@ -909,7 +909,7 @@ __TestDomainCreateUndo(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim,
     control.FailureStatus = OS_EUNKNOWN;
     assert(DMAIOMMUSimSetControl(sim, &control) == OS_EOK);
     assert(ScDmaDomainCreate(handle, &request, &id) == OS_EUNKNOWN);
-    assert(strstr(g_lastBoundError, "ScDmaDomainCreate: DMATranslatedDomainConnect") != NULL);
+    assert(strstr(g_lastBoundError, "DMAManagerPrepareDomain: DMATranslatedDomainConnect") != NULL);
     __ExpectNoDomain(manager, sim, &id);
 
     // The same requester works again afterwards.

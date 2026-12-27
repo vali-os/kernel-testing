@@ -23,6 +23,7 @@ Example:
     python3 testing/mesa_dri_exports_test.py --mutation-check
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -73,8 +74,9 @@ def generated_exports(compiler_dir, build, sym, work):
     """The names gen_gallium_def.py puts into gallium.def for a dri.sym.
     The arguments are those of src/gallium/targets/dri/meson.build."""
     output = work / 'gallium.def'
+    machines = json.loads((build / 'meson-info/intro-machines.json').read_text())
     run([sys.executable, ROOT / 'librt/mesa' / TARGET_DIR / 'gen_gallium_def.py', '--sym', sym,
-         '--output', output, '--nm', compiler_dir / 'llvm-nm', '--cpu-family', 'aarch64',
+         '--output', output, '--nm', compiler_dir / 'llvm-nm', '--cpu-family', machines['host']['cpu_family'],
          '--extra', '_mesa_glapi_get_dispatch', '--extra', '_mesa_glapi_get_context',
          '--exclude', '_mesa_glapi_tls_*',
          build / 'src/gallium/frontends/dri/libdri.a', build / 'src/mesa/glapi/shared-glapi/libglapi.a'])

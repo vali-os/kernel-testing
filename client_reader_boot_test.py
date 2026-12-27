@@ -21,13 +21,15 @@ STDIO = ['[trace-0-3402] clientreader: characters pushed back were read again',
          '[trace-0-3402] clientreader: changed one byte of /data/clientreader.bin',
          '[trace-0-3402] clientreader: every seek reached its byte',
          '[trace-0-3402] clientreader: seek after ungetc, append with seek and full memory passed']
+MAPPINGS = '[trace-0-3402] clientreader: the kernel wrote and read across two mappings, border 0x8100005000, 2 made'
+NO_NEIGHBOURS = '[error-0-3402] clientreader: FAIL found no two neighbouring mappings in 32'
 RETURNED = ['[trace-1-82] clientreader: process 3401 (calls) returned 0',
             '[trace-1-82] clientreader: process 3410 (openfile) returned 0']
 GONE = ['[trace-1-12] PmRemoveExitedProcesses process 3401 is gone',
         '[trace-1-12] PmRemoveExitedProcesses process 3410 is gone']
 PASSES = [f'[trace-1-82] clientreader: PASS {step}' for step in runner.STEPS]
 LAST = '[trace-1-82] clientreader: PASS all'
-GOOD = [START, READ, *STDIO, RETURNED[0], PASSES[0], GONE[0], READ, RETURNED[1], PASSES[1], GONE[1],
+GOOD = [START, READ, *STDIO, MAPPINGS, RETURNED[0], PASSES[0], GONE[0], READ, RETURNED[1], PASSES[1], GONE[1],
         PASSES[2], LAST]
 FAIL = '[error-1-82] clientreader: FAIL console calls (process 3401) did not end: 12'
 LAST_FAIL = '[error-1-82] clientreader: FAIL 1 steps'
@@ -60,6 +62,10 @@ def test_checks():
     expect(failed_checks(GOOD[:1] + GOOD[2:]) == ['file_content'], 'a file that was read once fails')
     for line in STDIO:
         expect(failed_checks(without(line)) == ['stdio_checks_passed'], f'a missing line fails: {line}')
+    expect(failed_checks(without(MAPPINGS)) == ['copies_across_two_mappings'], 'a missing copy over two mappings fails')
+    expect(failed_checks([NO_NEIGHBOURS if line == MAPPINGS else line for line in GOOD]) ==
+           ['copies_across_two_mappings', 'neighbouring_mappings_found', 'no_failure_line'],
+           'a run without two neighbouring mappings fails by name')
     wrong = [line.replace(f'sum={sum(CONTENT)}', 'sum=1') for line in GOOD]
     expect(failed_checks(wrong) == ['file_content'], 'wrong file content fails')
 

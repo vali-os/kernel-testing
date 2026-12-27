@@ -4,7 +4,10 @@ $root = (Resolve-Path "$PSScriptRoot/..").Path
 $output = Join-Path $root 'build/interrupt-tests/architecture'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $includes = @()
-foreach ($include in @('kernel/include', 'boot/include', 'librt/libc/include',
+foreach ($include in @('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
+    'kernel/interrupts/chain/include', 'kernel/interrupts/core/include',
+    'kernel/arch/x86/interrupts/lock/include', 'kernel/arch/x86/interrupts/apic/include',
+    'kernel/arch/x86/interrupts/pic/include', 'boot/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'services/deviced', 'services/deviced/include', 'build/windows/protocols', 'librt/libusb/include')) {
@@ -30,17 +33,27 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
             'kernel/firmware/devicetree/resources.c')
     } else {
         $flags += @('-D__OSCONFIG_ACPI_SUPPORT', '-D__OSCONFIG_HAS_LEGACY_PCI')
-        $sources = @('kernel/arch/x86/interrupts/api.c', 'kernel/arch/x86/interrupts/init.c',
+        $sources = @('kernel/arch/x86/interrupts/api.c', 'kernel/arch/x86/interrupts/entry.c',
+            'kernel/arch/x86/interrupts/gsiv.c', 'kernel/arch/x86/interrupts/init.c',
+            'kernel/arch/x86/interrupts/irqstate.c', 'kernel/arch/x86/interrupts/lines.c',
+            'kernel/arch/x86/interrupts/lock/lock.c',
             'kernel/arch/x86/interrupts/apic/apicinit.c', 'kernel/arch/x86/interrupts/apic/apicio.c',
+            'kernel/arch/x86/interrupts/apic/apicmsi.c', 'kernel/arch/x86/interrupts/apic/ioapic.c',
             'kernel/arch/x86/components/smp.c', 'kernel/arch/x86/interrupts/apic/apicipi.c',
             'kernel/arch/x86/components/pit.c', 'kernel/arch/x86/components/rtc.c',
             'kernel/arch/x86/components/timers.c', 'kernel/arch/x86/components/tsc.c',
             'kernel/arch/x86/interrupts/apic/apictimer.c',
             'kernel/firmware/acpi/hpet/comparators.c')
     }
-    $sources += @('kernel/interrupts/interrupts.c', 'kernel/interrupts/group.c',
-        'kernel/components/ic.c',
-        'kernel/interrupts/handlers.c', 'kernel/api/priv.c', 'kernel/api/entry.c', 'kernel/deviceio.c',
+    $sources += @('kernel/interrupts/resources/resources.c', 'kernel/interrupts/controller/line.c',
+        'kernel/interrupts/controller/message.c', 'kernel/interrupts/controller/routing.c',
+        'kernel/interrupts/chain/chain.c',
+        'kernel/interrupts/core/table.c', 'kernel/interrupts/core/oneshot.c',
+        'kernel/interrupts/core/lifecycle.c', 'kernel/interrupts/core/dispatch.c',
+        'kernel/interrupts/core/fast_table.c',
+        'kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',
+        'kernel/interrupts/group/reap.c', 'kernel/interrupts/init.c',
+        'kernel/components/txu.c', 'kernel/api/priv.c', 'kernel/api/entry.c', 'kernel/deviceio.c',
         'kernel/components/cpu.c', 'kernel/memory/space/ms_create.c', 'kernel/memory/space/ms_struct.c')
     $sources += @('kernel/sync/futex.c', 'kernel/components/timer.c', 'kernel/handles/set.c', 'librt/libds/list.c',
         'kernel/memory/space/ms_sync.c', 'kernel/memory/space/ms_unmap.c', 'kernel/sync/spinlock.c',

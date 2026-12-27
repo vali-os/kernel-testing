@@ -119,8 +119,19 @@ unplaced = (
      "            device->Resources.Bars[i].State = PciBarUnassigned;\n        }\n    }\n"
      "    foreach (element, &device->Children) {\n        __StartOver(element->value);\n    }\n}"),
 )
+# A host whose missing BARs are placed (__PublicationFilledHost).
+filled = (
+    ("filled-host-not-placed", assignment, "        if (host->FirmwareSetup->Placing == PciPlacingPossible) {", "        if (0) {"),
+    ("kernel-refusal-ignored", publish, "        PciRefuseUnregisteredBars(pciDevice, device->IoSpaces);\n", ""),
+    ("kernel-refusal-of-kept-bar", assignment, "entry->Verdict != PciSetupPlaced || ioSpaces", "entry->Verdict == PciSetupRefused || ioSpaces"),
+    ("registered-bar-refused", assignment, " || ioSpaces[i].Type != DeviceIoInvalid) {", ") {"),
+    ("kernel-refusal-state-kept", assignment, "        device->Resources.Bars[i].State = PciBarConflict;\n", ""),
+    ("kernel-refusal-reason", assignment, "        entry->Failure = PciPlacementNotRegistered;\n", ""),
+    ("fixed-host-refused-at-publication", assignment, "        if (isRefused[io]) {", "        if (1) {"),
+    ("placed-on-every-pass", assignment, "    if (PciFirmwareSetupRecord(root)) {", "    if (PciFirmwareSetupRecord(root) || host->FirmwareSetup != NULL) {"),
+)
 names = []
-for name, macro, before, after in tuple((n, publish, b, a) for n, b, a in mutations) + unplaced:
+for name, macro, before, after in tuple((n, publish, b, a) for n, b, a in mutations) + unplaced + filled:
     source = (root / "services/deviced/bus/pci" / files[macro]).read_text()
     if source.count(before) != 1:
         raise SystemExit(f"mutation anchor missing: {name}")

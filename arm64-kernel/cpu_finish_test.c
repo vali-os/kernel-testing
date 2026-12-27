@@ -51,12 +51,6 @@ InterruptSetActiveStatus(
 }
 
 void
-InterruptsSetPriority(
-    _In_ uint32_t priority)
-{
-}
-
-void
 ThreadingFinish(
     _In_ uuid_t threadId)
 {
@@ -108,7 +102,7 @@ _start(void)
     g_coreTable[1] = &g_core;
 
     // Nothing is parked, so an outer interrupt entry finishes nothing.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     __Check(g_finishCalls == 0, 1);
 
     // ThreadingAdvance parks the outgoing thread while the outer interrupt
@@ -118,23 +112,23 @@ _start(void)
 
     // A nested interrupt can still be using the outgoing stack, so the
     // thread stays parked until the outer interrupt has returned.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     __Check(g_finishCalls == 0 && g_core.PendingFinish == 7, 3);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
     __Check(g_finishCalls == 0 && g_core.PendingFinish == 7, 4);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
     __Check(g_finishCalls == 0 && g_core.PendingFinish == 7, 5);
 
     // The next outer interrupt entry finishes the parked thread, once.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     __Check(g_finishCalls == 1 && g_finishedId == 7, 6);
     __Check(g_slotFreeAtFinish && g_core.PendingFinish == UUID_INVALID, 7);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
 
     // The slot is free again, and a later outer entry has nothing to finish.
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     __Check(g_finishCalls == 1, 8);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
 
     // Only the running core may park a thread, as the slot is drained by that
     // core's own interrupt entry.
@@ -147,9 +141,9 @@ _start(void)
     __Check(__Panics(__DeferOnCurrentCore, 22), 11);
     __Check(g_core.PendingFinish == 21, 12);
 
-    CpuCoreEnterInterrupt(&g_context, 0);
+    CpuCoreEnterInterrupt(&g_context);
     __Check(g_finishCalls == 2 && g_finishedId == 21, 13);
-    CpuCoreExitInterrupt(&g_context, 0);
+    CpuCoreExitInterrupt(&g_context);
 
     __asm__ volatile("svc 0" :: "r"(result), "r"(number) : "memory");
     __builtin_unreachable();

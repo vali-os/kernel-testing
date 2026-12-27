@@ -193,7 +193,7 @@ PRODUCTION_MUTATIONS = (
     ("lazy commit allowed", "kernel/memory/shm/shm.c",
      (("    if (SHMBufferUncached(buffer)) {\n        ERROR(\"__AllocateSHMPage:",
        "    if (false) {\n        ERROR(\"__AllocateSHMPage:"),)),
-    ("views ignore the buffer's policy", "kernel/memory/shm/private.h",
+    ("views ignore the buffer's policy", "kernel/memory/shm/backing.c",
      (("    if (buffer->CpuCache == SHMCpuCacheUncached) {\n        return true;",
        "    if (false) {\n        return true;"),)),
     ("clone left cacheable", "kernel/memory/space/map.c",
@@ -210,9 +210,11 @@ PRODUCTION_MUTATIONS = (
        "    if (false) {\n        WARNING("),)),
 )
 
-# run_host_test adds these two for the unchanged path of shm.c. A mutant build
+# run_host_test adds these for the unchanged path of shm.c. A mutant build
 # names its copies, so it lists them itself.
-SHM_COMPANIONS = ("kernel/memory/shm/view.c", "kernel/memory/space/mapping.c")
+SHM_COMPANIONS = ("kernel/memory/shm/backing.c", "kernel/memory/shm/mapping.c",
+                  "kernel/memory/shm/ipc.c", "kernel/memory/shm/view.c",
+                  "kernel/memory/space/mapping.c")
 
 
 def _run_mutant(directory, name, old, new, sources, header, flags=()):

@@ -18,7 +18,7 @@ __WaitRange(void* argument)
 {
     struct __RangeWait* wait = argument;
 
-    wait->Status = __TestAccessBeginCpu(wait->Access, wait->Write, &(struct SHMAccessWait) { .Blocking = true });
+    wait->Status = __TestAccessBeginCpu(wait->Access, wait->Write, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable });
     atomic_store(&wait->Entered, 1);
     if (wait->Status == OS_EOK) {
         while (!atomic_load(&wait->Release)) {
@@ -107,7 +107,7 @@ __TestRangeAccess(void)
     assert(__TestAccessEndCpu(cpu) == OS_EINVALPARAMS);
     assert(__TestBeginUse(writer, NULL) == OS_EOK);
     atomic_store(&g_rangeWaitError, OS_EFORKED);
-    assert(__TestAccessBeginCpu(cpu, true, &(struct SHMAccessWait) { .Blocking = true }) == OS_EFORKED);
+    assert(__TestAccessBeginCpu(cpu, true, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable }) == OS_EFORKED);
     assert(atomic_load(&g_buffer->Access.Waiting) == 1);
     assert(cpu->Phase == SHMAccessWaiting && cpu->Holder == SHMAccessHolderCpu);
     assert(__TestAccessEndCpu(cpu) == OS_EINVALPARAMS);
@@ -134,7 +134,7 @@ __TestRangeAccess(void)
     assert(SHMDeviceMappingBeginOperation(
         &record, stream, SHMDeviceOperationSubmit, &operation) == OS_EOK);
     assert(SHMDeviceSyncForDevice(operation, stream, 0, 64,
-        &(struct SHMAccessWait) { .Blocking = true }) == OS_EFORKED);
+        &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable }) == OS_EFORKED);
     assert(record.PendingOperation == operation);
     streamAccess = g_buffer->Access.Last;
     assert(streamAccess->Phase == SHMAccessWaiting);
@@ -169,16 +169,16 @@ __TestRangeAccess(void)
     wait.Write = true;
     assert(pthread_create(&thread, NULL, __WaitRange, &wait) == 0);
     __WaitUntilQueued(later);
-    assert(__TestBeginUse(disjoint, &(struct SHMAccessWait) { .Blocking = true, .Deadline = OS_DEADLINE_INFINITE }) == OS_EOK);
+    assert(__TestBeginUse(disjoint, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable, .Deadline = OS_DEADLINE_INFINITE }) == OS_EOK);
     assert(__TestAccessBeginCpu(readerCpu, false, NULL) == OS_EBUSY);
-    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Blocking = true, .Deadline = &expired }) == OS_ETIMEOUT);
+    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable, .Deadline = &expired }) == OS_ETIMEOUT);
     atomic_store(&g_rangeWaitError, OS_EINTERRUPTED);
-    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Blocking = true, .Deadline = &infinite }) == OS_EINTERRUPTED);
+    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable, .Deadline = &infinite }) == OS_EINTERRUPTED);
     assert(g_rangeWaitDeadline == &readerCpu->Deadline);
     // An interrupt racing a range wake retries and then reports the timeout.
     atomic_store(&g_rangeWaitError, OS_EINTERRUPTED);
     g_rangeAdvanceOnError = true;
-    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Blocking = true, .Deadline = &expired }) == OS_ETIMEOUT);
+    assert(__TestAccessBeginCpu(readerCpu, false, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable, .Deadline = &expired }) == OS_ETIMEOUT);
     assert(SHMAccessDestroy(&later) == OS_EBUSY);
     assert(!atomic_load(&wait.Entered));
     assert(__TestAccessEndCpu(cpu) == OS_EOK);
@@ -201,7 +201,7 @@ __TestRangeAccess(void)
     assert(pthread_create(&thread, NULL, __WaitRange, &wait) == 0);
     __WaitUntilQueued(later);
     assert(__TestBeginUse(writer, NULL) == OS_EBUSY);
-    assert(__TestBeginUse(writer, &(struct SHMAccessWait) { .Blocking = true, .Deadline = OS_DEADLINE_INFINITE }) == OS_EBUSY);
+    assert(__TestBeginUse(writer, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable, .Deadline = OS_DEADLINE_INFINITE }) == OS_EBUSY);
     assert(__TestEndUse(writer) == OS_EOK);
     assert(pthread_join(thread, NULL) == 0 && wait.Status == OS_EOK);
 
@@ -251,7 +251,7 @@ __QueueRangeWait(
     atomic_store(&g_rangeWaitError, OS_EFORKED);
     assert(SHMAccessBegin(
         access, 0, access->Length,
-        SHMAccessHolderDevice, write, &(struct SHMAccessWait) { .Blocking = true }
+        SHMAccessHolderDevice, write ? SHMAccessModeWrite : SHMAccessModeRead, &(struct SHMAccessWait) { .Mode = SHMWaitUntilAvailable }
     ) == OS_EFORKED);
 }
 
@@ -268,7 +268,7 @@ __TestRangeWakeSelection(void)
         SHMAccessInitialize(&holders[i], g_buffer, i * 64, 64);
         assert(SHMAccessBegin(
             &holders[i], 0, holders[i].Length,
-            SHMAccessHolderDevice, true, NULL
+            SHMAccessHolderDevice, SHMAccessModeWrite, NULL
         ) == OS_EOK);
     }
     for (i = 0; i < 6; i++) {
@@ -309,7 +309,7 @@ __TestRangeWakeSelection(void)
     SHMAccessInitialize(&holders[0], g_buffer, 0, 64);
     assert(SHMAccessBegin(
         &holders[0], 0, holders[0].Length,
-        SHMAccessHolderDevice, true, NULL
+        SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
     for (i = 0; i < 4; i++) {
         SHMAccessInitialize(&waiters[i], g_buffer, 0, 64);
@@ -337,7 +337,7 @@ __TestRangeWakeSelection(void)
         SHMAccessInitialize(&holders[i], g_buffer, i * 64, 64);
         assert(SHMAccessBegin(
             &holders[i], 0, holders[i].Length,
-            SHMAccessHolderDevice, false, NULL
+            SHMAccessHolderDevice, SHMAccessModeRead, NULL
         ) == OS_EOK);
     }
     SHMAccessInitialize(&waiters[0], g_buffer, 0, 64);
@@ -382,12 +382,12 @@ __TestAccessStates(void)
     assert(holder.Holder == SHMAccessHolderNone && waiter.Holder == SHMAccessHolderNone);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderDevice, true, NULL
+        SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
     assert(holder.Phase == SHMAccessActive && holder.Holder == SHMAccessHolderDevice);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EBUSY);
     assert(holder.Phase == SHMAccessActive && holder.Holder == SHMAccessHolderDevice);
 
@@ -402,7 +402,7 @@ __TestAccessStates(void)
     SHMAccessEnd(&holder);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EDEVFAULT);
     assert(holder.Phase == SHMAccessIdle && holder.Holder == SHMAccessHolderNone);
 
@@ -415,12 +415,12 @@ __TestAccessStates(void)
     // Cleanup removes the fault, but cannot make the cancelled reservation live.
     assert(SHMAccessExtend(&waiter) == OS_ECANCELLED);
     assert(SHMAccessBegin(
-        &waiter, 0, waiter.Length, SHMAccessHolderCpu, false, NULL
+        &waiter, 0, waiter.Length, SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_ECANCELLED);
     SHMAccessInitialize(&waiter, g_buffer, 0, 256);
     assert(SHMAccessBegin(
         &waiter, 0, waiter.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EOK);
     assert(waiter.Phase == SHMAccessActive && waiter.Holder == SHMAccessHolderCpu);
     SHMAccessEnd(&waiter);
@@ -430,16 +430,16 @@ __TestAccessStates(void)
     event = atomic_load(&waiter.Event);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderDevice, true, NULL
+        SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
-    assert(SHMAccessBegin(&waiter, 128, 64, SHMAccessHolderCpu, true, NULL) == OS_EOK);
+    assert(SHMAccessBegin(&waiter, 128, 64, SHMAccessHolderCpu, SHMAccessModeWrite, NULL) == OS_EOK);
     assert(atomic_load(&waiter.Event) == event);
-    assert(SHMAccessBegin(&waiter, 0, 64, SHMAccessHolderCpu, true, NULL) == OS_EBUSY);
+    assert(SHMAccessBegin(&waiter, 0, 64, SHMAccessHolderCpu, SHMAccessModeWrite, NULL) == OS_EBUSY);
     assert(waiter.First == 128 && waiter.Last == 191);
     SHMAccessEnd(&waiter);
     assert(SHMAccessBegin(
         &waiter, 63, 2,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EBUSY);
     SHMAccessEnd(&holder);
 
@@ -450,18 +450,18 @@ __TestAccessStates(void)
     assert(waiter.Phase == SHMAccessQuarantined && waiter.Holder == SHMAccessHolderDevice);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EOK);
     SHMAccessEnd(&holder);
     SHMAccessInitialize(&holder, g_buffer, 128, 64);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EDEVFAULT);
     SHMAccessCompleteStop(&waiter);
     assert(SHMAccessBegin(
         &holder, 0, holder.Length,
-        SHMAccessHolderCpu, false, NULL
+        SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EOK);
     SHMAccessEnd(&holder);
     assert(g_buffer->Access.First == NULL && g_buffer->Access.Last == NULL);
@@ -492,14 +492,14 @@ __TestAccessCancellation(void)
     SHMAccessCancel(&waiter);
     assert(SHMAccessGetPhase(&waiter) == SHMAccessIdle);
     assert(SHMAccessBegin(
-        &waiter, 0, 64, SHMAccessHolderDevice, true, NULL
+        &waiter, 0, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_ECANCELLED);
     assert(SHMAccessExtend(&waiter) == OS_ECANCELLED);
     assert(g_buffer->Access.First == NULL);
 
     SHMAccessInitialize(&waiter, g_buffer, 0, 256);
     assert(SHMAccessBegin(
-        &holder, 0, 64, SHMAccessHolderDevice, true, NULL
+        &holder, 0, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
     wait.Access = &waiter;
     wait.Write = true;
@@ -526,12 +526,12 @@ __TestAccessCancellation(void)
     assert(wait.Status == OS_ECANCELLED);
     assert(SHMAccessGetPhase(&waiter) == SHMAccessQuarantined);
     assert(SHMAccessBegin(
-        &waiter, 0, 64, SHMAccessHolderDevice, true, NULL
+        &waiter, 0, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_ECANCELLED);
     assert(waiter.First == 0 && waiter.Last == 255);
     assert(g_buffer->Access.Waiting == 0 && g_buffer->Access.Faults == 1);
     assert(SHMAccessBegin(
-        &tail, 0, 64, SHMAccessHolderCpu, false, NULL
+        &tail, 0, 64, SHMAccessHolderCpu, SHMAccessModeRead, NULL
     ) == OS_EDEVFAULT);
     SHMAccessEnd(&waiter);
     assert(SHMAccessGetPhase(&waiter) == SHMAccessQuarantined);
@@ -543,7 +543,7 @@ __TestAccessCancellation(void)
     // An active prefix also expands to the entire mapping after revocation.
     SHMAccessInitialize(&waiter, g_buffer, 0, 256);
     assert(SHMAccessBegin(
-        &waiter, 64, 64, SHMAccessHolderDevice, true, NULL
+        &waiter, 64, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
     SHMAccessQuarantine(&waiter);
     assert(waiter.First == 0 && waiter.Last == 255);
@@ -553,7 +553,7 @@ __TestAccessCancellation(void)
     // waiting count once, and explicit stop can then finish the reservation.
     SHMAccessInitialize(&waiter, g_buffer, 0, 256);
     assert(SHMAccessBegin(
-        &holder, 0, 64, SHMAccessHolderDevice, true, NULL
+        &holder, 0, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_EOK);
     __QueueRangeWait(&waiter, true);
     SHMAccessQuarantine(&waiter);
@@ -561,7 +561,7 @@ __TestAccessCancellation(void)
     SHMAccessEnd(&holder);
     SHMAccessCompleteStop(&waiter);
     assert(SHMAccessBegin(
-        &waiter, 0, 64, SHMAccessHolderDevice, true, NULL
+        &waiter, 0, 64, SHMAccessHolderDevice, SHMAccessModeWrite, NULL
     ) == OS_ECANCELLED);
     assert(g_buffer->Access.First == NULL && g_buffer->Access.Last == NULL);
     assert(g_buffer->Access.Waiting == 0 && g_buffer->Access.Faults == 0);

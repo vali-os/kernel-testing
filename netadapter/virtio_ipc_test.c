@@ -1,5 +1,6 @@
 /** Real PCI/IRQ/DMA/IPC acceptance test, enabled only in dedicated test images.
  * Uses normal deviced discovery and QEMU's isolated user-network gateway ARP.
+ * The stack worker makes the registry calls (registry_worker.h).
  */
 #include "registry_send.h"
 #include <ddk/utils.h>
@@ -35,7 +36,7 @@ static uint64_t
 Instance(void)
 {
     NetAdapterSnapshot_t snapshot;
-    CHECK(NetworkAdapterRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
+    CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
     return snapshot.InstanceId;
 }
 
@@ -104,7 +105,7 @@ WaitState(
 {
     NetAdapterSnapshot_t snapshot;
     for (unsigned retry = 0; retry < 3000; ++retry) {
-        oserr_t status = NetworkAdapterRegistrySnapshot(g_device, 0, &snapshot);
+        oserr_t status = NetTestRegistrySnapshot(g_device, 0, &snapshot);
         if (state == NET_ADAPTER_CLOSED && status == OS_ENOENT && !g_closePacket.Data && !atomic_load(&g_heldRxCount)) {
             return 0; // Safe destruction may already have removed the entry.
         }
@@ -132,7 +133,7 @@ Exercise(
     NOTICE("VIRTIO NET START");
     bool found = false;
     for (unsigned retry = 0; retry < 3000; ++retry) {
-        if (NetworkAdapterRegistryTestFindVirtual(&g_device) == OS_EOK) {
+        if (NetTestRegistryTestFindVirtual(&g_device) == OS_EOK) {
             found = true;
             break;
         }
@@ -140,12 +141,12 @@ Exercise(
     }
     CHECK(found);
     NetAdapterSnapshot_t snapshot;
-    CHECK(NetworkAdapterRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
+    CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
     struct ctt_netadapter_mac mac = snapshot.Info.current_mac;
     uint8_t address[] = {mac.octet0, mac.octet1, mac.octet2, mac.octet3, mac.octet4, mac.octet5};
     memcpy(g_mac, address, sizeof(g_mac));
     NetworkAdapterRegistryHooks_t hooks = {.Transmitted = Transmitted, .ReceivePacket = ReceivePacket};
-    NetworkAdapterRegistrySetHooks(&hooks);
+    CHECK(NetTestRegistrySetHooks(&hooks) == OS_EOK);
     for (unsigned run = 1; run <= 2; ++run) {
         CHECK(WaitState(NET_ADAPTER_RUNNING, run) == 0);
         // Deliberately short: driver must append initialized Ethernet padding
@@ -157,8 +158,8 @@ Exercise(
         uint8_t* frame = copiedFrame;
         if (run == 2) {
             // This second builder stays unsubmitted through stop and close.
-            CHECK(NetworkAdapterRegistryTxAcquire(g_device, 0, Instance(), &g_closePacket) == OS_EOK);
-            CHECK(NetworkAdapterRegistryTxAcquire(g_device, 0, Instance(), &packet) == OS_EOK);
+            CHECK(NetTestRegistryTxAcquire(g_device, 0, Instance(), &g_closePacket) == OS_EOK);
+            CHECK(NetTestRegistryTxAcquire(g_device, 0, Instance(), &packet) == OS_EOK);
             CHECK(packet.Capacity >= sizeof(copiedFrame));
             frame = packet.Data;
             memset(frame, 0, sizeof(copiedFrame));
@@ -180,9 +181,9 @@ Exercise(
         frame[40] = 2;
         frame[41] = 2;
         if (run == 2) {
-            oserr_t status = NetworkAdapterRegistryTxSubmit(g_device, 0, Instance(), &packet, sizeof(copiedFrame), run);
+            oserr_t status = NetTestRegistryTxSubmit(g_device, 0, Instance(), &packet, sizeof(copiedFrame), run);
             if (status != OS_EOK) {
-                (void)NetworkAdapterRegistryTxCancel(g_device, 0, Instance(), &packet);
+                (void)NetTestRegistryTxCancel(g_device, 0, Instance(), &packet);
             }
             CHECK(status == OS_EOK && packet.Data == NULL);
         } else {
@@ -194,14 +195,14 @@ Exercise(
             Pause();
         }
         CHECK(!atomic_load(&g_failed) && atomic_load(&g_tx) == run && atomic_load(&g_rx) >= run);
-        CHECK(NetworkAdapterRegistrySetRunning(g_device, 0, false) == OS_EOK);
+        CHECK(NetTestRegistrySetRunning(g_device, 0, false) == OS_EOK);
         CHECK(WaitState(NET_ADAPTER_STOPPED, run) == 0);
-        CHECK(NetworkAdapterRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
+        CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
         CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.Buffers.RxOutstanding &&
               !snapshot.PendingBatches);
         for (unsigned retry = 0; retry < 300 && snapshot.Counters.tx_packets < run; ++retry) {
             Pause();
-            CHECK(NetworkAdapterRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
+            CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
         }
         CHECK(snapshot.Counters.tx_packets == run &&
               snapshot.Counters.tx_bytes == run * sizeof(copiedFrame));
@@ -209,7 +210,7 @@ Exercise(
               !snapshot.Counters.rx_errors);
         NOTICE("VIRTIO NET PASS run %u: discovered PCI, ARP TX/RX, DMA stop and retirement", run);
         if (run == 1) {
-            CHECK(NetworkAdapterRegistrySetRunning(g_device, 0, true) == OS_EOK);
+            CHECK(NetTestRegistrySetRunning(g_device, 0, true) == OS_EOK);
         }
     }
     return 0;
@@ -222,14 +223,14 @@ Run(
     (void)unused;
     int result = Exercise();
     if (g_device) {
-        if (NetworkAdapterRegistryClose(g_device, 0) != OS_EOK || WaitState(NET_ADAPTER_CLOSED, 0)) {
+        if (NetTestRegistryClose(g_device, 0) != OS_EOK || WaitState(NET_ADAPTER_CLOSED, 0)) {
             result = -1;
         }
     }
     if (g_closePacket.Data) {
         // Remote close fences DMA but must preserve our local writable lease.
         memset(g_closePacket.Data, 0x5a, g_closePacket.Capacity);
-        oserr_t status = NetworkAdapterRegistryTxCancel(g_device, 0, Instance(), &g_closePacket);
+        oserr_t status = NetTestRegistryTxCancel(g_device, 0, Instance(), &g_closePacket);
         if (status != OS_EOK) {
             ERROR("VIRTIO NET FAIL returning packet after close: %i", status);
             result = -1;
@@ -247,7 +248,7 @@ Run(
             ERROR("VIRTIO NET FAIL retained RX data changed across close");
             result = -1;
         }
-        if (NetworkAdapterRegistryRxRelease(g_device, 0, Instance(), &g_heldRx[i]) != OS_EOK) {
+        if (NetTestRegistryRxRelease(g_device, 0, Instance(), &g_heldRx[i]) != OS_EOK) {
             ERROR("VIRTIO NET FAIL releasing retained RX after close");
             result = -1;
         }

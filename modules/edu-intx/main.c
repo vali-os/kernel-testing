@@ -47,6 +47,7 @@ struct __EduTest {
 // The self-test reports the failure.
 static struct __EduTest *g_test;
 
+DDK_IRQ_HANDLER
 static irqstatus_t
 __Interrupt(
     _In_ InterruptFunctionTable_t* functions,

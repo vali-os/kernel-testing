@@ -44,7 +44,6 @@ oserr_t ThreadCreate(const char* name, ThreadEntry_t entry, void* arguments, uns
                      uuid_t* handle);
 
 #include <dma/iommu/boot-units.h>
-#include "../../kernel/memory/dma/iommu/faults.h"
 #include "../../kernel/memory/dma/iommu/start.h"
 
 static int           g_beginCalls;
@@ -143,6 +142,12 @@ DMAIOMMUProcessFaults(void)
     if (g_faultRounds == __FAULT_LOOP_ROUNDS) {
         longjmp(g_threadExit, 1);
     }
+}
+
+void
+DMAIOMMUBootUnitsStart(void)
+{
+    DMAIOMMUBootUnitsStartWorker(DMAIOMMUProcessFaults);
 }
 
 oserr_t

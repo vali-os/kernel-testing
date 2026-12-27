@@ -20,7 +20,8 @@ FUTEX = "librt/libos/futex.c"
 SCHEDULER = "librt/libos/uthreads/scheduler.c"
 SYNC = "kernel/api/sync.c"
 JOB = "librt/libos/uthreads/job.c"
-USER_SOURCES = ("testing/futex_async_wait_test.c", FUTEX, SCHEDULER, JOB, "librt/libos/uthreads/mutex.c",
+STACK = "librt/libos/uthreads/stack.c"
+USER_SOURCES = ("testing/futex_async_wait_test.c", FUTEX, SCHEDULER, JOB, STACK, "librt/libos/uthreads/mutex.c",
                 "librt/libos/uthreads/cond.c", "librt/libos/async_queue.c", "librt/libos/event.c",
                 "librt/libos/syscalls.c", "librt/libds/streambuffer.c", "librt/libds/support/ds.c",
                 "librt/libds/hashtable.c")

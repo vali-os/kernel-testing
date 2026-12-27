@@ -4,6 +4,7 @@
 #define KERNEL_API_DMA_SOURCE "../kernel/api/dma.c"
 #endif
 #include KERNEL_API_DMA_SOURCE
+#include "../kernel/memory/shm/record.c"
 #include "../kernel/api/shm.c"
 #include "../kernel/api/handles.c"
 #include <stdarg.h>
@@ -268,17 +269,19 @@ static struct DMAMapRequirements g_expectedMapRequirements;
 
 oserr_t
 SHMDeviceMap(
-    _In_Opt_ SHMDeviceOperation_t* operation,
-    _In_    struct SHMDeviceContext*         context,
-    _In_    uuid_t                           shm,
-    _In_    size_t                           offset,
-    _In_    size_t                           length,
-    _In_    enum DMADirection                direction,
-    _In_    enum SHMDeviceMappingKind        kind,
-    _In_    const struct DMAMapRequirements* requirements,
-    _InOut_ struct SHMDeviceMapping**        out)
+    _In_Opt_ SHMDeviceOperation_t*        operation,
+    _In_     struct SHMDeviceContext*     context,
+    _In_     uuid_t                       shm,
+    _In_     const SHMDeviceMapRequest_t* request,
+    _InOut_  struct SHMDeviceMapping**    out)
 {
-    CHECK(operation == NULL || operation->Record != NULL);
+    size_t                           offset = request->Offset;
+    size_t                           length = request->Length;
+    enum DMADirection                direction = request->Direction;
+    enum SHMDeviceMappingKind        kind = request->Kind;
+    const struct DMAMapRequirements* requirements = request->Requirements;
+
+    CHECK(operation == NULL || SHMRecordGetPendingOperation(operation->Record) == operation);
     CHECK(!g_locked);
     g_mapCalls++;
     if (kind == SHMDeviceMappingStreamingDirect) {
@@ -402,7 +405,7 @@ SHMDeviceSyncForDevice(
     if (mapping->Persistent) return OS_EINVALPARAMS;
     if (mapping->Owned) return OS_EBUSY;
     if (g_dmaForkWait) {
-        CHECK(wait->Blocking && wait->Async != NULL);
+        CHECK(wait->Mode == SHMWaitUntilAvailable && wait->Async != NULL);
         mapping->Access.Phase = SHMAccessWaiting;
         return OS_EFORKED;
     }

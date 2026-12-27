@@ -16,7 +16,8 @@
  */
 
 #include "dma_iommu_sim.h"
-#include "../kernel/memory/dma/private.h"
+#include "../kernel/memory/dma/iommu/unit_internal.h"
+#include "../kernel/memory/dma/space/private.h"
 #include <assert.h>
 #include <limits.h>
 #include <pthread.h>

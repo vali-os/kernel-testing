@@ -14,8 +14,9 @@ from handle_lifetime_test import SHIMS
 
 ROOT = Path(__file__).resolve().parents[1]
 SHM = "kernel/memory/shm/shm.c"
+IPC = "kernel/memory/shm/ipc.c"
 WAKE_CONDITION = "    if (SHM_KIND(shmBuffer->Flags) == SHM_IPC && shmBuffer->KernelMapping != 0) {\n"
-WAKE_BLOCK = WAKE_CONDITION + "        __WakeWaitingSenders(shmBuffer);\n    }\n"
+WAKE_BLOCK = WAKE_CONDITION + "        SHMIPCWakeSenders(shmBuffer);\n    }\n"
 UNMAPPED = "        shmBuffer->KernelMapping = 0;\n"
 WAKE = "    oserr = FutexWake(&stream->producer_wait_word, INT_MAX, 0);\n"
 # The mutant without the check for a kernel mapping reads through a null pointer,
@@ -23,24 +24,24 @@ WAKE = "    oserr = FutexWake(&stream->producer_wait_word, INT_MAX, 0);\n"
 NULL_MAPPING = "wake without a kernel mapping"
 NULL_MAPPING_REPORT = b"runtime error: member access within null pointer"
 MUTATIONS = (
-    ("no wake for the senders of a ring that goes away", ((WAKE_BLOCK, ""),)),
-    ("wake after the ring was unmapped",
+    ("no wake for the senders of a ring that goes away", SHM, ((WAKE_BLOCK, ""),)),
+    ("wake after the ring was unmapped", SHM,
      ((WAKE_BLOCK, ""),
-      (UNMAPPED, "        if (SHM_KIND(shmBuffer->Flags) == SHM_IPC) {\n            __WakeWaitingSenders(shmBuffer);\n        }\n"
+      (UNMAPPED, "        if (SHM_KIND(shmBuffer->Flags) == SHM_IPC) {\n            SHMIPCWakeSenders(shmBuffer);\n        }\n"
        + UNMAPPED))),
-    ("wake for every kind of buffer",
+    ("wake for every kind of buffer", SHM,
      ((WAKE_CONDITION, "    if (shmBuffer->KernelMapping != 0) {\n"),)),
-    (NULL_MAPPING,
+    (NULL_MAPPING, SHM,
      ((WAKE_CONDITION, "    if (SHM_KIND(shmBuffer->Flags) == SHM_IPC) {\n"),)),
-    ("wake only when the sleeper bit is set",
+    ("wake only when the sleeper bit is set", IPC,
      ((WAKE, "    if ((atomic_load(&stream->producer_wait_word) & 1) == 0) {\n        return;\n    }\n" + WAKE),)),
-    ("wake one sender", ((WAKE, WAKE.replace("INT_MAX", "1")),)),
-    ("wake the readers", ((WAKE, WAKE.replace("producer", "consumer")),)),
+    ("wake one sender", IPC, ((WAKE, WAKE.replace("INT_MAX", "1")),)),
+    ("wake the readers", IPC, ((WAKE, WAKE.replace("producer", "consumer")),)),
 )
 
 
-def run_test(shm_source, mutation=None):
-    """Build and run the test with the given shm.c. A mutation must fail at an assertion."""
+def run_test(shm_source, ipc_source=IPC, mutation=None):
+    """Build and run the test with the given shm.c/ipc.c. A mutation must fail at an assertion."""
     with tempfile.TemporaryDirectory(prefix="vali-shm-creation-") as directory:
         output = Path(directory)
         for name, source in SHIMS.items():
@@ -66,7 +67,9 @@ def run_test(shm_source, mutation=None):
         # A mutant of shm.c lies in another directory than its private headers.
         flags += ["-iquote", str(ROOT / "kernel/memory/shm")]
         binary = str(output / "shm-creation")
-        sources = ("testing/shm_creation_test.c", shm_source, "kernel/memory/shm/view.c",
+        sources = ("testing/shm_creation_test.c", shm_source,
+                   "kernel/memory/shm/backing.c", "kernel/memory/shm/mapping.c", ipc_source,
+                   "kernel/memory/shm/view.c",
                    "kernel/memory/space/mapping.c",
                    "librt/libds/hashtable.c", "librt/libds/queue.c", "librt/libds/streambuffer.c")
         subprocess.run(flags + [str(ROOT / path) for path in sources] + ["-o", binary], check=True)
@@ -92,16 +95,18 @@ def main():
     if not args.mutation_check:
         return
 
-    original = (ROOT / SHM).read_text()
-    for name, changes in MUTATIONS:
-        text = original
+    for name, target_path, changes in MUTATIONS:
+        text = (ROOT / target_path).read_text()
         for old, new in changes:
             assert text.count(old) == 1, name
             text = text.replace(old, new)
         with tempfile.TemporaryDirectory(prefix="vali-shm-creation-mutation-") as directory:
-            mutant = Path(directory) / "shm.c"
+            mutant = Path(directory) / Path(target_path).name
             mutant.write_text(text)
-            run_test(str(mutant), name)
+            if target_path == SHM:
+                run_test(str(mutant), IPC, name)
+            else:
+                run_test(SHM, str(mutant), name)
         print("Rejected mutation:", name, flush=True)
 
 

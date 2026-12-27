@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-IO_FAULT = 'kernel/arch/x86/interrupts/tss.c'
+IO_FAULT = 'kernel/arch/x86/exceptions/tss.c'
 GDT = {
     'amd64': 'kernel/arch/x86/x64/gdt.c',
     'i386': 'kernel/arch/x86/x32/gdt.c',
@@ -66,8 +66,9 @@ def compile_flags():
              '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-Wno-macro-redefined',
              '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g', '-no-pie']
-    for include in ('testing/include', 'kernel/include', 'boot/include', 'librt/libos/include',
-                    'librt/libddk/include', 'librt/libds/include'):
+    for include in ('testing/include', 'kernel/include', 'kernel/arch/x86/exceptions',
+                    'boot/include', 'librt/libos/include', 'librt/libddk/include',
+                    'librt/libds/include'):
         flags += ['-I', str(ROOT / include)]
     return flags
 

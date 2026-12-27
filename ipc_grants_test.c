@@ -295,6 +295,17 @@ MemorySpaceMap(
     return OS_ENOTSUPPORTED;
 }
 
+// The real range check is covered by user_copy_test and syscall_range_test.
+bool
+MemorySpaceIsUserRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length)
+{
+    (void)address;
+    (void)length;
+    return true;
+}
+
 oserr_t
 MemorySpaceUnmap(
     _In_ MemorySpace_t* space,

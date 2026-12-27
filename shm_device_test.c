@@ -614,7 +614,7 @@ __TestUncachedStorage(void)
     assert(g_storageCalls == calls + 1 && g_storagePolicy == SHMCpuCacheCached);
     assert(handle.ID == 0x20 && !SHMBufferUncached(g_buffer));
     assert(__TestMap(coherent, 0x20, 0xf00, 0x200, DMABidirectional, SHMDeviceMappingPersistent, NULL, &mapping) == OS_EOK);
-    assert(mapping->Cached == true);
+    assert(mapping->CpuCache == SHMCpuCacheCached);
     assert(__TestBeginUse(mapping, NULL) == OS_EOK);
     assert(__TestEndUse(mapping) == OS_EOK);
     __ExpectCacheCalls(NULL, 0);
@@ -627,7 +627,7 @@ __TestUncachedStorage(void)
     assert(handle.ID == 0x20 && SHMBufferUncached(g_buffer));
     for (direction = DMAToDevice; direction <= DMABidirectional; direction++) {
         assert(__TestMap(context, 0x20, 0xf11, 0x1e0, direction, SHMDeviceMappingStreamingBounce, NULL, &mapping) == OS_EOK);
-        assert(mapping->Cached == false);
+        assert(mapping->CpuCache == SHMCpuCacheUncached);
         segments = __TestMappingSegments(mapping, &count);
         assert(count == 2 && segments[0].Address == 0x1f11 && segments[1].Address == 0x3000);
         assert(g_liveViews == 0 && g_bounceMemory == NULL);
@@ -637,7 +637,7 @@ __TestUncachedStorage(void)
         assert(__TestUnmap(&mapping) == OS_EOK);
 
         assert(__TestMap(context, 0x20, 0xf00, 0x200, direction, SHMDeviceMappingPersistent, NULL, &mapping) == OS_EOK);
-        assert(mapping->Cached == false);
+        assert(mapping->CpuCache == SHMCpuCacheUncached);
         assert(__TestBeginUse(mapping, NULL) == OS_EOK);
         assert(__TestEndUse(mapping) == OS_EOK);
         __ExpectCacheCalls(NULL, 0);

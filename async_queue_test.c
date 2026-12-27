@@ -3,12 +3,11 @@
  * kernel/sync/futex.c.
  *
  * Handles, SHM lookups and the scheduler are replaced. The completion ring is
- * a static buffer. A blocked thread is modeled by a list element with key 0,
- * which the SchedulerBlock replacement links into the futex queue, the same way
- * the real scheduler links a scheduler object. SchedulerQueueObject records
- * which thread a wake reached. A thread timing out is modeled by unlinking its
- * element from inside the SpinlockAcquireIrq replacement, just before the
- * futex code takes the list's own lock (see __ArmTimeout).
+ * a static buffer. A blocked thread is a host thread, because the futex queue
+ * holds a record on its stack. Only one thread runs at a time (see
+ * __PassTurn), so every step happens in a fixed order. SchedulerSendReadyObject
+ * records which thread a wake reached and lets it return from its wait. A
+ * thread that times out is ready before a wake finds it (see __TimeOut).
  */
 #include <async_queue.h>
 #include <futex.h>
@@ -19,6 +18,7 @@
 #include <component/cpu.h>
 #include <assert.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +27,7 @@
 #define TEST_BUFFER_ID  0x52
 #define TEST_OTHER_ID   0x53
 #define TEST_MAX_THREADS 8
+#define TEST_MAIN_TURN   (-1)
 
 static _Alignas(64) uint8_t g_ringMemory[8192];
 static size_t               g_ringLength;
@@ -39,19 +40,34 @@ static int                g_queueReferences;
 static int                g_bufferReferences;
 static int                g_failCreateHandle;
 
-static element_t g_threads[TEST_MAX_THREADS];
-static int       g_blockedThreads;
+enum TestThreadState {
+    TestThreadState_RUNNING,
+    TestThreadState_BLOCKED,
+    TestThreadState_TIMED_OUT
+};
+
+// A thread that waits once. Futex is NULL for a wait in AsyncQueueWait.
+struct TestThread {
+    pthread_t            Host;
+    enum TestThreadState State;
+    _Atomic(int)*        Futex;
+    int                  Expected;
+    oserr_t              Result;
+};
+
+static struct TestThread g_threads[TEST_MAX_THREADS];
+static int               g_startedThreads;
+static int               g_blockedThreads;
+
+// The index of the thread that may run, or TEST_MAIN_TURN.
+static pthread_mutex_t g_turnLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_turnChanged = PTHREAD_COND_INITIALIZER;
+static int             g_turn = TEST_MAIN_TURN;
+
 static int       g_wokenThreads[TEST_MAX_THREADS];
 static int       g_wokenCount;
 
 static MemorySpace_t g_space;
-
-// A thread timeout armed by __ArmTimeout. When the countdown reaches zero on
-// an acquire of g_timeoutList's lock, g_timeoutThread is unlinked first.
-static list_t*    g_lastBlockQueue;
-static list_t*    g_timeoutList;
-static element_t* g_timeoutThread;
-static int        g_timeoutCountdown;
 
 // Kernel replacements.
 
@@ -79,32 +95,56 @@ kfree(
 irqstate_t InterruptDisable(void) { return 0; }
 irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
 void SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
-// The scheduler's timeout path unlinks a blocked thread holding only the
-// list's own lock. Doing the same here, right before the futex code takes that
-// lock, lets a test remove a thread between the moment the futex code picks it
-// and the moment it unlinks it.
-void
-SpinlockAcquireIrq(
-    _In_ Spinlock_t* lock)
-{
-    if (g_timeoutList != NULL && lock == &g_timeoutList->lock && --g_timeoutCountdown == 0) {
-        list_t* list = g_timeoutList;
-
-        g_timeoutList = NULL;
-        assert(list_remove(list, g_timeoutThread) == 0);
-    }
-    assert(atomic_exchange(&lock->Current, 1) == 0);
-}
-
+void SpinlockAcquireIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 1) == 0); }
 void SpinlockReleaseIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 0) == 1); }
 
 uuid_t ArchGetProcessorCoreId(void) { return 0; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }
 Thread_t* CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
-SchedulerObject_t* ThreadSchedulerHandle(Thread_t* thread) { (void)thread; return (SchedulerObject_t*)1; }
+uuid_t ThreadCurrentHandle(void) { return (uuid_t)g_turn; }
 MemorySpace_t* GetCurrentMemorySpace(void) { return &g_space; }
-void ArchThreadYield(void) { }
-oserr_t SchedulerGetTimeoutReason(void) { return OS_EOK; }
+
+// Lets another thread run, and returns when it is the turn of the caller again.
+static void
+__PassTurn(
+    _In_ int next)
+{
+    int self;
+
+    assert(pthread_mutex_lock(&g_turnLock) == 0);
+    self = g_turn;
+    g_turn = next;
+    assert(pthread_cond_broadcast(&g_turnChanged) == 0);
+    while (g_turn != self) {
+        assert(pthread_cond_wait(&g_turnChanged, &g_turnLock) == 0);
+    }
+    assert(pthread_mutex_unlock(&g_turnLock) == 0);
+}
+
+// The main thread only makes waits that end at once, so it needs no object.
+SchedulerObject_t*
+ThreadSchedulerHandle(
+    _In_ Thread_t* thread)
+{
+    (void)thread;
+    if (g_turn == TEST_MAIN_TURN) {
+        return (SchedulerObject_t*)1;
+    }
+    return (SchedulerObject_t*)&g_threads[g_turn];
+}
+
+void
+ArchThreadYield(void)
+{
+    assert(g_turn != TEST_MAIN_TURN);
+    __PassTurn(TEST_MAIN_TURN);
+}
+
+oserr_t
+SchedulerGetTimeoutReason(void)
+{
+    return g_threads[g_turn].State == TestThreadState_TIMED_OUT ? OS_ETIMEOUT : OS_EOK;
+}
 
 oserr_t
 GetMemorySpaceMapping(
@@ -131,24 +171,44 @@ SchedulerBlock(
     _In_ list_t*        queue,
     _In_ OSTimestamp_t* deadline)
 {
-    element_t* thread;
-
-    assert(deadline == NULL && g_blockedThreads < TEST_MAX_THREADS);
-    thread = &g_threads[g_blockedThreads++];
-    ELEMENT_INIT(thread, 0, thread);
-    list_append(queue, thread);
-    g_lastBlockQueue = queue;
+    assert(queue == NULL && deadline == NULL && g_turn != TEST_MAIN_TURN);
+    g_threads[g_turn].State = TestThreadState_BLOCKED;
+    g_blockedThreads++;
     return OS_EOK;
 }
 
-oserr_t
-SchedulerQueueObject(
+enum SchedulerReadyResult
+SchedulerMakeReady(
     _In_ SchedulerObject_t* object)
 {
-    element_t* thread = (element_t*)object;
+    struct TestThread* thread = (struct TestThread*)object;
 
     assert(thread >= &g_threads[0] && thread < &g_threads[TEST_MAX_THREADS]);
-    g_wokenThreads[g_wokenCount++] = (int)(thread - &g_threads[0]);
+    if (thread->State != TestThreadState_BLOCKED) {
+        return SchedulerReadyResult_NOT_BLOCKED;
+    }
+    thread->State = TestThreadState_RUNNING;
+    return SchedulerReadyResult_SEND_NEEDED;
+}
+
+// Runs a thread that is ready until it has ended.
+static void
+__FinishThread(
+    _In_ int index)
+{
+    __PassTurn(index);
+    assert(pthread_join(g_threads[index].Host, NULL) == 0);
+}
+
+oserr_t
+SchedulerSendReadyObject(
+    _In_ SchedulerObject_t* object)
+{
+    int index = (int)((struct TestThread*)object - &g_threads[0]);
+
+    g_wokenThreads[g_wokenCount++] = index;
+    __FinishThread(index);
+    assert(g_threads[index].Result == OS_EOK);
     return OS_EOK;
 }
 
@@ -237,6 +297,7 @@ __DestroyQueue(void)
     free(g_deferredFree);
     g_deferredFree = NULL;
     g_queueResource = NULL;
+    g_startedThreads = 0;
     g_blockedThreads = 0;
     g_wokenCount = 0;
 }
@@ -251,19 +312,61 @@ __ExpectEntry(
     assert(entry->Cookie == (uint64_t)(uintptr_t)context && entry->Status == OS_EOK);
 }
 
-// Makes a blocked thread time out. countdown counts acquires of the list lock
-// of the futex queue the thread waits on, and the thread is unlinked just
-// before the acquire that brings it to zero. That queue must be the one the
-// latest SchedulerBlock call used.
-static void
-__ArmTimeout(
-    _In_ int thread,
-    _In_ int countdown)
+static void*
+__ThreadMain(
+    _In_ void* context)
 {
-    assert(g_lastBlockQueue != NULL && thread < g_blockedThreads);
-    g_timeoutThread = &g_threads[thread];
-    g_timeoutCountdown = countdown;
-    g_timeoutList = g_lastBlockQueue;
+    struct TestThread* thread = context;
+    int                index = (int)(thread - &g_threads[0]);
+
+    assert(pthread_mutex_lock(&g_turnLock) == 0);
+    while (g_turn != index) {
+        assert(pthread_cond_wait(&g_turnChanged, &g_turnLock) == 0);
+    }
+    assert(pthread_mutex_unlock(&g_turnLock) == 0);
+
+    if (thread->Futex != NULL) {
+        thread->Result = FutexWait(NULL, thread->Futex, thread->Expected, 0, NULL, 0, 0, NULL);
+    } else {
+        thread->Result = AsyncQueueWait(TEST_QUEUE_ID, thread->Expected, NULL);
+    }
+
+    // The thread ends, so it does not wait for another turn.
+    assert(pthread_mutex_lock(&g_turnLock) == 0);
+    g_turn = TEST_MAIN_TURN;
+    assert(pthread_cond_broadcast(&g_turnChanged) == 0);
+    assert(pthread_mutex_unlock(&g_turnLock) == 0);
+    return NULL;
+}
+
+// Starts a thread that waits on futex, or in AsyncQueueWait when futex is NULL.
+// Returns when it is blocked.
+static void
+__StartThread(
+    _In_ _Atomic(int)* futex,
+    _In_ int           expected)
+{
+    struct TestThread* thread = &g_threads[g_startedThreads];
+    int                blocked = g_blockedThreads;
+
+    assert(g_startedThreads < TEST_MAX_THREADS);
+    thread->State    = TestThreadState_RUNNING;
+    thread->Futex    = futex;
+    thread->Expected = expected;
+    thread->Result   = OS_EUNKNOWN;
+    assert(pthread_create(&thread->Host, NULL, __ThreadMain, thread) == 0);
+    __PassTurn(g_startedThreads++);
+    assert(thread->State == TestThreadState_BLOCKED && g_blockedThreads == blocked + 1);
+}
+
+// The deadline of a blocked thread passes. The scheduler has made the thread
+// ready, but it has not run yet, so it is still in the futex queue.
+static void
+__TimeOut(
+    _In_ int thread)
+{
+    assert(g_threads[thread].State == TestThreadState_BLOCKED);
+    g_threads[thread].State = TestThreadState_TIMED_OUT;
 }
 
 static OSAsyncContext_t
@@ -420,9 +523,9 @@ __TestWaiterOrder(void)
     __CreateQueue(4096);
 
     // Thread 0, record, thread 1: one wake at a time takes them in that order.
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+    __StartThread(&futex, 0);
     assert(FutexWaitAsync(&first, &futex, 0, 0) == OS_EFORKED);
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+    __StartThread(&futex, 0);
     assert(FutexWake(&futex, 1, 0) == OS_EOK);
     assert(g_wokenCount == 1 && g_wokenThreads[0] == 0 && g_ring->WriteIndex == 0);
     assert(FutexWake(&futex, 1, 0) == OS_EOK);
@@ -433,7 +536,7 @@ __TestWaiterOrder(void)
 
     // A threads-only wake passes over the record at the front.
     assert(FutexWaitAsync(&second, &futex, 0, 0) == OS_EFORKED);
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+    __StartThread(&futex, 0);
     assert(FutexWakeThreads(&futex, INT_MAX, 0) == OS_EOK);
     assert(g_wokenCount == 3 && g_wokenThreads[2] == 2 && g_ring->WriteIndex == 1);
     assert(FutexWakeThreads(&futex, INT_MAX, 0) == OS_ENOENT);
@@ -451,31 +554,31 @@ __TestTimedOutWaiter(void)
 
     __CreateQueue(4096);
 
-    // Threads 0, 1 and 2 wait. Thread 0 times out after the wake found it at
-    // the front (list_front is the first acquire of the list lock) and before
-    // the wake unlinks it (the second acquire). The wake must go on with
-    // thread 1, and the thread that left must not use up the wake count.
+    // Threads 0, 1 and 2 wait, and thread 0 times out. The first wake takes
+    // thread 0 and is spent on it. Thread 0 needs no send, and its wait
+    // returns OS_EOK. The next wake reaches the other two.
     for (int i = 0; i < 3; i++) {
-        assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+        __StartThread(&futex, 0);
     }
-    __ArmTimeout(0, 2);
+    __TimeOut(0);
     assert(FutexWake(&futex, 1, 0) == OS_EOK);
-    assert(g_timeoutList == NULL);
-    assert(g_wokenCount == 1 && g_wokenThreads[0] == 1);
+    assert(g_wokenCount == 0 && g_threads[1].State == TestThreadState_BLOCKED);
+    __FinishThread(0);
+    assert(g_threads[0].Result == OS_EOK);
     assert(FutexWake(&futex, INT_MAX, 0) == OS_EOK);
-    assert(g_wokenCount == 2 && g_wokenThreads[1] == 2);
+    assert(g_wokenCount == 2 && g_wokenThreads[0] == 1 && g_wokenThreads[1] == 2);
     assert(FutexWake(&futex, INT_MAX, 0) == OS_ENOENT);
 
     // The same for a threads-only wake: thread 3, a record, thread 4. The
-    // wake finds thread 3 without the list lock, and thread 3 times out just
-    // before the removal (the first acquire). The wake passes over the record
-    // and reaches thread 4.
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+    // wake takes thread 3, which has timed out, passes over the record and
+    // must still reach thread 4.
+    __StartThread(&futex, 0);
     assert(FutexWaitAsync(&context, &futex, 0, 0) == OS_EFORKED);
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
-    __ArmTimeout(3, 1);
-    assert(FutexWakeThreads(&futex, 1, 0) == OS_EOK);
-    assert(g_timeoutList == NULL);
+    __StartThread(&futex, 0);
+    __TimeOut(3);
+    assert(FutexWakeThreads(&futex, INT_MAX, 0) == OS_EOK);
+    __FinishThread(3);
+    assert(g_threads[3].Result == OS_EOK);
     assert(g_wokenCount == 3 && g_wokenThreads[2] == 4 && g_ring->WriteIndex == 0);
     assert(FutexWakeThreads(&futex, INT_MAX, 0) == OS_ENOENT);
     assert(FutexWake(&futex, INT_MAX, 0) == OS_EOK);
@@ -496,8 +599,8 @@ __TestSequence(void)
 
     // A changed Sequence returns at once. An unchanged one blocks.
     assert(AsyncQueueWait(TEST_QUEUE_ID, 1, NULL) == OS_EINTERRUPTED);
-    assert(AsyncQueueWait(TEST_QUEUE_ID, 0, NULL) == OS_EOK);
-    assert(g_blockedThreads == 1 && g_queueReferences == 0);
+    __StartThread(NULL, 0);
+    assert(g_blockedThreads == 1 && g_queueReferences == 1);
     assert(AsyncQueueWait(TEST_OTHER_ID, 0, NULL) == OS_EINVALPARAMS);
 
     // A post advances Sequence and wakes the blocked thread.
@@ -509,7 +612,7 @@ __TestSequence(void)
     // Otherwise a completion could start another completion inside it.
     sequence = atomic_load(&g_ring->Sequence);
     assert(FutexWaitAsync(&onSequence, &g_ring->Sequence, sequence, 0) == OS_EFORKED);
-    assert(AsyncQueueWait(TEST_QUEUE_ID, sequence, NULL) == OS_EOK);
+    __StartThread(NULL, sequence);
     assert(FutexWaitAsync(&context, &futex, 0, 0) == OS_EFORKED);
     assert(FutexWake(&futex, 1, 0) == OS_EOK);
     assert(g_ring->WriteIndex == 1 && g_wokenCount == 2);
@@ -544,7 +647,7 @@ __TestCancel(void)
     assert(FutexWaitAsync(&timed, &futex, 0, 0) == OS_EFORKED);
     assert(FutexWaitAsync(&other, &futex, 0, 0) == OS_EFORKED);
     sequence = atomic_load(&g_ring->Sequence);
-    assert(AsyncQueueWait(TEST_QUEUE_ID, sequence, NULL) == OS_EOK);
+    __StartThread(NULL, sequence);
     assert(AsyncQueueCancel(TEST_QUEUE_ID, (uint64_t)(uintptr_t)&timed) == OS_EOK);
     assert(g_ring->WriteIndex == 1 && g_ring->Sequence == sequence + 1);
     assert(g_wokenCount == 1 && g_queueReferences == 0);
@@ -584,7 +687,7 @@ __TestDestroy(void)
     for (int i = 0; i < 3; i++) {
         assert(FutexWaitAsync(&contexts[i], &futex, 0, 0) == OS_EFORKED);
     }
-    assert(FutexWait(NULL, &futex, 0, 0, NULL, 0, 0, NULL) == OS_EOK);
+    __StartThread(&futex, 0);
 
     // Destroying the queue removes its records, so the next wake reaches the
     // blocked thread behind them and nothing is written to the ring.
@@ -597,6 +700,7 @@ __TestDestroy(void)
     free(g_deferredFree);
     g_deferredFree = NULL;
     g_queueResource = NULL;
+    g_startedThreads = 0;
     g_blockedThreads = 0;
     g_wokenCount = 0;
 }

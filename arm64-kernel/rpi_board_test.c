@@ -21,17 +21,25 @@
  */
 
 #include <arch/utils.h>
+#include <arm64/board.h>
 #include <arm64/devicetree.h>
 #include <arm64/platform.h>
 #include <assert.h>
 #include <component/cpu.h>
-#include <component/ic.h>
 #include <machine.h>
 #include <stdio.h>
 #include <string.h>
+#include "bcm2711-msi.h"
+#include "brcm-l2.h"
 #include "device-pool.h"
 #include "early-serial.h"
+#include "mip.h"
 #include "power.h"
+
+// What the device tree says about the GIC.
+#define TEST_GIC_PHANDLE         77
+#define TEST_GIC_DISTRIBUTOR     0xff841000
+#define TEST_GIC_INTERRUPT_COUNT 256
 
 struct Arm64Platform          g_arm64Platform;
 static SystemMachine_t        g_machine;
@@ -39,7 +47,18 @@ static PlatformCpuCoreBlock_t g_bootBlock;
 static oserr_t                g_platformStatus;
 static unsigned int           g_consoles;
 static unsigned int           g_reports;
-static unsigned int           g_controllers;
+static const DeviceTree_t*    g_activeTree;
+static unsigned int           g_mipCalls;
+static uint32_t               g_mipGicId;
+static uint32_t               g_mipCount;
+static oserr_t                g_mipStatus = OS_EOK;
+static unsigned int           g_msiCalls;
+static uint32_t               g_msiGicId;
+static uint32_t               g_msiCount;
+static oserr_t                g_msiStatus = OS_EOK;
+static unsigned int           g_l2Calls;
+static uint32_t               g_l2GicId;
+static uint32_t               g_l2Count;
 
 SystemMachine_t*
 GetMachine(void)
@@ -92,6 +111,8 @@ Arm64DeviceTreeReadPlatform(
     (void)tree;
     (void)bootAffinity;
     descriptionOut->Count = 1;
+    descriptionOut->Platform.Gic.GicId = TEST_GIC_PHANDLE;
+    descriptionOut->Platform.Gic.Distributor = TEST_GIC_DISTRIBUTOR;
     return g_platformStatus;
 }
 
@@ -118,19 +139,58 @@ RpiPowerInitialize(
     return OS_EOK;
 }
 
-oserr_t
-CreateInterruptController(
-    uuid_t       id,
-    int          interruptBase,
-    int          interruptCount,
-    uintptr_t    registers)
+const DeviceTree_t*
+DeviceTreeGet(void)
 {
-    (void)id;
-    (void)interruptBase;
-    (void)interruptCount;
-    (void)registers;
-    g_controllers++;
-    return OS_EOK;
+    return g_activeTree;
+}
+
+oserr_t
+Arm64MipInitialize(
+    _In_ const DeviceTree_t* tree,
+    _In_ uint32_t            gicId,
+    _In_ uint32_t            interruptCount)
+{
+    assert(tree == g_activeTree);
+    g_mipCalls++;
+    g_mipGicId = gicId;
+    g_mipCount = interruptCount;
+    return g_mipStatus;
+}
+
+oserr_t
+Arm64Bcm2711MsiInitialize(
+    _In_ const DeviceTree_t* tree,
+    _In_ uint32_t            gicId,
+    _In_ uint32_t            interruptCount)
+{
+    assert(tree == g_activeTree);
+    g_msiCalls++;
+    g_msiGicId = gicId;
+    g_msiCount = interruptCount;
+    return g_msiStatus;
+}
+
+void
+Arm64BrcmL2Initialize(
+    _In_ const DeviceTree_t* tree,
+    _In_ uint32_t            gicId,
+    _In_ uint32_t            interruptCount)
+{
+    assert(tree == g_activeTree);
+    g_l2Calls++;
+    g_l2GicId = gicId;
+    g_l2Count = interruptCount;
+}
+
+static void
+__ResetBoardInterruptCounts(void)
+{
+    g_mipCalls = g_msiCalls = g_l2Calls = 0;
+    g_mipGicId = g_msiGicId = g_l2GicId = 0;
+    g_mipCount = g_msiCount = g_l2Count = 0;
+    g_mipStatus = OS_EOK;
+    g_msiStatus = OS_EOK;
 }
 
 int
@@ -140,12 +200,41 @@ main(void)
 
     g_platformStatus = OS_EINVALPARAMS;
     assert(ArchDeviceTreeInitialize(&tree) == OS_EINVALPARAMS);
-    assert(g_consoles == 0 && g_reports == 0 && g_controllers == 0);
+    assert(g_consoles == 0 && g_reports == 0);
+    assert(g_arm64Platform.Gic.GicId == 0 && g_arm64Platform.Gic.Distributor == 0);
 
     g_platformStatus = OS_EOK;
     assert(ArchDeviceTreeInitialize(&tree) == OS_EOK);
-    assert(g_consoles == 1 && g_controllers == 1);
-    assert(g_reports == 1);
-    puts("Raspberry Pi board: one report of the device pool size, after the console");
+    assert(g_consoles == 1 && g_reports == 1);
+    assert(g_arm64Platform.Gic.GicId == TEST_GIC_PHANDLE);
+    assert(g_arm64Platform.Gic.Distributor == TEST_GIC_DISTRIBUTOR);
+
+    // Missing device tree fails before calling any board interrupt controller.
+    g_activeTree = NULL;
+    __ResetBoardInterruptCounts();
+    assert(Arm64BoardInterruptInitialize(TEST_GIC_PHANDLE, TEST_GIC_INTERRUPT_COUNT) == OS_ENOENT);
+    assert(g_mipCalls == 0 && g_msiCalls == 0 && g_l2Calls == 0);
+
+    // GIC ID and interrupt count are forwarded directly to MIP, BCM2711 MSI, and L2.
+    g_activeTree = &tree;
+    __ResetBoardInterruptCounts();
+    assert(Arm64BoardInterruptInitialize(TEST_GIC_PHANDLE, TEST_GIC_INTERRUPT_COUNT) == OS_EOK);
+    assert(g_mipCalls == 1 && g_mipGicId == TEST_GIC_PHANDLE && g_mipCount == TEST_GIC_INTERRUPT_COUNT);
+    assert(g_msiCalls == 1 && g_msiGicId == TEST_GIC_PHANDLE && g_msiCount == TEST_GIC_INTERRUPT_COUNT);
+    assert(g_l2Calls == 1 && g_l2GicId == TEST_GIC_PHANDLE && g_l2Count == TEST_GIC_INTERRUPT_COUNT);
+
+    // MIP initialization error stops board interrupt setup.
+    __ResetBoardInterruptCounts();
+    g_mipStatus = OS_EOOM;
+    assert(Arm64BoardInterruptInitialize(TEST_GIC_PHANDLE, TEST_GIC_INTERRUPT_COUNT) == OS_EOOM);
+    assert(g_mipCalls == 1 && g_msiCalls == 0 && g_l2Calls == 0);
+
+    // BCM2711 MSI initialization error stops board interrupt setup.
+    __ResetBoardInterruptCounts();
+    g_msiStatus = OS_EBUSY;
+    assert(Arm64BoardInterruptInitialize(TEST_GIC_PHANDLE, TEST_GIC_INTERRUPT_COUNT) == OS_EBUSY);
+    assert(g_mipCalls == 1 && g_msiCalls == 1 && g_l2Calls == 0);
+
+    puts("Raspberry Pi board: pool report after console, GicId published, and forwarded to board controllers");
     return 0;
 }

@@ -135,7 +135,11 @@ def main():
         command += ['-Wl,--gc-sections']
     if args.asan:
         command += ['-fsanitize=address', '-g']
-    for include in ['kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
+    for include in ['kernel/include', 'kernel/interrupts/resources/include',
+                    'kernel/interrupts/controller/include', 'kernel/interrupts/chain/include',
+                    'kernel/interrupts/core/include', 'kernel/interrupts/core',
+                    'kernel/interrupts/controller', 'kernel/interrupts/group',
+                    'boot/include', 'librt/libc/include', 'librt/libos/include',
                     'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include', 'librt/libfdt/include']:
         command += ['-I', str(ROOT / include)]

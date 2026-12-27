@@ -1,4 +1,4 @@
-// Cascade controllers (SystemInterruptControllerCascade, kernel/components/ic.c)
+// Cascade controllers (SystemInterruptControllerCascade, kernel/interrupts/controller/controller.c)
 // with a fake backend. A cascade controller collects device lines into one
 // interrupt at its parent, as the Broadcom L2 controllers of the Raspberry Pi
 // do (docs/brcm-l2-interrupts-design.md, mechanisms L2 and L3). A Device Tree
@@ -178,7 +178,9 @@ __TestCascadeCreate(void)
     CHECK(GetInterruptControllerByLine(__TEST_CASCADE_A_FIRST + 15)->Id == __TEST_CASCADE_A);
     CHECK(GetInterruptControllerByLine(__TEST_CASCADE_A_FIRST + 16)->Id == 77);
     CHECK(GetInterruptControllerByLine(__TEST_CASCADE_B_FIRST + 31)->Id == __TEST_CASCADE_B);
-    CHECK(GetPinOffsetByLine(__TEST_CASCADE_A_FIRST + 9) == 9);
+    // The lines right before and after controller B have no controller.
+    CHECK(GetInterruptControllerByLine(__TEST_CASCADE_B_FIRST - 1) == NULL);
+    CHECK(GetInterruptControllerByLine(__TEST_CASCADE_B_FIRST + __TEST_CASCADE_B_COUNT) == NULL);
     __CheckCascadeCalls(&g_cascadeA, 0, 0, 0, 0);
 }
 
@@ -265,7 +267,7 @@ __CreateCascadeGroup(
 
     CHECK(InterruptGroupCreate(&request, 1, &result) == OS_EOK);
     CHECK(result.Count == 1 && result.Kind == InterruptSourceFixedLine);
-    CHECK(InterruptGroupBind(result.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 0, &resources) == OS_EOK);
     return result.Handle;
 }
 
@@ -331,10 +333,10 @@ __TestCascadeLifecycle(void)
     CHECK(g_cascadeA.LastLine == 9);
     CHECK(__TableEntry(slot2)->Penalty == 1 && __TableEntry(slot9)->Penalty == 1);
 
-    CHECK(InterruptGroupSetEnabled(first, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, first, 1) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 1, 0, 1);
     CHECK(g_cascadeA.LastLine == 2);
-    CHECK(InterruptGroupSetEnabled(second, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, second, 1) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 2, 0, 1);
     CHECK(g_cascadeA.LastLine == 9);
 
@@ -346,7 +348,7 @@ __TestCascadeLifecycle(void)
     CHECK(g_handlerCalls == calls + 2);
 
     // Disabling line 9 leaves line 2 on.
-    CHECK(InterruptGroupSetEnabled(second, 0) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, second, 0) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 2, 1, 1);
     CHECK(g_cascadeA.LastLine == 9);
     CHECK(__TableEntry(slot2)->EnabledCount == 1 && __TableEntry(slot9)->EnabledCount == 0);
@@ -357,18 +359,18 @@ __TestCascadeLifecycle(void)
     CHECK(g_handlerCalls == calls + 1);
 
     // Releasing line 9 leaves line 2 reserved and on.
-    CHECK(InterruptGroupUnbind(second) == OS_EOK);
-    CHECK(InterruptGroupRelease(second) == OS_EOK);
+    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, second) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, second) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 2, 1, 2);
     CHECK(g_cascadeA.LastLine == 9);
     CHECK(__TableEntry(slot2)->Penalty == 1 && __TableEntry(slot2)->EnabledCount == 1);
 
     // Line 2: one disable and one release.
-    CHECK(InterruptGroupSetEnabled(first, 0) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, first, 0) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 2, 2, 2);
     CHECK(g_cascadeA.LastLine == 2);
-    CHECK(InterruptGroupUnbind(first) == OS_EOK);
-    CHECK(InterruptGroupRelease(first) == OS_EOK);
+    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, first) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, first) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeA, 3, 2, 2, 3);
     CHECK(g_cascadeA.LastLine == 2);
 
@@ -397,7 +399,7 @@ __TestCascadeFailures(void)
     __CheckCascadeCalls(&g_cascadeB, 1, 0, 0, 0);
     g_cascadeB.EnableStatus = OS_EUNKNOWN;
     __CaptureDiagnostics("SetEnabled cascade controller 91, line 31, enable 1 failed", OSSYSLOGLEVEL_ERROR);
-    CHECK(InterruptGroupSetEnabled(group, 1) == OS_EUNKNOWN);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, group, 1) == OS_EUNKNOWN);
     CHECK(g_matchingDiagnostics == 1);
     g_captureDiagnostics = 0;
     __CheckCascadeCalls(&g_cascadeB, 1, 1, 0, 0);
@@ -408,13 +410,13 @@ __TestCascadeFailures(void)
 
     // The next enable works, and its disable is the only one.
     g_cascadeB.EnableStatus = OS_EOK;
-    CHECK(InterruptGroupSetEnabled(group, 1) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, group, 1) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeB, 1, 2, 0, 0);
     __HandleCascadeSlot(slot);
     CHECK(g_handlerCalls == calls + 1);
-    CHECK(InterruptGroupSetEnabled(group, 0) == OS_EOK);
-    CHECK(InterruptGroupUnbind(group) == OS_EOK);
-    CHECK(InterruptGroupRelease(group) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, group, 0) == OS_EOK);
+    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, group) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, group) == OS_EOK);
     __CheckCascadeCalls(&g_cascadeB, 1, 2, 1, 1);
     CHECK(g_cascadeB.LastLine == 31);
 

@@ -1,6 +1,6 @@
 // Compiler instrumentation counts the real translation walks without kernel hooks.
-#include "../kernel/memory/shm/device/device.c"
-#include "../kernel/memory/dma/private.h"
+#include "../kernel/memory/dma_shm/device.c"
+#include "../kernel/memory/dma/space/private.h"
 #define main __ExistingShmDeviceTests
 #include "shm_device_test.c"
 #undef main

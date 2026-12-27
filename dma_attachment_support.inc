@@ -22,7 +22,8 @@
 #define HANDLE_TEST_CUSTOM_SYSCALLS
 #include "handle_test_support.inc"
 
-#include "../kernel/memory/dma/attachment_private.h"
+#include "../kernel/memory/dma/domain_internal.h"
+#include "../kernel/memory/dma/recovery_internal.h"
 #ifndef DMA_TEST_EXTERNAL_ENGINE
 static int g_failDmaReference = -1;
 static int g_dmaReferenceCalls;
@@ -54,21 +55,26 @@ __AcquireDmaReference(
 #define DMA_MANAGER_SOURCE "../kernel/memory/dma/manager.c"
 #endif
 #include DMA_MANAGER_SOURCE
+#include "../kernel/memory/dma/attachment.c"
 #ifndef DMA_BINDING_SOURCE
 #define DMA_BINDING_SOURCE "../kernel/memory/dma/binding.c"
 #endif
 #include DMA_BINDING_SOURCE
+#include "../kernel/memory/dma/binding_context.c"
 #undef AcquireGlobalHandle
 #include "../kernel/memory/dma/groups.c"
 #ifndef DMA_RECOVERY_SOURCE
 #define DMA_RECOVERY_SOURCE "../kernel/memory/dma/recovery.c"
 #endif
 #include DMA_RECOVERY_SOURCE
-#include "../kernel/memory/dma/direct.c"
+#include "../kernel/memory/dma/region_operation.c"
+#include "../kernel/memory/dma/space/direct.c"
 #ifndef DMA_EVENTS_SOURCE
 #define DMA_EVENTS_SOURCE "../kernel/memory/dma/events.c"
 #endif
 #include DMA_EVENTS_SOURCE
+#include "../kernel/memory/dma/domain_faults.c"
+#include "../kernel/memory/dma/doorbell.c"
 
 #endif
 
@@ -85,19 +91,6 @@ __FindTestAttachment(DMAManager_t* manager, uint64_t id)
     }
     return NULL;
 }
-
-// This suite exercises administrative records without constructing SHM contexts.
-// The bound integration suite supplies the real SHM implementation instead.
-#ifndef DMA_BOUND_REAL_SHM
-oserr_t SHMDeviceContextAcquire(SHMDeviceContext_t* context)
-{ (void)context; assert(false); return OS_EUNKNOWN; }
-void SHMDeviceContextRelease(SHMDeviceContext_t** context)
-{ (void)context; assert(false); }
-oserr_t SHMDeviceContextRevoke(SHMDeviceContext_t* context)
-{ (void)context; assert(false); return OS_EUNKNOWN; }
-oserr_t SHMDeviceContextCompleteStop(SHMDeviceContext_t* context)
-{ (void)context; assert(false); return OS_EUNKNOWN; }
-#endif
 
 static DMAManager_t*
 __CreateManager(

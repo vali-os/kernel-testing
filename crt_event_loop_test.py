@@ -24,7 +24,7 @@ LINK = "librt/libgracht/runtime/link/vali-ipc/server.c"
 
 # The rest of the server runtime.
 RUNTIME = ("server_config.c", "buffer_pool.c", "stream_pool_registry.c", "shared.c", "hashtable.c",
-           "control.c", "stack.c", "dispatch_vali.c")
+           "control.c", "dispatch_vali.c")
 
 # Each kind of program: the flags that pick its start-up code, and that source.
 KINDS = {"service": ([], SERVICE), "module": (["-DSTART_MODULE"], MODULE)}

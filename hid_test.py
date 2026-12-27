@@ -110,6 +110,8 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
             # The events of the library go nowhere.
             'button events not sent': change(
                 'hid-usb/functions.c', '    ctt_input_event_button_event_all(\n', '    if (0) ctt_input_event_button_event_all(\n'),
+            # The events lose the wheel on the way to the contract.
+            'wheel not sent': change('hid-usb/functions.c', '        y,\n        z\n', '        y,\n        0\n'),
             # The transfer ends inside a packet slot.
             'transfer not a whole number of packets': change(
                 'hid-usb/hid.c', '    hidDevice->TransferLength = HID_INTERRUPT_BUFFER_SIZE -\n'

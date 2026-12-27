@@ -58,7 +58,8 @@
  * Apply: apply_state. Present: present_rendered. Invalidate:
  * dri_invalidate_drawable. Release: release_image. Destroy: the image of the
  * driver. Close: vali_display_close. Screen: driDestroyScreen. Spare:
- * dri_create_image, the image of the driver that no display knows.
+ * dri_create_image, the image of the driver that no display knows. SoftwareSwap:
+ * driSwapBuffers. PlainPresent: vali_display_present.
  */
 enum MachineTrace {
     MachineTraceFlush = 'F',
@@ -76,7 +77,9 @@ enum MachineTrace {
     MachineTraceDestroy = 'D',
     MachineTraceClose = 'X',
     MachineTraceScreen = 'Z',
-    MachineTraceSpare = 'S'
+    MachineTraceSpare = 'S',
+    MachineTraceSoftwareSwap = 'B',
+    MachineTracePlainPresent = 'n'
 };
 
 /** Whether the scaler takes lists. */
@@ -102,6 +105,12 @@ enum MachineDisplayDriver {
     MachineDisplayDriverGone
 };
 
+/** Whether the Mesa build has a software driver. */
+enum MachineSoftware {
+    MachineSoftwareMissing,
+    MachineSoftwareBuilt
+};
+
 /** What happens to the released events of the service. */
 enum MachineReleases {
     MachineReleasesSent,
@@ -112,6 +121,11 @@ enum MachineReleases {
 /**
  * Graphics, DisplayDriver: OS_EOK, or the error with which the driver cannot
  *                          be opened.
+ * GraphicsFound: Whether a graphics driver was found since the start, also one that
+ *                failed. OS_ENOENT in Graphics means that there is none.
+ * Software: Whether the build has a software driver.
+ * RowPixels, Rows: What putImage names more than the window has, or less when
+ *                  negative. 0 for the size of the window.
  * Driver: How the display driver behaves while the display is open. Set it with
  *         MachineSetDriver.
  * HangAt: The driver starts to hang when the client sends this call, a letter
@@ -144,13 +158,21 @@ enum MachineReleases {
  * PresentsHeld: Presents that the service held for a running job.
  * FirstPictureBlack: 1 when the image of the last apply_state was black, 0
  *                    when it was not.
- * ScreenCreates: Calls of driCreateNewScreen3.
+ * ScreenCreates: Calls of driCreateNewScreen3 for the V3D. Each one is a search for a
+ *                graphics driver.
+ * SoftwareCreates: Calls of it for the software driver.
  * EglWarnings: Warnings that EGL logged.
+ * EglWarning: The texts of all of them, one in a line. The oldest ones stay when there
+ *             is no more room.
  */
 struct Machine {
     struct DisplayTestFixture Fixture;
     oserr_t                   Graphics;
     oserr_t                   DisplayDriver;
+    bool                      GraphicsFound;
+    enum MachineSoftware      Software;
+    int32_t                   RowPixels;
+    int32_t                   Rows;
     enum MachineDisplayDriver Driver;
     char                      HangAt;
     uint32_t                  HangRefreshes;
@@ -179,7 +201,9 @@ struct Machine {
     uint32_t                  WrongDraws;
     uint32_t                  FirstPictureBlack;
     uint32_t                  ScreenCreates;
+    uint32_t                  SoftwareCreates;
     uint32_t                  EglWarnings;
+    char                      EglWarning[4096];
     char                      Trace[MACHINE_TRACE_LENGTH];
     uint32_t                  TraceLength;
 };
@@ -189,6 +213,14 @@ extern struct Machine g_machine;
 /** @brief Starts the display service with room for 16 images, as bcm-display has. */
 void
 MachineStart(
+    _In_ const char* suite);
+
+/**
+ * @brief As MachineStart, with a display that shows a copy of the images and cannot wait on
+ * rendering, as fb-display is.
+ */
+void
+MachineStartCopying(
     _In_ const char* suite);
 
 /** @brief Stops the service and checks that nothing was left behind. */
@@ -258,6 +290,11 @@ MachineFindShared(
  */
 bool
 MachineIsShown(
+    _In_ const struct DisplayTestStorage* storage);
+
+/** @brief The CPU mapping of the image with a storage. NULL without one. */
+const uint32_t*
+MachinePixels(
     _In_ const struct DisplayTestStorage* storage);
 
 /** @brief The number that the display client gave to the image with a storage. */

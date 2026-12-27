@@ -203,6 +203,55 @@ checks:
 - hotplug-same-picture: all pictures have the same count of blocks.
 - hotplug-other-rate: apply_state gets the refresh rate of another mode.
 
+The faults of the console-back mode of the display board test
+(testing/target/displaytest/console_back.c), which
+graphics-displaytest-console-back checks:
+- console-back-opens-at-once: the program opens its session without giving the log its
+  time first.
+- console-back-console-size-taken: a mode of the size of the console counts as another
+  size.
+- console-back-width-alone: a mode of the same width and another height is passed
+  over.
+- console-back-height-alone: a mode of the same height and another width is passed
+  over.
+- console-back-one-image-tried: the first mode whose image cannot be made ends the
+  test.
+- console-back-no-mode-0: a list without a mode of another size ends the test.
+- console-back-open-failure-ignored: the client goes on without a session.
+- console-back-same-picture: both clients show the same picture.
+- console-back-other-rate: apply_state gets the refresh rate of another mode.
+- console-back-apply-failure-passes: a refused apply_state passes.
+- console-back-not-shown-passes: a picture without a presented event passes.
+- console-back-lines-not-drawn: the numbered lines have a level that syslogd does not
+  draw.
+- console-back-lines-early: the numbered lines come right after the switch to the
+  picture.
+- console-back-short-hold: the picture goes right after the numbered lines.
+- console-back-same-line-numbers: the child writes the numbers of the program again.
+- console-back-image-kept: the program keeps its image mapped when it closes its
+  session.
+- console-back-close-first: the image is released after its session was closed.
+- console-back-close-failure-passes: a failed close passes.
+- console-back-log-not-left: the log gets no time on the screen after a client.
+- console-back-spawn-failure-ignored: the program waits for a child that did not
+  start.
+- console-back-long-wait: the program waits for the child for longer than its limit.
+- console-back-short-wait: the wait for the child has a deadline that has passed.
+- console-back-timeout-passes: a child that did not end in time passes.
+- console-back-clean-end-passes: a child that ended without a crash passes.
+- console-back-early-crash-passes: a child that crashed before its picture was held
+  passes.
+- console-back-half-hold-passes: a child that crashed after half of the time of its
+  picture passes.
+- console-back-exact-hold-fails: a child that crashed after exactly the time of its
+  picture fails.
+- console-back-report-ignored: the program does not look at the end of the child.
+- console-back-failed-step-goes-on: the next step runs after one that failed.
+- console-back-child-closes: the child closes its session before its end.
+- console-back-child-failure-crashes: a child that cannot show its picture ends with
+  abort().
+- console-back-child-by-path: the API path alone makes a process the child.
+
 The faults of the session handles in the graphics core and its protocol
 (session.c, service.c, requests.c and protocol.c, stage 4 of
 docs/display-session-end-design.md), which graphics-session-handle checks:
@@ -366,6 +415,7 @@ TESTS = {
     'graphics-displaytest-apply': 'graphics-displaytest-apply-test',
     'graphics-displaytest-modes': 'graphics-displaytest-modes-test',
     'graphics-displaytest-hotplug': 'graphics-displaytest-hotplug-test',
+    'graphics-displaytest-console-back': 'graphics-displaytest-console-back-test',
     'graphics-v3d-clear-list': 'graphics-v3d-clear-list-test',
     'graphics-v3d-vali-import': 'graphics-v3d-vali-import-test',
     'graphics-v3d-vali-handles': 'graphics-v3d-vali-handles-test',
@@ -1522,6 +1572,229 @@ MUTATIONS = {
         'old': 'slot, 0U, run->Mode.RefreshMillihertz);',
         'new': 'slot, 0U, 60000U);',
         'fails': ['graphics-displaytest-hotplug'],
+    }),
+    'console-back-opens-at-once': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('no client has opened the display",\n'
+                '          (unsigned long long)(DISPLAY_CONSOLE_BACK_LOG_NS / __NSEC_PER_SEC));\n'
+                '    calls->Modes.Sleep(calls->Modes.Context, DISPLAY_CONSOLE_BACK_LOG_NS);\n'),
+        'new': ('no client has opened the display",\n'
+                '          (unsigned long long)(DISPLAY_CONSOLE_BACK_LOG_NS / __NSEC_PER_SEC));\n'
+                '    (void)calls;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-console-size-taken': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (modeOut->Width == DISPLAY_CONSOLE_BACK_WIDTH && modeOut->Height == DISPLAY_CONSOLE_BACK_HEIGHT) {',
+        'new': 'if (false) {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-width-alone': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ' && modeOut->Height == DISPLAY_CONSOLE_BACK_HEIGHT) {',
+        'new': ') {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-height-alone': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (modeOut->Width == DISPLAY_CONSOLE_BACK_WIDTH && ',
+        'new': 'if (',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-one-image-tried': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '                i, modeOut->Width, modeOut->Height, status);\n',
+        'new': ('                i, modeOut->Width, modeOut->Height, status);\n'
+                '        return status;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-no-mode-0': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('    *indexOut = 0U;\n'
+                '    status = __ReadMode(calls, 0U, modeOut);\n'),
+        'new': ('    *indexOut = 0U;\n'
+                '    status = OS_ENOENT;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-open-failure-ignored': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('opening the control session for picture %u failed: %u", picture, status);\n'
+                '        return status;\n'),
+        'new': ('opening the control session for picture %u failed: %u", picture, status);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-same-picture': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'DisplayModesPaint(&image, picture);',
+        'new': 'DisplayModesPaint(&image, __PROGRAM_PICTURE);',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-other-rate': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '__SLOT, index, mode.RefreshMillihertz);',
+        'new': '__SLOT, index, 60000U);',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-apply-failure-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('apply_state of picture %u answered %u", picture, status);\n'
+                '        return status;\n'),
+        'new': ('apply_state of picture %u answered %u", picture, status);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-not-shown-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('no presented event for picture %u: %u", picture, status);\n'
+                '        return status;\n'),
+        'new': ('no presented event for picture %u: %u", picture, status);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-lines-not-drawn': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '        DEBUG("displaytest: console-back: line %u',
+        'new': '        NOTICE("displaytest: console-back: line %u',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-lines-early': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('    modes->Sleep(modes->Context, DISPLAY_CONSOLE_BACK_HOLD_NS / 2U);\n'
+                '    for ('),
+        'new': '    for (',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-short-hold': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('    }\n'
+                '    modes->Sleep(modes->Context, DISPLAY_CONSOLE_BACK_HOLD_NS / 2U);\n'
+                '}'),
+        'new': ('    }\n'
+                '}'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-same-line-numbers': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '#define __FIRST_LINE(picture) (((picture) - 1U)',
+        'new': '#define __FIRST_LINE(picture) (0U * ((picture) - 1U)',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-image-kept': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '    calls->Modes.DropImage(calls->Modes.Context, __SLOT);\n',
+        'new': '',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-close-first': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('    calls->Modes.DropImage(calls->Modes.Context, __SLOT);\n'
+                '    status = calls->Close(calls->Context);\n'),
+        'new': ('    status = calls->Close(calls->Context);\n'
+                '    calls->Modes.DropImage(calls->Modes.Context, __SLOT);\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-close-failure-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('closing the control session failed: %u", status);\n'
+                '        return status;\n'),
+        'new': 'closing the control session failed: %u", status);\n',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-log-not-left': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('          __FIRST_LINE(picture), __LAST_LINE(picture),\n'
+                '          (unsigned long long)(DISPLAY_CONSOLE_BACK_LOG_NS / __NSEC_PER_SEC));\n'
+                '    calls->Modes.Sleep(calls->Modes.Context, DISPLAY_CONSOLE_BACK_LOG_NS);\n'),
+        'new': ('          __FIRST_LINE(picture), __LAST_LINE(picture),\n'
+                '          (unsigned long long)(DISPLAY_CONSOLE_BACK_LOG_NS / __NSEC_PER_SEC));\n'
+                '    (void)calls;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-spawn-failure-ignored': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('starting the child failed: %u", status);\n'
+                '        return status;\n'),
+        'new': 'starting the child failed: %u", status);\n',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-long-wait': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'startedAt + DISPLAY_CONSOLE_BACK_CHILD_WAIT_NS',
+        'new': 'startedAt + 2U * DISPLAY_CONSOLE_BACK_CHILD_WAIT_NS',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-short-wait': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'startedAt + DISPLAY_CONSOLE_BACK_CHILD_WAIT_NS',
+        'new': 'startedAt',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-timeout-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('(DISPLAY_CONSOLE_BACK_CHILD_WAIT_NS / __NSEC_PER_SEC), status);\n'
+                '        return status;\n'),
+        'new': ('(DISPLAY_CONSOLE_BACK_CHILD_WAIT_NS / __NSEC_PER_SEC), status);\n'
+                '        return OS_EOK;\n'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-clean-end-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (report->Ending != DisplaySessionEndCrashed) {',
+        'new': 'if (false) {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-early-crash-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (lifetime < DISPLAY_CONSOLE_BACK_HOLD_NS) {',
+        'new': 'if (false) {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-half-hold-passes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (lifetime < DISPLAY_CONSOLE_BACK_HOLD_NS) {',
+        'new': 'if (lifetime < DISPLAY_CONSOLE_BACK_HOLD_NS / 2U) {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-exact-hold-fails': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'if (lifetime < DISPLAY_CONSOLE_BACK_HOLD_NS) {',
+        'new': 'if (lifetime <= DISPLAY_CONSOLE_BACK_HOLD_NS) {',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-report-ignored': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('    status = __CheckChildEnd(&report, modes->Now(modes->Context) - startedAt);\n'
+                '    if (status != OS_EOK) {'),
+        'new': ('    status = __CheckChildEnd(&report, modes->Now(modes->Context) - startedAt);\n'
+                '    if (false) {'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-failed-step-goes-on': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': ('i + 1U, steps[i].Name, status);\n'
+                '            return status;\n'),
+        'new': 'i + 1U, steps[i].Name, status);\n',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-child-closes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': '    // No release and no close. The end',
+        'new': ('    (void)calls->Close(calls->Context);\n'
+                '    // No release and no close. The end'),
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-child-failure-crashes': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'calls->EndProcess(calls->Context, DisplaySessionEndExited, 1);',
+        'new': 'calls->EndProcess(calls->Context, DisplaySessionEndCrashed, 0);',
+        'fails': ['graphics-displaytest-console-back'],
+    }),
+    'console-back-child-by-path': dict(DISPLAY_TEST, **{
+        'file': 'console_back.c',
+        'old': 'strstr(commandLine, DISPLAY_CONSOLE_BACK_CHILD_OPTION) != NULL',
+        'new': 'strstr(commandLine, "console-back-child") != NULL',
+        'fails': ['graphics-displaytest-console-back'],
     }),
     'graphics-end-busy-fails': dict(DISPLAY_TEST, **{
         'file': 'graphics_end.c',

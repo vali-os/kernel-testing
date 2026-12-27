@@ -78,7 +78,7 @@ GetMachine(void)
     return &g_machine;
 }
 
-void
+oserr_t
 SignalProcessQueued(
     _In_ Thread_t*  thread,
     _In_ Context_t* context)
@@ -89,6 +89,7 @@ SignalProcessQueued(
     __Check(thread == &g_next && context == &g_context, 23);
     __Check(g_core.CurrentThread == &g_next, 24);
     g_signalCalls++;
+    return OS_EOK;
 }
 
 void

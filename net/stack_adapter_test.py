@@ -1,17 +1,24 @@
 """Build and run the joined test of the packet stack and the production adapter code.
 
 The program compiles the adapter registry, the adapter core, the bridge, the stack
-worker and the runtime from the production sources. Only the operating system
-(mutex, job, event set, shared memory) and the driver (the controller model of
+worker, the runtime and main.c from the production sources. Only the operating system
+(job, event set, shared memory) and the driver (the controller model of
 net_adapter_test.c) are replaced. Run from anywhere. Pass --tsan to use
 ThreadSanitizer instead of ASan and UBSan.
 
 --mutation-check also builds each mutation of MUTATIONS from a private copy of
-the runtime sources, and fails if the test still passes.
+the runtime sources and of OTHER_SOURCES, and fails if the test still passes or
+does not end in time. It prints where each mutant failed. That line must belong to
+the rule that the mutation breaks.
+
+--tsan --mutation-check builds only the mutations of RACES, which call the registry
+from a wrong thread. The test does not check the thread of a call then, so
+ThreadSanitizer must report a data race in each of them.
 """
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,15 +32,37 @@ STOP_TIMEOUT_NANOSECONDS = "500000000ULL"
 # How long an interface query waits for the stack worker in this test.
 QUERY_TIMEOUT_MILLISECONDS = 1000
 
+# How long a registry call of an acceptance suite waits for the stack worker in this test.
+CALL_TIMEOUT_MILLISECONDS = 1000
+
+# How long one run of the test may take. It needs a few seconds.
+RUN_TIMEOUT_SECONDS = 120
+
+# The line of a failed check, or the line of a sanitizer that says what it found.
+FAILURE = re.compile(r"[\w-]+\.[ch]:\d+: .*|SUMMARY: .*")
+
 RUNTIME = ROOT / "services/netd/runtime"
+REGISTRY_HEADER = ROOT / "services/netd/adapters/registry/registry.h"
+
+# A public function of the registry in its header.
+REGISTRY_FUNCTION = re.compile(r"^__EXTERN [\w ]+\n(NetworkAdapterRegistry\w+)\(", re.MULTILINE)
+
+# The sources outside RUNTIME that a mutation can change, with the name the test
+# includes each one by.
+OTHER_SOURCES = {
+    "main.c": ROOT / "services/netd/main.c",
+    "netadapter/registry_worker.h": ROOT / "testing/netadapter/registry_worker.h",
+}
 
 # Each mutation breaks one rule of the interface query, of the worker loop, of the
-# driver messages or of the start, or one limit of the bridge: its name, the source in RUNTIME, the text to replace, which must
-# appear exactly once, and the new text.
+# driver messages, of the start, of the hooks, of the device events or of the calls of
+# the acceptance suites, or one limit of the bridge: its name, the source in RUNTIME or
+# OTHER_SOURCES, the text to replace, which must appear exactly once, and the new
+# text.
 MUTATIONS = (
     ("a query without a running stack is accepted", "runtime.c",
-     "(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {\n        return OS_ENOTSUPPORTED;",
-     "(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {\n        return OS_ENOENT;"),
+     "        return OS_ENOTSUPPORTED;\n    }\n    return NetworkRuntimeQueryInterface(",
+     "        return OS_ENOENT;\n    }\n    return NetworkRuntimeQueryInterface("),
     ("the worker frees no abandoned query", "interfaces.c",
      "    if (state == __QUERY_ABANDONED) {\n        free(query);\n    }\n", ""),
     ("the worker frees every query", "interfaces.c",
@@ -85,11 +114,12 @@ MUTATIONS = (
      "#define __WAIT_EVENTS (NET_ADAPTER_LIMIT + 1)", "#define __WAIT_EVENTS 2"),
     ("the wake event is not reset", "worker.c",
      "            (void)read(runtime->Wake, &value, sizeof(value));\n", "            value = 0;\n            (void)value;\n"),
-    ("the requests are not sent", "worker.c", "        NetworkAdapterRegistryEndPass(now);\n", ""),
+    ("the requests are not sent", "worker.c", "        endPass = NetworkAdapterRegistryEndPass(now);\n",
+     "        endPass = 0;\n"),
     ("the requests are not sent during a stop", "worker.c",
-     "        NetworkAdapterRegistryEndPass(now);\n",
-     "        if (atomic_load(&runtime->State) != NETWORK_RUNTIME_STOPPING) {\n"
-     "            NetworkAdapterRegistryEndPass(now);\n        }\n"),
+     "        endPass = NetworkAdapterRegistryEndPass(now);\n",
+     "        endPass = 0;\n        if (atomic_load(&runtime->State) != NETWORK_RUNTIME_STOPPING) {\n"
+     "            endPass = NetworkAdapterRegistryEndPass(now);\n        }\n"),
     ("the ports get the time from before the pass", "worker.c",
      "        now = NetworkRuntimeReadClock(runtime);\n\n        // The requests",
      "        now = runtime->LastClock - 1000000000ULL;\n\n        // The requests"),
@@ -107,9 +137,73 @@ MUTATIONS = (
      "        .Quota = NET_ADAPTER_MESSAGE_QUOTA\n", "        .Quota = 0\n"),
     ("the driver messages are not read", "config.c",
      "    NetworkRuntimeGetAdapterSource(runtime, &configOut->Adapters);\n", ""),
-    ("the adapters are connected without a stack", "runtime.c",
-     "    if (atomic_load(&runtime->State) != NETWORK_RUNTIME_RUNNING) {\n        ERROR(",
-     "    if (runtime->Core == NULL) {\n        return OS_EOK;\n    }\n    if (false) {\n        ERROR("),
+    ("the hooks are installed after the worker started", "runtime.c",
+     "    atomic_store(&runtime->State, NETWORK_RUNTIME_RUNNING);\n",
+     "    __ConnectAdapters(runtime);\n    atomic_store(&runtime->State, NETWORK_RUNTIME_RUNNING);\n"),
+    ("the hooks of the stack are always installed", "runtime.c",
+     "    if (connectAdapters) {", "    (void)connectAdapters;\n    {"),
+    ("a failed start keeps the hooks", "runtime.c",
+     "        // The hooks use the stack that is freed next.\n        NetworkAdapterRegistrySetHooks(NULL);\n", ""),
+    ("the hooks are removed while the worker runs", "runtime.c",
+     "    if (usched_job_join(runtime->Job, &exitCode) != 0) {",
+     "    NetworkAdapterRegistrySetHooks(NULL);\n    if (usched_job_join(runtime->Job, &exitCode) != 0) {"),
+    ("a stack that has stopped takes a function", "runtime.c",
+     "    if (atomic_load(&g_runtime.State) != NETWORK_RUNTIME_RUNNING) {\n        return OS_ENOTSUPPORTED;\n    }\n"
+     "    return NetCoreSubmit(", "    return NetCoreSubmit("),
+    ("a discovery calls the registry on the server loop", "main.c",
+     "    __HandOverDeviceEvent(__DiscoverDevice, \"discovery\", deviceId, driverId);",
+     "    NetworkAdapterRegistryDiscover(deviceId, driverId);"),
+    ("a removal calls the registry on the server loop", "main.c",
+     "    __HandOverDeviceEvent(__RemoveDevice, \"removal\", deviceId, UUID_INVALID);",
+     "    NetworkAdapterRegistryRemove(deviceId);"),
+    ("a removal is handed over as a discovery", "main.c",
+     "    __HandOverDeviceEvent(__RemoveDevice,", "    __HandOverDeviceEvent(__DiscoverDevice,"),
+    ("a discovery loses its driver", "main.c", "    event->Driver = driverId;", "    event->Driver = 1;"),
+    ("a refused device event is not logged", "main.c",
+     "        ERROR(\"[netd] the stack worker refused", "        WARNING(\"[netd] the stack worker refused"),
+    ("a refused device event is not freed", "main.c",
+     "              name, deviceId, driverId, oserr);\n        free(event);\n",
+     "              name, deviceId, driverId, oserr);\n"),
+    ("the worker does not free a discovery", "main.c",
+     "    NetworkAdapterRegistryDiscover(event->Device, event->Driver);\n    free(event);\n",
+     "    NetworkAdapterRegistryDiscover(event->Device, event->Driver);\n"),
+    ("the worker does not free a removal", "main.c",
+     "    NetworkAdapterRegistryRemove(event->Device);\n    free(event);\n",
+     "    NetworkAdapterRegistryRemove(event->Device);\n"),
+    ("a device of another protocol is discovered", "main.c",
+     "    if (protocolId != SERVICE_CTT_NETADAPTER_ID) {", "    if (protocolId == 0) {"),
+    ("a device that is connected is removed", "main.c", "    if (connected) {", "    if (false) {"),
+    ("a suite makes its calls on its own thread", "netadapter/registry_worker.h",
+     "    status = NetworkRuntimeCallWorker(__NetTestCallRun, call);", "    status = __NetTestCallRun(NULL, call);"),
+    ("the worker does not free a call that was given up", "netadapter/registry_worker.h",
+     "    if (state == NET_TEST_CALL_ABANDONED) {\n        free(call);\n    }\n", ""),
+    ("a call that was given up is freed by the caller", "netadapter/registry_worker.h",
+     "        return OS_ETIMEOUT;", "        free(call);\n        return OS_ETIMEOUT;"),
+    ("the caller frees no finished call", "netadapter/registry_worker.h",
+     "    *arguments = *call;\n    free(call);\n", "    *arguments = *call;\n"),
+    ("a refused call is not freed", "netadapter/registry_worker.h",
+     "refused a registry call: %u\", status);\n        free(call);\n", "refused a registry call: %u\", status);\n"),
+    ("a call has no time limit", "netadapter/registry_worker.h",
+     "            call->State = NET_TEST_CALL_ABANDONED;\n", "            until.tv_sec += 3600;\n"),
+    ("a hook calls the registry", "runtime.c",
+     "static void\n__ConnectAdapters(\n    _In_ NetworkRuntime_t* runtime)\n{\n"
+     "    NetworkAdapterRegistryHooks_t hooks;\n\n"
+     "    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);\n",
+     "static bool\n__ReturnAtOnce(void* context, uuid_t device, uint32_t port, uint64_t instance,\n"
+     "    const NetAdapterRxPacket_t* packet)\n{\n    NetAdapterRxPacket_t copy = *packet;\n"
+     "    return NetworkAdapterRegistryRxRelease(device, port, instance, &copy) == OS_EOK;\n}\n"
+     "static void\n__ConnectAdapters(\n    _In_ NetworkRuntime_t* runtime)\n{\n"
+     "    NetworkAdapterRegistryHooks_t hooks;\n\n"
+     "    NetBridgeGetAdapterHooks(NetCoreGetBridge(runtime->Core), &hooks);\n"
+     "    hooks.ReceivePacket = __ReturnAtOnce;\n"),
+    ("the end of a pass is not measured", "worker.c",
+     "        if (endPass > endPassMax) {", "        if (false) {"),
+    ("the last end of a pass hides the longest", "worker.c",
+     "        if (endPass > endPassMax) {", "        if (true) {"),
+    ("a stop gives up at once", "runtime.c",
+     "        if (waited >= __STOP_TIMEOUT_NANOSECONDS) {", "        if (waited == 0) {"),
+    ("the worker leaves before the stack is idle", "worker.c",
+     "            oserr = NetCoreShutdown(runtime->Core);", "            (void)NetCoreShutdown(runtime->Core);\n            oserr = OS_EOK;"),
     ("a failed start closes the events of the registry", "runtime.c",
      "    // The worker never ran, so nothing outside this function has seen the stack.\n    __DestroyUnstartedCore(runtime);\n",
      "    __DestroyUnstartedCore(runtime);\n    __CloseEvents(runtime);\n"),
@@ -119,6 +213,12 @@ MUTATIONS = (
      "    if (runtime->EventSet >= 0) {\n        return OS_EOK;\n    }\n\n", ""),
     ("the wake event is not in the event set", "runtime.c",
      "{ .events = IOSETSYN, .data.iod = runtime->Wake }", "{ .events = IOSETSYN, .data.iod = runtime->EventSet }"),
+)
+
+# The mutations that call the registry from a wrong thread while the worker uses it.
+RACES = (
+    "a discovery calls the registry on the server loop",
+    "a removal calls the registry on the server loop",
 )
 
 # The production sources of the stack, by layer/directory.
@@ -160,6 +260,16 @@ def generate_headers(directory):
                         "--out", str(directory), "--lang-c", side], check=True)
     subprocess.run(["python3", str(parser), "--service", str(ROOT / "protocols/process.gr"),
                     "--out", str(directory), "--lang-c"], check=True)
+    # The protocols of main.c.
+    for protocol, side in (("device", "--client"), ("net", "--server"), ("netconfig", "--server")):
+        subprocess.run(["python3", str(parser), "--service", str(ROOT / f"protocols/{protocol}.gr"),
+                        "--out", str(directory), "--lang-c", side], check=True)
+    # A wrapper for every public function of the registry, see RegistryCallBegins.
+    functions = REGISTRY_FUNCTION.findall(REGISTRY_HEADER.read_text())
+    if len(functions) != REGISTRY_HEADER.read_text().count("__EXTERN"):
+        sys.exit("not every function of registry.h was found")
+    (directory / "registry_calls.h").write_text("".join(
+        f'#define {name}(...) ({{ REGISTRY_CALL("{name}"); {name}(__VA_ARGS__); }})\n' for name in functions))
     (directory / "io.h").write_text(
         "int write(int, const void*, unsigned int);\n"
         "int read(int, void*, unsigned int);\nint close(int);\n")
@@ -172,7 +282,7 @@ def generate_headers(directory):
         "int ioset_wait(int, struct ioset_event*, int, struct timespec*);\n")
 
 
-def build(directory, sanitizers, mutated=None):
+def build(directory, sanitizers, mutated=None, options=()):
     """Build the test. The directory mutated comes first in the include path."""
     includes = ["testing/net/include", "testing/include", "testing", "services/netd", "services/netd/stack",
                 "services/netd/adapters/session", "services/netd/adapters/registry", "librt/libos/include", "librt/libgracht/include",
@@ -187,14 +297,17 @@ def build(directory, sanitizers, mutated=None):
     command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-D_DEFAULT_SOURCE",
                "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-unused-function",
                "-Wno-sign-compare", "-Wno-format", "-fsanitize=" + sanitizers, "-fno-sanitize-recover=all",
-               "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-DVALI", "-DTIME_MONOTONIC=2", "-DSERVICEAPI=static inline",
+               "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-DVALI", "-DTIME_MONOTONIC=2", "-fasm-blocks", "-DSERVICEAPI=static inline",
                "-DSERVICEABI=", "-DNET_CORE_TEST_HOOKS", "-D__STOP_TIMEOUT_NANOSECONDS=" + STOP_TIMEOUT_NANOSECONDS,
                f"-DQUERY_TIMEOUT_MILLISECONDS={QUERY_TIMEOUT_MILLISECONDS}",
-               f"-D__QUERY_TIMEOUT_MICROSECONDS={QUERY_TIMEOUT_MILLISECONDS * 1000}ULL"]
+               f"-D__QUERY_TIMEOUT_MICROSECONDS={QUERY_TIMEOUT_MILLISECONDS * 1000}ULL",
+               f"-DNET_TEST_CALL_TIMEOUT_MILLISECONDS={CALL_TIMEOUT_MILLISECONDS}", *options]
     if mutated is not None:
         command.append("-I" + str(mutated))
     command.append("-I" + str(directory))
     command += ["-I" + str(ROOT / include) for include in includes]
+    # main.c needs a few headers of the target. Those that the host has too are the host's.
+    command += ["-idirafter", str(ROOT / "librt/libc/include")]
     command += [str(ROOT / source) for source in sources]
     # Production functions that the test never calls need parts the host does not have.
     command += ["-pthread", "-Wl,--gc-sections"]
@@ -204,39 +317,73 @@ def build(directory, sanitizers, mutated=None):
     return executable
 
 
-def check_mutations(directory, sanitizers):
-    """Fail if a mutation leaves the test passing."""
+def run_test(executable):
+    """Run the test. Return None if it passed, or the line that says why it failed.
+
+    Raises subprocess.TimeoutExpired if it does not end in time.
+    """
+    environment = {**os.environ, "TSAN_OPTIONS": "halt_on_error=1"}
+    result = subprocess.run([str(executable)], capture_output=True, text=True, errors="replace",
+                            env=environment, timeout=RUN_TIMEOUT_SECONDS)
+    if result.returncode == 0:
+        return None
+    failure = FAILURE.search(result.stderr)
+    return failure.group(0) if failure is not None else f"exit code {result.returncode}"
+
+
+def check_mutations(directory, sanitizers, races):
+    """Fail if a mutation leaves the test passing or keeps it from ending.
+
+    With races only the mutations of RACES are built, without the check of the thread,
+    and each one must end with a data race.
+    """
+    if missing := set(RACES) - {mutation[0] for mutation in MUTATIONS}:
+        sys.exit(f"RACES names unknown mutations: {missing}")
+    options = ("-DUNCHECKED_CALLERS",) if races else ()
     mutated = directory / "mutated"
     copies = mutated / "runtime"
     copies.mkdir(parents=True)
     for name, source, before, after in MUTATIONS:
+        if races and name not in RACES:
+            continue
         # The sources include each other by name, so all of them are copied.
         for path in RUNTIME.iterdir():
             (copies / path.name).write_text(path.read_text().replace('"../', f'"{RUNTIME.parent}/'))
-        text = (copies / source).read_text()
+        for include, path in OTHER_SOURCES.items():
+            (mutated / include).parent.mkdir(exist_ok=True)
+            (mutated / include).write_text(path.read_text())
+        target = mutated / source if source in OTHER_SOURCES else copies / source
+        text = target.read_text()
         if text.count(before) != 1:
             sys.exit(f"mutation {name!r}: the text to replace appears {text.count(before)} times in {source}")
-        (copies / source).write_text(text.replace(before, after))
-        executable = build(directory, sanitizers, mutated)
-        if subprocess.run([str(executable)], capture_output=True).returncode == 0:
+        target.write_text(text.replace(before, after))
+        executable = build(directory, sanitizers, mutated, options)
+        try:
+            failure = run_test(executable)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"mutation {name!r} did not end within {RUN_TIMEOUT_SECONDS} seconds")
+        if failure is None:
             sys.exit(f"mutation {name!r} was not caught")
-        print(f"mutation rejected: {name}", flush=True)
+        if races and "data race" not in failure:
+            sys.exit(f"mutation {name!r} gave no data race: {failure}")
+        print(f"mutation rejected: {name} ({failure})", flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tsan", action="store_true")
     parser.add_argument("--mutation-check", action="store_true",
-                        help="Also check that every mutation of MUTATIONS makes the test fail.")
+                        help="Also check that every mutation of MUTATIONS makes the test fail, "
+                             "or with --tsan that every one of RACES gives a data race.")
     arguments = parser.parse_args()
     sanitizers = "thread" if arguments.tsan else "address,undefined"
 
     with tempfile.TemporaryDirectory(prefix="net-stack-adapter-test-") as name:
         directory = Path(name)
         generate_headers(directory)
-        subprocess.run([str(build(directory, sanitizers))], check=True)
+        subprocess.run([str(build(directory, sanitizers))], check=True, timeout=RUN_TIMEOUT_SECONDS)
         if arguments.mutation_check:
-            check_mutations(directory, sanitizers)
+            check_mutations(directory, sanitizers, arguments.tsan)
 
 
 if __name__ == "__main__":

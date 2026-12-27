@@ -99,27 +99,27 @@ __TestConflicts(void)
     SHMRegionUsage_t region;
     SHMRegionAccess_t cpu = { 0 }, device = { 0 }, writer = { 0 };
     SHMRegionUsageInitialize(&region);
-    assert(SHMRegionUsageBegin(&region, &cpu, 1, false) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &device, 1, false) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &writer, 1, true) == OS_EBUSY);
+    assert(SHMRegionUsageBegin(&region, &cpu, 1, SHMRegionAccessRead) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &device, 1, SHMRegionAccessRead) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &writer, 1, SHMRegionAccessWrite) == OS_EBUSY);
     assert(writer.Generation == 0 && writer.State == SHMRegionAccessIdle);
     assert(SHMRegionUsageEnd(&cpu, 2) == OS_ENOENT && region.Readers == 2);
     assert(SHMRegionUsageEnd(&cpu, 1) == OS_EOK);
     assert(SHMRegionUsageEnd(&cpu, 1) == OS_ENOENT && region.Readers == 1);
     assert(SHMRegionUsageEnd(&device, 1) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &writer, 1, true) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &cpu, 2, false) == OS_EBUSY);
-    assert(SHMRegionUsageBegin(&region, &device, 2, true) == OS_EBUSY);
+    assert(SHMRegionUsageBegin(&region, &writer, 1, SHMRegionAccessWrite) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &cpu, 2, SHMRegionAccessRead) == OS_EBUSY);
+    assert(SHMRegionUsageBegin(&region, &device, 2, SHMRegionAccessWrite) == OS_EBUSY);
     assert(SHMRegionUsageEnd(&writer, 1) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &cpu, 1, false) == OS_ENOENT);
-    assert(SHMRegionUsageBegin(&region, &cpu, 0, false) == OS_EINVALPARAMS);
+    assert(SHMRegionUsageBegin(&region, &cpu, 1, SHMRegionAccessRead) == OS_ENOENT);
+    assert(SHMRegionUsageBegin(&region, &cpu, 0, SHMRegionAccessRead) == OS_EINVALPARAMS);
     cpu.Generation = UINT_MAX;
-    assert(SHMRegionUsageBegin(&region, &cpu, 1, false) == OS_EOVERFLOW);
+    assert(SHMRegionUsageBegin(&region, &cpu, 1, SHMRegionAccessRead) == OS_EOVERFLOW);
     region.Readers = UINT_MAX;
-    assert(SHMRegionUsageBegin(&region, &device, 2, false) == OS_EOVERFLOW);
+    assert(SHMRegionUsageBegin(&region, &device, 2, SHMRegionAccessRead) == OS_EOVERFLOW);
     region.Readers = 0;
     g_endOnRestore = &device;
-    assert(SHMRegionUsageBegin(&region, &device, 2, false) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &device, 2, SHMRegionAccessRead) == OS_EOK);
     assert(device.State == SHMRegionAccessIdle && region.Readers == 0);
 }
 
@@ -132,14 +132,14 @@ __TestStoppedReaders(void)
     SHMRegionUsageInitialize(&region);
     SHMRegionUsageInitialize(&other);
     assert(SHMRegionUsageBeginRecovery(&region) == OS_EINVALPARAMS);
-    assert(SHMRegionUsageBegin(&region, &first, 1, false) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &second, 1, false) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &first, 1, SHMRegionAccessRead) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &second, 1, SHMRegionAccessRead) == OS_EOK);
     assert(SHMRegionUsageStop(&first, 1) == OS_EINVALPARAMS);
     assert(SHMRegionUsageFault(&region, &firstFault) == OS_EOK);
     assert(SHMRegionUsageFault(&region, &firstFault) == OS_EOK && region.Faults == 1);
     assert(SHMRegionUsageFault(&other, &firstFault) == OS_EINVALPARAMS);
     assert(SHMRegionUsageFault(&region, &secondFault) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &cpu, 1, false) == OS_EDEVFAULT);
+    assert(SHMRegionUsageBegin(&region, &cpu, 1, SHMRegionAccessRead) == OS_EDEVFAULT);
     assert(SHMRegionUsageStop(&first, 2) == OS_ENOENT && region.Readers == 2);
     assert(SHMRegionUsageStop(&first, 1) == OS_EOK);
     assert(SHMRegionUsageStop(&first, 1) == OS_EOK && region.Readers == 1 && region.Stopped == 1);
@@ -159,13 +159,13 @@ __TestStoppedReaders(void)
     SHMRegionUsageEndRecovery(&region);
     assert(SHMRegionUsageClearFault(&secondFault) == OS_EOK);
     assert(SHMRegionUsageClearFault(&secondFault) == OS_EOK);
-    assert(SHMRegionUsageBegin(&region, &cpu, 1, true) == OS_EOK);
+    assert(SHMRegionUsageBegin(&region, &cpu, 1, SHMRegionAccessWrite) == OS_EOK);
     assert(SHMRegionUsageFault(&region, &firstFault) == OS_EOK);
     assert(SHMRegionUsageBeginRecovery(&region) == OS_EBUSY);
     region.Stopped = UINT_MAX;
-    assert(SHMRegionUsageStop(&cpu, 1) == OS_EOVERFLOW && region.Writer);
+    assert(SHMRegionUsageStop(&cpu, 1) == OS_EOVERFLOW && region.Exclusive == SHMRegionExclusiveWriter);
     region.Stopped = 0;
-    assert(SHMRegionUsageStop(&cpu, 1) == OS_EOK && !region.Writer);
+    assert(SHMRegionUsageStop(&cpu, 1) == OS_EOK && region.Exclusive == SHMRegionExclusiveNone);
     assert(SHMRegionUsageEnd(&cpu, 1) == OS_EOK);
     assert(SHMRegionUsageClearFault(&firstFault) == OS_EOK);
     region.Faults = UINT_MAX;
@@ -184,10 +184,10 @@ __RunQueue(
     for (unsigned int i = 0; i < 2000; i++) {
         oserr_t status;
         do {
-            status = SHMRegionUsageBegin(&g_regions[first], &tokens[first], tokens[first].Generation + 1, true);
+            status = SHMRegionUsageBegin(&g_regions[first], &tokens[first], tokens[first].Generation + 1, SHMRegionAccessWrite);
             assert(status == OS_EOK || status == OS_EBUSY);
         } while (status == OS_EBUSY);
-        status = SHMRegionUsageBegin(&g_regions[second], &tokens[second], tokens[second].Generation + 1, true);
+        status = SHMRegionUsageBegin(&g_regions[second], &tokens[second], tokens[second].Generation + 1, SHMRegionAccessWrite);
         if (status == OS_EOK) {
             assert(g_values[0] == g_values[1]);
             g_values[0]++;

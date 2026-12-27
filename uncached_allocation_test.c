@@ -553,6 +553,29 @@ DynamicMemoryPoolContains(
     return pool == &g_context.Heap && address >= first && address < first + sizeof(g_windows);
 }
 
+// The real range check is covered by user_copy_test. Here the process heap is
+// the only userspace memory.
+bool
+MemorySpaceIsUserRange(
+    _In_ uintptr_t address,
+    _In_ size_t    length)
+{
+    uintptr_t first = (uintptr_t)&g_windows[0][0];
+
+    return address >= first && length <= sizeof(g_windows) && address - first <= sizeof(g_windows) - length;
+}
+
+// The test passes addresses of its own variables for the results.
+oserr_t
+MemorySpaceCopyToUser(
+    _Out_ void*       userBuffer,
+    _In_  const void* kernelBuffer,
+    _In_  size_t      length)
+{
+    memcpy(userBuffer, kernelBuffer, length);
+    return OS_EOK;
+}
+
 // Global kernel memory is never handed out. Only the lazy commit path asks
 // for it, and that path must refuse uncached storage before it gets here.
 // Returning 0 makes the mapping fail with an error the test can see.

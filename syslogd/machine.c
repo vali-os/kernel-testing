@@ -34,6 +34,7 @@
 #include "console/fb.h"
 #include "lock.h"
 #include "machine.h"
+#include "mapping_host.h"
 #include "screen_session.h"
 
 #define __DEVICED_ID   7U
@@ -50,6 +51,10 @@ extern const uint32_t g_fontWidth;
 extern const uint32_t g_fontCharCount;
 extern const uint8_t  g_font[];
 extern const uint16_t g_fontIndices[];
+
+static void
+__CopyRows(
+    _In_ const struct DisplayTestRows* rows);
 
 // Defined by main.c. The service runtime declares it the same way.
 extern void ServiceInitialize(struct ServiceStartupOptions*);
@@ -98,6 +103,7 @@ static struct {
     bool                                    LoopsEnd;
     int                                     InhibitsWaiting;   // calls of the module on their way
     uuid_t                                  NextDriverId;
+    size_t                                  CopyStride;    // of g_machine.Copy, in bytes
 } g_parts;
 
 struct Machine         g_machine;
@@ -180,6 +186,10 @@ OSKernelLogRead(
     uint32_t             length;
     uint32_t             size;
 
+    // The kernel answers a buffer that it cannot write to in this way.
+    if (!__IsOneMapping(buffer, bufferSize)) {
+        return OS_EINVALPARAMS;
+    }
     memset(result, 0, sizeof(*result));
     result->Flags = g_machine.Options.KernelSerial ? OSKERNELLOG_READ_SERIAL_CONSOLE : 0;
     if (sequence < g_parts.FirstLine) {
@@ -573,6 +583,48 @@ __wrap_gracht_client_invoke(
     return status;
 }
 
+int __real_ctt_display_update_rows(gracht_client_t* client, struct gracht_message_context* context,
+    const struct ctt_displaysessionref* session, const struct ctt_displayobjectref* image, const uint32_t firstRow,
+    const uint32_t rowCount);
+
+int
+__wrap_ctt_display_update_rows(
+    _In_ gracht_client_t*                    client,
+    _In_ struct gracht_message_context*      context,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ const struct ctt_displayobjectref*  image,
+    _In_ const uint32_t                      firstRow,
+    _In_ const uint32_t                      rowCount)
+{
+    void     (*hook)(void) = g_machine.Rows.Hook;
+    uint32_t calls = g_machine.Calls;
+    int      status;
+
+    CHECK(client == g_machine.Syslogd.Client && JobsHeldLocks() == 0);
+    if (g_machine.Rows.NoRoom) {
+        // What the Vali link answers when the queue of the receiver is full.
+        g_machine.Rows.Failed++;
+        g_machine.Rows.Hook = NULL;
+        if (hook != NULL) {
+            hook();
+        }
+        errno = EPIPE;
+        return -1;
+    }
+    status = __real_ctt_display_update_rows(client, context, session, image, firstRow, rowCount);
+
+    // The tests count the calls with an answer, and choose one of them to fail.
+    g_machine.Calls = calls;
+    if (status != 0) {
+        g_machine.Rows.Failed++;
+        return status;
+    }
+    g_machine.Rows.Sent++;
+    g_machine.Rows.FirstRow = firstRow;
+    g_machine.Rows.RowCount = rowCount;
+    return status;
+}
+
 int
 __wrap_gracht_client_await_timeout(
     _In_ gracht_client_t*               client,
@@ -926,7 +978,12 @@ MachineStartDisplayQuietly(
 
     CHECK(g_machine.Driver == MachineDriverAbsent && g_parts.DisplayHandlers != NULL);
     info.MaxImageBytes = 32U * 1024U * 1024U;
-    DisplayTestStartWith(&g_machine.Display, "syslogd", &info);
+    if (g_machine.Options.Copies) {
+        DisplayTestStartCopying(&g_machine.Display, "syslogd", &info);
+        g_machine.Display.Backend.OnUpdateRows = __CopyRows;
+    } else {
+        DisplayTestStartWith(&g_machine.Display, "syslogd", &info);
+    }
     __SetModes(modes, count);
     DisplayTestConnect(&g_machine.Display, &g_machine.Syslogd);
     CHECK(__real_ctt_display_client_register(g_machine.Syslogd.Client, g_parts.DisplayHandlers) == 0);
@@ -1025,6 +1082,8 @@ MachineStop(void)
     CHECK(g_displayOsHost.Imports == g_displayOsHost.Releases);
     free(g_machine.BootPixels);
     g_machine.BootPixels = NULL;
+    free(g_machine.Copy);
+    g_machine.Copy = NULL;
 }
 
 void
@@ -1040,6 +1099,45 @@ MachineChangeModes(
     usched_mtx_unlock(&g_displayTestLock.Mutex);
 }
 
+// The attachment of syslogd for a storage, or NULL for an image of another client.
+static const struct DisplayOsHostAttachment*
+__AttachmentOf(
+    _In_ const struct DisplayTestStorage* storage)
+{
+    for (uint32_t i = 0; i < DISPLAY_OS_HOST_ATTACHMENTS; i++) {
+        if (g_displayOsHost.Attachments[i].State == DisplayOsHostAttachmentMapped &&
+            g_displayOsHost.Attachments[i].Storage == storage) {
+            return &g_displayOsHost.Attachments[i];
+        }
+    }
+    return NULL;
+}
+
+static uint32_t
+__StrideOf(
+    _In_ uint32_t width)
+{
+    return ((width * 4U + DISPLAY_TEST_STRIDE_ALIGNMENT - 1U) / DISPLAY_TEST_STRIDE_ALIGNMENT) *
+           DISPLAY_TEST_STRIDE_ALIGNMENT;
+}
+
+// Puts the whole image of a list on the screen of a display that copies.
+static void
+__CopyImage(
+    _In_ const struct DisplayTestList* list)
+{
+    const struct DisplayOsHostAttachment* attachment = __AttachmentOf(list->Storage);
+
+    if (!g_machine.Options.Copies || attachment == NULL) {
+        return;
+    }
+    g_parts.CopyStride = __StrideOf(g_machine.Display.Backend.Modes[0][list->ModeIndex].Width);
+    free(g_machine.Copy);
+    g_machine.Copy = malloc(attachment->Length);
+    CHECK(g_machine.Copy != NULL);
+    memcpy(g_machine.Copy, attachment->Bytes, attachment->Length);
+}
+
 void
 MachineTakeList(void)
 {
@@ -1050,6 +1148,8 @@ MachineTakeList(void)
 
     usched_mtx_lock(&g_displayTestLock.Mutex);
     if (newest != NULL && newest->Sequence > hardware->TakenSequence) {
+        // A display that copies does so before it reports the list as taken.
+        __CopyImage(newest);
         DisplayTestTakeNewest(&g_machine.Display, 0, 0);
     }
     // The worker of a module goes on when a state of an old list was dropped.
@@ -1081,20 +1181,36 @@ __ShownList(void)
 }
 
 const uint8_t*
-MachineScreen(void)
+MachineImage(void)
 {
-    const struct DisplayTestList* shown = __ShownList();
+    const struct DisplayTestList*         shown = __ShownList();
+    const struct DisplayOsHostAttachment* attachment;
 
     if (shown == NULL || shown->Storage == NULL) {
         return NULL;
     }
-    for (uint32_t i = 0; i < DISPLAY_OS_HOST_ATTACHMENTS; i++) {
-        if (g_displayOsHost.Attachments[i].State == DisplayOsHostAttachmentMapped &&
-            g_displayOsHost.Attachments[i].Storage == shown->Storage) {
-            return g_displayOsHost.Attachments[i].Bytes;
-        }
-    }
-    return NULL;
+    attachment = __AttachmentOf(shown->Storage);
+    return attachment != NULL ? attachment->Bytes : NULL;
+}
+
+const uint8_t*
+MachineScreen(void)
+{
+    const uint8_t* image = MachineImage();
+
+    return image != NULL && g_machine.Options.Copies ? g_machine.Copy : image;
+}
+
+// Copies the rows that syslogd named to the screen (OnUpdateRows).
+static void
+__CopyRows(
+    _In_ const struct DisplayTestRows* rows)
+{
+    const uint8_t* image = MachineImage();
+    size_t         stride = g_parts.CopyStride;
+
+    CHECK(image != NULL && rows->Output == 0);
+    memcpy(g_machine.Copy + rows->FirstRow * stride, image + rows->FirstRow * stride, rows->RowCount * stride);
 }
 
 uint32_t
@@ -1172,8 +1288,7 @@ MachineFindLine(
     _In_ uint32_t       height,
     _In_ const char*    text)
 {
-    uint32_t stride = ((width * 4U + DISPLAY_TEST_STRIDE_ALIGNMENT - 1U) / DISPLAY_TEST_STRIDE_ALIGNMENT) *
-                      DISPLAY_TEST_STRIDE_ALIGNMENT;
+    uint32_t stride = __StrideOf(width);
     uint32_t rows = (height - 2 * FRAMEBUFFER_MARGIN) / g_fontHeight;
 
     for (uint32_t row = 0; row < rows; row++) {

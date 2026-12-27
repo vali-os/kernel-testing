@@ -40,23 +40,29 @@ static unsigned int g_contextReferences;
 static unsigned int g_contextRevokes;
 static unsigned int g_contextStops;
 
-static void __CheckTestContext(SHMDeviceContext_t* context)
+static void __CheckTestContext(void* context)
 {
     assert((char*)context >= g_testContexts && (char*)context < g_testContexts + sizeof(g_testContexts));
 }
-oserr_t SHMDeviceContextAcquire(SHMDeviceContext_t* context)
+static oserr_t __TestContextAcquire(void* context)
 { __CheckTestContext(context); g_contextReferences++; return OS_EOK; }
-void SHMDeviceContextRelease(SHMDeviceContext_t** context)
+static void __TestContextRelease(void* context)
 {
-    __CheckTestContext(*context);
+    __CheckTestContext(context);
     assert(g_contextReferences != 0);
     g_contextReferences--;
-    *context = NULL;
 }
-oserr_t SHMDeviceContextRevoke(SHMDeviceContext_t* context)
+static oserr_t __TestContextRevoke(void* context)
 { __CheckTestContext(context); g_contextRevokes++; return OS_EOK; }
-oserr_t SHMDeviceContextCompleteStop(SHMDeviceContext_t* context)
+static oserr_t __TestContextCompleteStop(void* context)
 { __CheckTestContext(context); g_contextStops++; return OS_EOK; }
+
+static const DMABindingContextOps_t g_testContextOps = {
+    .Acquire = __TestContextAcquire,
+    .Release = __TestContextRelease,
+    .Revoke = __TestContextRevoke,
+    .CompleteStop = __TestContextCompleteStop
+};
 
 oserr_t CapabilityVerify(Capabilities_t capability)
 { (void)capability; return OS_EOK; }
@@ -273,11 +279,21 @@ static oserr_t g_stopStatus;
 static oserr_t g_completeStatus;
 static OSTimestamp_t g_testTime = { .Seconds = 100 };
 static unsigned int g_sleepCalls;
+// Runs in place of the failure of the second sleep. It gets the length of the
+// sleep in milliseconds.
+static void (*g_sleepHook)(unsigned int milliseconds);
 int usched_job_sleep(const struct timespec* until)
 {
-    assert(g_dmDmaLock.references == 0 && until->tv_sec > g_testTime.Seconds);
-    g_testTime.Seconds = until->tv_sec;
-    g_testTime.Nanoseconds = until->tv_nsec;
+    OSTimestamp_t wakeAt = { .Seconds = until->tv_sec, .Nanoseconds = until->tv_nsec };
+    OSTimestamp_t length;
+
+    assert(g_dmDmaLock.references == 0 && OSTimestampCompare(&wakeAt, &g_testTime) > 0);
+    OSTimestampSubtract(&length, &wakeAt, &g_testTime);
+    g_testTime = wakeAt;
+    if (g_sleepHook != NULL) {
+        g_sleepHook((unsigned int)(length.Seconds * 1000 + length.Nanoseconds / 1000000));
+        return 0;
+    }
     return ++g_sleepCalls == 2 ? -1 : 0;
 }
 
@@ -1778,7 +1794,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     g_failCopy = -1;
     assert(host->State == DmDmaHostStopPending && host->Ticket.Epoch == 0);
     assert(g_stopCalls == 0 && g_completeCalls == 0 && entry->Binding.Lease != NULL);
-    assert(host->RetryDelay == 1);
+    assert(host->RetryDelay == 1000);
     __ReplayStopEvent(entry, &ticket);
     __ProcessDmaStops(&g_testTime);
     assert(g_stopCalls == 0 && g_completeCalls == 0);
@@ -1796,7 +1812,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     host->RetryDelay = 0;
     g_stopStatus = OS_EBUSY;
     __ProcessDmaStops(&g_testTime);
-    assert(g_stopCalls == 2 && g_completeCalls == 0 && host->RetryDelay == 1);
+    assert(g_stopCalls == 2 && g_completeCalls == 0 && host->RetryDelay == 1000);
     assert(host->State == DmDmaHostStopPrepared && host->Ticket.Epoch == ticket.Epoch);
     __ReplayStopEvent(entry, &ticket);
     calls = g_stopCalls;
@@ -1807,7 +1823,8 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     g_completeStatus = OS_EBUSY;
     __ProcessDmaStops(&g_testTime);
     assert(g_stopCalls == 3 && g_completeCalls == 1 && host->State == DmDmaHostHardwareStopped);
-    assert(host->RetryDelay == 2 && host->Ticket.Epoch == ticket.Epoch);
+    // The failed stop before it waited a second, so the busy answer doubles that.
+    assert(host->RetryDelay == 2000 && host->Ticket.Epoch == ticket.Epoch);
     __ReplayStopEvent(entry, &ticket);
     __ProcessDmaStops(&g_testTime);
     assert(g_stopCalls == 3 && g_completeCalls == 1 && entry->Binding.Lease != NULL);
@@ -1815,7 +1832,7 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
     g_completeStatus = OS_EOK;
     __ProcessDmaStops(&g_testTime);
     assert(g_stopCalls == 3 && g_completeCalls == 2 && host->State == DmDmaHostStopped);
-    assert(entry->Binding.Lease == NULL);
+    assert(entry->Binding.Lease == NULL && host->RetryDelay == 0);
     __ReplayStopEvent(entry, &ticket);
     __ProcessDmaStops(&g_testTime);
     assert(g_stopCalls == 3 && g_completeCalls == 2);
@@ -1832,6 +1849,165 @@ static void __TestRecovery(MSContextSecurity_t* service, MSContextSecurity_t* dr
         g_testDevices[i].State = DmDeviceRemoving;
         assert(DmDmaRemoveDevice(i) == OS_EOK);
     }
+    assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
+}
+
+// The caller holds g_dmDmaLock. The kernel answers the next attempt to complete
+// the stop with status. Check that the attempt comes at RetryAt and not before,
+// that the next one is delay milliseconds later, and that it logs the expected
+// warning, or none when warning is NULL.
+static void __CheckStopAttempt(DmDmaHost_t* host, oserr_t status, unsigned int delay, const char* warning)
+{
+    OSTimestamp_t length;
+    unsigned int  calls = g_completeCalls;
+    unsigned int  warnings = g_warnings;
+
+    g_completeStatus = status;
+    if (host->RetryDelay != 0) {
+        g_testTime = host->RetryAt;
+        OSTimestampAddNsec(&g_testTime, &g_testTime, -1);
+        __ProcessDmaStops(&g_testTime);
+        assert(g_completeCalls == calls && g_warnings == warnings);
+        g_testTime = host->RetryAt;
+    }
+    __ProcessDmaStops(&g_testTime);
+    assert(g_completeCalls == calls + 1 && host->State == DmDmaHostHardwareStopped);
+
+    OSTimestampSubtract(&length, &host->RetryAt, &g_testTime);
+    assert(length.Seconds == delay / 1000 && length.Nanoseconds == (int64_t)(delay % 1000) * 1000000);
+    assert(host->RetryDelay == delay);
+    if (warning == NULL) {
+        assert(g_warnings == warnings);
+    } else {
+        assert(g_warnings == warnings + 1 && strstr(g_lastWarning, warning) != NULL);
+    }
+}
+
+// The start of a stop whose hardware is stopped and that nothing has tried to
+// complete yet.
+static void __BeginStopAttempts(DmDmaHost_t* host)
+{
+    host->State = DmDmaHostHardwareStopped;
+    host->RetryAt = (OSTimestamp_t) { 0 };
+    host->RetryDelay = 0;
+}
+
+// How long deviced waits before it asks the kernel again to complete a stop. A
+// busy answer starts at 10 ms and any other failure at one second. The delay
+// doubles, never gets shorter and ends at 30 seconds. A busy stop is a warning
+// once the delay has reached one second.
+static void __TestStopRetryDelays(void)
+{
+    static const unsigned int busyDelays[] = {
+        10, 20, 40, 80, 160, 320, 640, 1280, 2560, 5120, 10240, 20480, 30000, 30000
+    };
+    static const unsigned int failureDelays[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+    static const char* const  busy = "stop is still busy";
+    static const char* const  failed = "complete stop failed";
+    DmDmaHost_t*              host;
+    unsigned int              i;
+
+    g_testDevices[2].State = DmDeviceNoDriver;
+    assert(DmDmaRegisterDevice(2) == OS_EOK);
+    host = __FindDmaDevice(2)->Host;
+    g_stopStatus = OS_EOK;
+    usched_mtx_lock(&g_dmDmaLock);
+
+    __BeginStopAttempts(host);
+    for (i = 0; i < sizeof(busyDelays) / sizeof(busyDelays[0]); i++) {
+        __CheckStopAttempt(host, OS_EBUSY, busyDelays[i], busyDelays[i] < 1000 ? NULL : busy);
+    }
+
+    __BeginStopAttempts(host);
+    for (i = 0; i < sizeof(failureDelays) / sizeof(failureDelays[0]); i++) {
+        __CheckStopAttempt(host, OS_EUNKNOWN, failureDelays[i], failed);
+    }
+
+    // A failure after busy answers waits as long as a first failure. A busy
+    // answer after a failure keeps the longer delay.
+    __BeginStopAttempts(host);
+    __CheckStopAttempt(host, OS_EBUSY, 10, NULL);
+    __CheckStopAttempt(host, OS_EBUSY, 20, NULL);
+    __CheckStopAttempt(host, OS_EUNKNOWN, 1000, failed);
+    __CheckStopAttempt(host, OS_EBUSY, 2000, busy);
+    __CheckStopAttempt(host, OS_EUNKNOWN, 4000, failed);
+
+    // A failure after a stop that was busy for long doubles the delay as well.
+    __BeginStopAttempts(host);
+    for (i = 0; i < 8; i++) {
+        __CheckStopAttempt(host, OS_EBUSY, busyDelays[i], busyDelays[i] < 1000 ? NULL : busy);
+    }
+    __CheckStopAttempt(host, OS_EUNKNOWN, 2560, failed);
+
+    host->State = DmDmaHostReady;
+    usched_mtx_unlock(&g_dmDmaLock);
+    g_completeStatus = OS_EOK;
+    g_testDevices[2].State = DmDeviceRemoving;
+    assert(DmDmaRemoveDevice(2) == OS_EOK);
+}
+
+// The lengths of the sleeps of the recovery job, in milliseconds, while the
+// kernel reports an event at every wakeup and is busy for the first eight
+// attempts. The job sleeps one second after an event, or until the next attempt
+// when that is earlier. The last entry is the sleep after the stop is complete.
+static const unsigned int g_busyStopSleeps[] = { 10, 20, 40, 80, 160, 320, 640, 1000, 280, 1000 };
+#define TEST_BUSY_STOP_SLEEPS (sizeof(g_busyStopSleeps) / sizeof(g_busyStopSleeps[0]))
+#define TEST_BUSY_ATTEMPTS    8
+static unsigned int g_busyStopSleepCount;
+
+static void __QueueStopEvent(void)
+{
+    DMAAttachment_t* native = __FindTestAttachment(g_manager, __FindDmaDevice(2)->Id.Value);
+
+    MutexLock(&g_manager->Lock);
+    DMAAttachmentQueueEventLocked(g_manager, native, 0, native->RecoveryGroup->Stop.Round,
+                                  DMA_ATTACHMENT_STOP_REQUIRED);
+    MutexUnlock(&g_manager->Lock);
+}
+
+static void __CheckBusyStopSleep(unsigned int milliseconds)
+{
+    assert(g_busyStopSleepCount < TEST_BUSY_STOP_SLEEPS);
+    assert(milliseconds == g_busyStopSleeps[g_busyStopSleepCount]);
+    g_busyStopSleepCount++;
+    if (g_completeCalls == TEST_BUSY_ATTEMPTS) {
+        g_completeStatus = OS_EOK;
+    }
+    if (g_busyStopSleepCount == TEST_BUSY_STOP_SLEEPS) {
+        // The job ends when it finds the manager gone.
+        g_dmDmaState.ManagerState = DmDmaManagerUnavailable;
+        return;
+    }
+    __QueueStopEvent();
+}
+
+// The recovery job sleeps after it has read an event, as the kernel may hand out
+// the same event again. That sleep must not hold back the next attempt.
+static void __TestBusyStopSleeps(void)
+{
+    DmDmaHost_t* host;
+    unsigned int stops = g_stopCalls;
+    unsigned int warnings = g_warnings;
+
+    g_testDevices[2].State = DmDeviceNoDriver;
+    assert(DmDmaRegisterDevice(2) == OS_EOK);
+    host = __FindDmaDevice(2)->Host;
+    g_stopStatus = OS_EOK;
+    g_completeStatus = OS_EBUSY;
+    g_completeCalls = 0;
+    g_busyStopSleepCount = 0;
+    g_sleepHook = __CheckBusyStopSleep;
+    __QueueStopEvent();
+    __DmaRecoveryJob(NULL, NULL);
+    g_sleepHook = NULL;
+    g_dmDmaState.ManagerState = DmDmaManagerReady;
+
+    assert(g_busyStopSleepCount == TEST_BUSY_STOP_SLEEPS);
+    assert(g_stopCalls == stops + 1 && g_completeCalls == TEST_BUSY_ATTEMPTS + 1);
+    assert(host->State == DmDmaHostStopped && host->RetryDelay == 0);
+    assert(g_warnings == warnings + 1 && strstr(g_lastWarning, "stop is still busy, next attempt in 1280 ms") != NULL);
+    g_testDevices[2].State = DmDeviceRemoving;
+    assert(DmDmaRemoveDevice(2) == OS_EOK);
     assert(g_dmDmaState.Hosts == NULL && g_dmDmaState.Devices == NULL);
 }
 
@@ -1938,7 +2114,7 @@ static OSDmaBindingResult_t __BindRouteWithContext(MSContextSecurity_t* service,
     assert(DmDmaBind(owner->GlobalHandleID, device, requestId, &result, &flags) == OS_EOK && flags == expectedFlags);
     open = (OSDmaBoundOpenParameters_t) { .Generation = result.Generation, .AddressLimit = UINT64_MAX };
     g_current = owner;
-    assert(DMABindingAttachContext(result.Handle, &open, (SHMDeviceContext_t*)&g_testContexts[device],
+    assert(DMABindingAttachContext(result.Handle, &open, &g_testContexts[device], &g_testContextOps,
                                    &g_contextBindings[device], &g_contextConfigs[device]) == OS_EOK);
     assert(DMABindingPublishContext(g_contextBindings[device]) == OS_EOK);
     g_current = service;
@@ -1955,7 +2131,7 @@ static OSDmaBindingResult_t __BindWithContext(MSContextSecurity_t* service, MSCo
 static void __CloseContext(uuid_t device)
 {
     DMAAddressSpaceRelease(&g_contextConfigs[device].AddressSpace);
-    DMABindingDetachContext(&g_contextBindings[device], (SHMDeviceContext_t*)&g_testContexts[device]);
+    DMABindingDetachContext(&g_contextBindings[device], &g_testContexts[device]);
     assert(g_contextBindings[device] == NULL);
 }
 
@@ -1988,8 +2164,8 @@ static void __CloseDriver(MSContextSecurity_t* service, MSContextSecurity_t* own
 // passes and the kernel lets the binding start a DMA operation.
 static oserr_t __DmaOperation(uuid_t device, uint64_t principal)
 {
-    oserr_t status;
-    bool    stopped = true;
+    oserr_t                  status;
+    enum DMABindingStopState stopped = DMABindingStopConfirmed;
 
     usched_mtx_lock(&g_dmDmaLock);
     status = DmDmaCheckControlLocked(device, principal);
@@ -1998,9 +2174,9 @@ static oserr_t __DmaOperation(uuid_t device, uint64_t principal)
         return status;
     }
 
-    status = DMABindingBeginOperation(g_contextBindings[device], false, &stopped);
+    status = DMABindingBeginOperation(g_contextBindings[device], DMABindingOperationStart, &stopped);
     if (status == OS_EOK) {
-        assert(!stopped);
+        assert(stopped == DMABindingStopNone);
         DMABindingEndOperation(g_contextBindings[device]);
     }
     return status;
@@ -2070,7 +2246,7 @@ static void __TestFunctionGroups(MSContextSecurity_t* service, MSContextSecurity
     __ProcessDmaStops(&g_testTime);
     usched_mtx_unlock(&g_dmDmaLock);
     assert(g_functionStops[TEST_FIRST_FUNCTION] == 1 && first->Host->State == DmDmaHostStopPrepared);
-    assert(first->Host->RetryDelay == 1 && strstr(g_lastWarning, "host 6 physical stop failed") != NULL);
+    assert(first->Host->RetryDelay == 1000 && strstr(g_lastWarning, "host 6 physical stop failed") != NULL);
     assert(first->Binding.Lease != NULL && __LeasesReleased() == releases);
     assert(DmDmaForgetDriver(TEST_FIRST_FUNCTION, principal) == OS_EBUSY);
     assert(__KernelGroup(TEST_FIRST_FUNCTION)->Access.State == DMARecoveryBlocked);
@@ -3027,6 +3203,8 @@ int main(void)
     __TestLateLeaseRelease(&service, &driver, &nextDriver);
     __TestTranslatedBinding(&service, &driver);
     __TestRecovery(&service, &driver);
+    __TestStopRetryDelays();
+    __TestBusyStopSleeps();
     __TestFunctionGroups(&service, &driver, &nextDriver, &otherDriver);
     __TestRp1Group(&service, &driver, &nextDriver, &otherDriver);
     __TestBindWithoutRegisteredRoute(&driver);

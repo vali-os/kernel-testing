@@ -324,3 +324,182 @@ __PublicationUnplacedBars(void)
     CHECK(PciHostDestroy(host) == OS_EOK);
     puts("PCI publication: BARs without an address, their decoding and a repeated startup passed");
 }
+
+// An ACPI host whose missing BARs are placed, with four functions:
+// - kept has a BAR that firmware placed.
+// - moved has a BAR over that one, and one at 0.
+// - display decodes at an address that is outside the windows. It stays there.
+// - busy has a handler that needs a second startup pass.
+// Each driver gets the BARs that work, at their new addresses.
+static void
+__PublicationFilledHost(void)
+{
+    struct PciEcamHostConfiguration configuration = {
+        .Identification = { .Segment = 52, .BusEnd = 2 },
+        .Base = 0xb0000000,
+        .IoResourcePolicy = PciIoResourceMemory
+    };
+    const struct PciHostOperations operations = {
+        .Read = __UnplacedRead, .Write = __UnplacedWrite
+    };
+    struct PciAddressWindow*        windows = calloc(1, sizeof(struct PciAddressWindow));
+    const struct PciHostOperations* original;
+    struct DmStartupResult          result;
+    PciHost_t*                      host;
+    PciDevice_t*                    functions[4];
+    PciDevice_t*                    moved;
+    PciDevice_t*                    display;
+
+    CHECK(windows != NULL && PciEcamHostCreate(&configuration, &host) == OS_EOK);
+    CHECK(PciHostRegister(host) == OS_EOK);
+    memset(g_unplacedConfig, 0, sizeof(g_unplacedConfig));
+    for (unsigned int slot = 0; slot < 4; slot++) {
+        functions[slot] = __PublicationFunction(host->RootDevice, 0);
+        functions[slot]->Slot = slot;
+        functions[slot]->Header->Class = PCI_CLASS_NETWORK;
+        g_unplacedConfig[slot][1] = PCI_COMMAND_MMIO;
+    }
+    moved = functions[1];
+    display = functions[2];
+    *windows = (struct PciAddressWindow) { PciAddressMemory32, 0, 0xc0000000, 0x600000000ULL, 0x4000000 };
+    host->Resources.Windows = windows;
+    host->Resources.Count = 1;
+    host->Resources.Policy = PciHostWindowsKeepAndFill;
+    original = host->Operations;
+    host->Operations = &operations;
+
+    PciDescribeBar(host, PciAddressMemory32, 0, 0xc0000000, 0x1000, &functions[0]->Resources.Bars[0]);
+    PciDescribeBar(host, PciAddressMemory32, 0, 0xc0000000, 0x1000, &moved->Resources.Bars[0]);
+    PciDescribeBar(host, PciAddressMemory32, 0, 0, 0x2000, &moved->Resources.Bars[2]);
+    PciDescribeBar(host, PciAddressMemory32, 0, 0xe0000000, 0x1000, &display->Resources.Bars[0]);
+    g_unplacedConfig[0][4] = g_unplacedConfig[1][4] = 0xc0000000;
+    g_unplacedConfig[2][4] = 0xe0000000;
+    display->Header->Class = PCI_CLASS_VIDEO;
+    functions[3]->Handler = &g_busyHandler;
+    functions[3]->AttachmentStatus = OS_EBUSY;
+
+    g_busyAttaches = 0;
+    // Two lines for the BARs, and the summary with their number.
+    g_diagnosticLevel = OSSYSLOGLEVEL_DEBUG;
+    g_diagnosticNeedle = " placed";
+    g_diagnosticMatches = 0;
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Outcome == DmStartupRetry && result.Status == OS_EBUSY && g_diagnosticMatches == 3);
+    PciPublishDevice(host->RootDevice, &result);
+    CHECK(result.Outcome == DmStartupComplete && result.Status == OS_EOK && g_diagnosticMatches == 3);
+    CHECK(g_busyAttaches == 2);
+    g_diagnosticNeedle = NULL;
+    g_diagnosticLevel = OSSYSLOGLEVEL_ERROR;
+
+    CHECK(functions[0]->PublishedIo[0].Access.Memory.PhysicalBase == 0x600000000ULL);
+    CHECK(moved->PublishedIo[2].Type == DeviceIoMemoryBased && g_unplacedConfig[1][6] == 0xc0002000);
+    CHECK(moved->PublishedIo[2].Access.Memory.PhysicalBase == 0x600002000ULL);
+    CHECK(moved->PublishedIo[0].Type == DeviceIoMemoryBased && g_unplacedConfig[1][4] == 0xc0001000);
+    CHECK(moved->PublishedIo[0].Access.Memory.PhysicalBase == 0x600001000ULL);
+    CHECK(display->PublishedIo[0].Type == DeviceIoInvalid && g_unplacedConfig[2][4] == 0xe0000000);
+    CHECK(__UnplacedCommand(moved) == PCI_COMMAND_MMIO && __UnplacedCommand(display) == PCI_COMMAND_MMIO);
+    CHECK(__UnplacedControl(moved, DEVICEMANAGER_IOCTL_MMIO_ENABLE) == OS_EOK);
+
+    host->Operations = original;
+    CHECK(PciHostDestroy(host) == OS_EOK);
+    puts("PCI publication: BARs with a new address on an ACPI host, the display and a repeated startup passed");
+}
+
+// The kernel refuses some addresses when they are registered. On an ACPI host, with
+// four functions that decode memory:
+// - kept has a BAR that firmware placed, and the kernel refuses it. Nothing else
+//   happens to it, as before.
+// - refused has a new address that the kernel refuses, and a BAR that works.
+// - works has a new address that the kernel takes.
+// - display has a new address that the kernel refuses. Its screen stays on.
+// The second host lost a window, so nothing is placed there and nothing is refused.
+static void
+__PublicationRefusedAddresses(void)
+{
+    const struct PciHostOperations operations = {
+        .Read = __UnplacedRead, .Write = __UnplacedWrite
+    };
+
+    for (unsigned int isFixed = 0; isFixed < 2; isFixed++) {
+        struct PciEcamHostConfiguration configuration = {
+            .Identification = { .Segment = 53 + isFixed, .BusEnd = 2 },
+            .Base = 0xb0000000,
+            .IoResourcePolicy = PciIoResourceMemory
+        };
+        struct PciAddressWindow*        windows = calloc(1, sizeof(struct PciAddressWindow));
+        const struct PciHostOperations* original;
+        struct DmStartupResult          result;
+        PciHost_t*                      host;
+        PciDevice_t*                    functions[4];
+        PciDevice_t*                    refused;
+        PciDevice_t*                    display;
+
+        CHECK(windows != NULL && PciEcamHostCreate(&configuration, &host) == OS_EOK);
+        CHECK(PciHostRegister(host) == OS_EOK);
+        memset(g_unplacedConfig, 0, sizeof(g_unplacedConfig));
+        for (unsigned int slot = 0; slot < 4; slot++) {
+            functions[slot] = __PublicationFunction(host->RootDevice, 0);
+            functions[slot]->Slot = slot;
+            functions[slot]->Header->Class = PCI_CLASS_NETWORK;
+            g_unplacedConfig[slot][1] = PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO;
+        }
+        refused = functions[1];
+        display = functions[3];
+        display->Header->Class = PCI_CLASS_VIDEO;
+        *windows = (struct PciAddressWindow) { PciAddressMemory32, 0, 0xc0000000, 0x600000000ULL, 0x4000000 };
+        host->Resources.Windows = windows;
+        host->Resources.Count = 1;
+        host->Resources.Policy = isFixed ? PciHostWindowsFixed : PciHostWindowsKeepAndFill;
+        original = host->Operations;
+        host->Operations = &operations;
+
+        PciDescribeBar(host, PciAddressMemory32, 0, 0xc0000000, 0x1000, &functions[0]->Resources.Bars[0]);
+        PciDescribeBar(host, PciAddressMemory32, 0, 0, 0x1000, &refused->Resources.Bars[0]);
+        PciDescribeBar(host, PciAddressMemory32, 0, 0xc0100000, 0x1000, &refused->Resources.Bars[1]);
+        PciDescribeBar(host, PciAddressMemory32, 0, 0, 0x10000, &functions[2]->Resources.Bars[0]);
+        PciDescribeBar(host, PciAddressMemory32, 0, 0, 0x1000, &display->Resources.Bars[0]);
+        g_unplacedConfig[0][4] = 0xc0000000;
+        g_unplacedConfig[1][5] = 0xc0100000;
+
+        // The first four pages of the window for the CPU.
+        g_refusedIoBase = 0x600000000ULL;
+        g_refusedIoEnd = 0x600004000ULL;
+        g_diagnosticNeedle = " decoding stays off: BAR0 has no address, ";
+        g_diagnosticMatches = 0;
+        g_warningNeedle = "BAR0 is missing: memory size 0x1000 at 0xc0002000, the kernel refused the address, display, stays";
+        g_warningMatches = 0;
+        PciPublishDevice(host->RootDevice, &result);
+        g_refusedIoBase = 0;
+        CHECK(result.Outcome == DmStartupComplete && result.Status == OS_EOK);
+        CHECK(functions[0]->PublishedIo[0].Type == DeviceIoInvalid);
+        CHECK(functions[0]->Resources.Bars[0].State == PciBarAssigned);
+        CHECK(__UnplacedCommand(functions[0]) == (PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+        CHECK(refused->PublishedIo[0].Type == DeviceIoInvalid && refused->PublishedIo[1].Type == DeviceIoMemoryBased);
+        CHECK(display->PublishedIo[0].Type == DeviceIoInvalid);
+        CHECK(__UnplacedCommand(display) == (PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+        if (isFixed) {
+            CHECK(g_diagnosticMatches == 0 && g_warningMatches == 0);
+            CHECK(refused->Resources.Bars[0].State == PciBarUnassigned && g_unplacedConfig[1][4] == 0);
+            CHECK(__UnplacedCommand(refused) == (PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+        } else {
+            CHECK(g_diagnosticMatches == 1 && g_warningMatches == 1);
+            CHECK(refused->Resources.Bars[0].State == PciBarUnplaced && g_unplacedConfig[1][4] == 0xc0001000);
+            CHECK(__UnplacedCommand(refused) == PCI_COMMAND_PORTIO);
+            CHECK(__UnplacedControl(refused, DEVICEMANAGER_IOCTL_MMIO_ENABLE) == OS_ENOTSUPPORTED);
+            CHECK(functions[2]->PublishedIo[0].Access.Memory.PhysicalBase == 0x600010000ULL);
+            CHECK(__UnplacedCommand(functions[2]) == (PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+            CHECK(display->Resources.Bars[0].State == PciBarConflict);
+
+            // A second look at the same functions says and does nothing.
+            PciRefuseUnregisteredBars(refused, refused->PublishedIo);
+            PciRefuseUnregisteredBars(display, display->PublishedIo);
+            CHECK(g_diagnosticMatches == 1 && g_warningMatches == 1);
+        }
+        g_diagnosticNeedle = NULL;
+        g_warningNeedle = NULL;
+
+        host->Operations = original;
+        CHECK(PciHostDestroy(host) == OS_EOK);
+    }
+    puts("PCI publication: new addresses that the kernel refuses passed");
+}

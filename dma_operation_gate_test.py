@@ -36,11 +36,11 @@ if __name__ == "__main__":
         if args.mutation_check:
             mutations = (
                 ("miss release admitted during context collection", "kernel/memory/dma/recovery.c", "if (group->Access.Operations != 0) {", "if (false) {"),
-                ("take mutex in healthy begin", "kernel/memory/dma/binding.c", "    SpinlockAcquireIrq(&group->Access.Lock);", "    MutexLock(&group->Lock);\n    MutexUnlock(&group->Lock);\n    SpinlockAcquireIrq(&group->Access.Lock);"),
+                ("take mutex in healthy begin", "kernel/memory/dma/binding_context.c", "    SpinlockAcquireIrq(&group->Access.Lock);", "    MutexLock(&group->Lock);\n    MutexUnlock(&group->Lock);\n    SpinlockAcquireIrq(&group->Access.Lock);"),
             )
             for name, path, before, after in mutations:
                 original = (ROOT / path).read_text()
-                assert original.count(before) == (2 if name == "take mutex in healthy begin" else 1), name
+                assert original.count(before) == 1, name
                 mutant = output / "mutant.c"
                 mutant.write_text(original.replace(before, after))
                 flags += ["-I" + str((ROOT / path).parent)]

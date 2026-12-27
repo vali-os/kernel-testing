@@ -20,7 +20,8 @@
  *
  *   calls     read a file, close it, push a character back to it, write a file
  *             and read it back, change one byte of it, seek in it, append to a
- *             file, lose data in fclose, ask processd and make the waits of waits.c
+ *             file, lose data in fclose, let the kernel read and write structures
+ *             that lie in two mappings, ask processd and make the waits of waits.c
  *   openfile  read a file and return from main without closing it, so the
  *             exit has to clean up while the client reader waits
  *
@@ -30,9 +31,12 @@
 
 #include <ddk/utils.h>
 #include <errno.h>
+#include <os/memory.h>
 #include <os/services/lookup.h>
 #include <os/services/process.h>
+#include <os/shm.h>
 #include <os/usched/job.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -61,6 +65,12 @@
 #define __REOPEN_LIMIT      50
 #define __REOPEN_DELAY_US   100000U
 #define __FILE_WAIT_SECONDS 60
+
+// How many mappings of one page are made to find two that lie next to each other, and
+// the size of the buffer that the kernel is asked for with a structure in both. The size
+// is not a whole number of pages, so no other value can be taken for it.
+#define __MAPPING_LIMIT     32
+#define __SHARED_BYTES      5003
 
 // Opens the file. The disk can be mounted a while after filed started.
 static FILE*
@@ -443,6 +453,120 @@ __CheckLostData(void)
     return 0;
 }
 
+// Lets the kernel write a result that starts in one mapping and ends in the next. The
+// border lies between StartAddress and AllocationSize.
+static int
+__CheckKernelWrite(
+    _In_ uintptr_t border,
+    _In_ size_t    pageSize)
+{
+    OSMemoryDescriptor_t* descriptor;
+    void*                 first = (void*)(border - pageSize);
+    oserr_t               oserr;
+
+    descriptor = (OSMemoryDescriptor_t*)(border - offsetof(OSMemoryDescriptor_t, AllocationSize));
+    memset(descriptor, 0xFF, sizeof(OSMemoryDescriptor_t));
+    oserr = MemoryQueryAllocation(first, descriptor);
+    if (oserr != OS_EOK) {
+        ERROR("clientreader: FAIL the kernel did not write across two mappings: %u", oserr);
+        return -1;
+    }
+    if (descriptor->StartAddress != (uintptr_t)first || descriptor->AllocationSize != pageSize) {
+        ERROR("clientreader: FAIL the kernel wrote start 0x%llx and size %llu across two mappings",
+              (unsigned long long)descriptor->StartAddress, (unsigned long long)descriptor->AllocationSize);
+        return -1;
+    }
+    return 0;
+}
+
+// Lets the kernel read a request that starts in one mapping and ends in the next. The
+// border lies between Access and Size, and the size of the new buffer shows what was read.
+static int
+__CheckKernelRead(
+    _In_ uintptr_t border)
+{
+    SHM_t*     request = (SHM_t*)(border - offsetof(SHM_t, Size));
+    OSHandle_t handle;
+    oserr_t    oserr;
+    size_t     length;
+
+    memset(request, 0, sizeof(SHM_t));
+    request->Flags = SHM_COMMIT;
+    request->Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE;
+    request->Size = __SHARED_BYTES;
+    oserr = SHMCreate(request, &handle);
+    if (oserr != OS_EOK) {
+        ERROR("clientreader: FAIL the kernel did not read across two mappings: %u", oserr);
+        return -1;
+    }
+
+    length = SHMBufferLength(&handle);
+    oserr = SHMRelease(&handle);
+    if (oserr != OS_EOK) {
+        ERROR("clientreader: FAIL releasing the shared buffer: %u", oserr);
+        return -1;
+    }
+    if (length != __SHARED_BYTES) {
+        ERROR("clientreader: FAIL the kernel read the size %u across two mappings", (unsigned int)length);
+        return -1;
+    }
+    return 0;
+}
+
+// Makes mappings until two lie next to each other, and lets the kernel write and read a
+// structure across their border. malloc joins such mappings, so any program can pass a
+// buffer like this.
+static int
+__CheckTwoMappings(void)
+{
+    size_t    pageSize = MemoryPageSize();
+    void*     mappings[__MAPPING_LIMIT];
+    uintptr_t border = 0;
+    int       count;
+    int       status = -1;
+    oserr_t   oserr;
+
+    for (count = 0; count < __MAPPING_LIMIT && border == 0; count++) {
+        oserr = MemoryAllocate(NULL, pageSize, MEMORY_COMMIT | MEMORY_READ | MEMORY_WRITE, &mappings[count]);
+        if (oserr != OS_EOK) {
+            ERROR("clientreader: FAIL allocating mapping %i: %u", count, oserr);
+            goto exit;
+        }
+
+        for (int i = 0; i < count && border == 0; i++) {
+            if ((uintptr_t)mappings[i] + pageSize == (uintptr_t)mappings[count]) {
+                border = (uintptr_t)mappings[count];
+            } else if ((uintptr_t)mappings[count] + pageSize == (uintptr_t)mappings[i]) {
+                border = (uintptr_t)mappings[i];
+            }
+        }
+    }
+
+    if (border == 0) {
+        ERROR("clientreader: FAIL found no two neighbouring mappings in %i", count);
+        goto exit;
+    }
+
+    if (__CheckKernelWrite(border, pageSize) == 0 && __CheckKernelRead(border) == 0) {
+        status = 0;
+    }
+
+exit:
+    // Each mapping is freed on its own. The kernel refuses a range over two of them.
+    for (int i = 0; i < count; i++) {
+        oserr = MemoryFree(mappings[i], pageSize);
+        if (oserr != OS_EOK) {
+            ERROR("clientreader: FAIL freeing mapping %i: %u", i, oserr);
+            status = -1;
+        }
+    }
+    if (status == 0) {
+        NOTICE("clientreader: the kernel wrote and read across two mappings, border 0x%llx, %i made",
+               (unsigned long long)border, count);
+    }
+    return status;
+}
+
 static int
 __RunCalls(
     _In_ FILE* file)
@@ -462,6 +586,9 @@ __RunCalls(
         return 1;
     }
     NOTICE("clientreader: seek after ungetc, append with seek and full memory passed");
+    if (__CheckTwoMappings() != 0) {
+        return 1;
+    }
 
     oserr = OSProcessCurrentName(name, sizeof(name));
     if (oserr != OS_EOK) {

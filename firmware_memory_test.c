@@ -29,6 +29,7 @@
 
 extern oserr_t ScFirmwareMemoryMap(const OSFirmwareMemoryRequest_t*, OSFirmwareMemoryMapping_t*);
 extern oserr_t ScFirmwareMemoryUnmap(void*, size_t);
+extern oserr_t ScFirmwareMemoryQuery(const OSFirmwareMemoryRange_t*, OSFirmwareMemoryEntry_t*);
 extern oserr_t ScFirmwareDmaQuery(const OSFirmwareDmaQuery_t*, OSFirmwareDmaRoute_t*);
 
 // The fake memory space: user addresses are below TEST_USER_END, and every
@@ -49,6 +50,9 @@ static SystemMachine_t g_machine;
 static int          g_capability = 1;
 static int          g_failCopyFrom;
 static int          g_failCopyTo;
+// Fills the buffer of the caller with ones right after it was copied, as
+// another thread of the caller could.
+static int          g_changeAfterCopy;
 static int          g_failMap;
 static int          g_failUnmap;
 static unsigned int g_maps;
@@ -118,6 +122,9 @@ MemorySpaceCopyFromUser(void* kernelBuffer, const void* userBuffer, size_t lengt
         return OS_EINVALPARAMS;
     }
     memcpy(kernelBuffer, userBuffer, length);
+    if (g_changeAfterCopy) {
+        memset((void*)userBuffer, 0xFF, length);
+    }
     return OS_EOK;
 }
 
@@ -253,6 +260,128 @@ __CheckRefusedClass(uint64_t physical, size_t length, enum FirmwareMemoryVisibil
     }
 }
 
+// FirmwareMemoryQuery: a range that must give one entry, cut to the range.
+static void
+__CheckEntry(uint64_t base, uint64_t length, uint64_t entryBase, uint64_t entryLength, uint32_t type)
+{
+    OSFirmwareMemoryRange_t range = { base, length };
+    OSFirmwareMemoryEntry_t entry;
+
+    memset(&entry, 0xA5, sizeof(entry));
+    assert(ScFirmwareMemoryQuery(&range, &entry) == OS_EOK);
+    assert(entry.Base == entryBase);
+    assert(entry.Length == entryLength);
+    assert(entry.Type == type);
+    assert(entry.Reserved == 0);
+}
+
+// A range without an answer. Nothing is written to the caller.
+static void
+__CheckNoEntry(uint64_t base, uint64_t length, oserr_t expected)
+{
+    OSFirmwareMemoryRange_t range = { base, length };
+    OSFirmwareMemoryEntry_t entry;
+    OSFirmwareMemoryEntry_t untouched;
+    unsigned int            errors = g_errors;
+
+    memset(&entry, 0xA5, sizeof(entry));
+    memset(&untouched, 0xA5, sizeof(untouched));
+    assert(ScFirmwareMemoryQuery(&range, &entry) == expected);
+    assert(memcmp(&entry, &untouched, sizeof(entry)) == 0);
+    assert(g_errors == errors);
+}
+
+// Lists a range as deviced does, from the end of one entry to the next.
+static unsigned int
+__CountEntries(uint64_t base, uint64_t length)
+{
+    OSFirmwareMemoryRange_t range = { base, length };
+    OSFirmwareMemoryEntry_t entry;
+    uint64_t                last = base + length - 1;
+    unsigned int            count = 0;
+    oserr_t                 status;
+
+    for (;;) {
+        status = ScFirmwareMemoryQuery(&range, &entry);
+        if (status != OS_EOK) {
+            assert(status == OS_ENOENT);
+            return count;
+        }
+        assert(entry.Base >= range.Base && entry.Length - 1 <= last - entry.Base);
+        count++;
+        if (entry.Base + entry.Length - 1 == last) {
+            return count;
+        }
+        range.Base = entry.Base + entry.Length;
+        range.Length = last - range.Base + 1;
+    }
+}
+
+// The checks before the lookup. base must lie in an entry of the saved map.
+static void
+__TestQueryArguments(uint64_t base)
+{
+    OSFirmwareMemoryRange_t range = { base, 0x10 };
+    OSFirmwareMemoryEntry_t entry;
+
+    assert(ScFirmwareMemoryQuery(NULL, &entry) == OS_EINVALPARAMS);
+    assert(ScFirmwareMemoryQuery(&range, NULL) == OS_EINVALPARAMS);
+    g_capability = 0;
+    __CheckNoEntry(base, 0x10, OS_EPERMISSIONS);
+    g_capability = 1;
+    g_failCopyFrom = 1;
+    __CheckNoEntry(base, 0x10, OS_EINVALPARAMS);
+    g_failCopyFrom = 0;
+    // The entry reaches the caller through the checked copy alone, so nothing is
+    // written when that copy fails.
+    g_failCopyTo = 1;
+    __CheckNoEntry(base, 0x10, OS_EINVALPARAMS);
+    g_failCopyTo = 0;
+    __CheckNoEntry(base, 0, OS_EINVALPARAMS);
+    __CheckNoEntry(0, 0, OS_EINVALPARAMS);
+    // One byte past the last address, and as far past it as possible.
+    __CheckNoEntry(0xFFFFFFFFFFFFF000ULL, 0x1001, OS_EINVALPARAMS);
+    __CheckNoEntry(base, UINT64_MAX, OS_EINVALPARAMS);
+    assert(ScFirmwareMemoryQuery(&range, &entry) == OS_EOK);
+
+    // The caller changes the range once it was copied. The range that was
+    // checked is searched, so the answer is the one of the first range.
+    g_changeAfterCopy = 1;
+    __CheckEntry(base, 0x10, base, 0x10, entry.Type);
+    assert(ScFirmwareMemoryQuery(&range, &entry) == OS_EOK);
+    assert(range.Base == UINT64_MAX && range.Length == UINT64_MAX);
+    g_changeAfterCopy = 0;
+}
+
+#ifdef TEST_ARM64
+// The entries of the AArch64 map.
+static void
+__TestQueryArm64(void)
+{
+    // Gaps before, between and after the entries are passed over.
+    __CheckEntry(0, 0x100000000ULL, TEST_ACPI, 0x1000, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    __CheckEntry(TEST_UNLISTED_RAM, 0x100000000ULL, TEST_POOL, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(TEST_REGISTERS, 0x80000000, TEST_RESERVED_WB, 0x1000, OSFIRMWAREMEMORYENTRY_RESERVED);
+    // Both ends are cut to the range.
+    __CheckEntry(TEST_NVS + 0x100, 0x10, TEST_NVS + 0x100, 0x10, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    __CheckEntry(TEST_REGISTERS, TEST_RESERVED_WB - TEST_REGISTERS + 1, TEST_RESERVED_WB, 1,
+                 OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(TEST_LOADER, 0x1000, TEST_LOADER, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(TEST_AVAILABLE, 0x1000, TEST_AVAILABLE, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    // Nothing in the range, one byte short of an entry on both sides.
+    __CheckNoEntry(TEST_REGISTERS, TEST_RESERVED_WB - TEST_REGISTERS, OS_ENOENT);
+    __CheckNoEntry(TEST_AFTER_RAM, 0x1000, OS_ENOENT);
+    // Up to the last address, and the largest range there is.
+    __CheckNoEntry(TEST_RESERVED_RP + 0x1000, UINT64_MAX - TEST_RESERVED_RP - 0xFFF, OS_ENOENT);
+    __CheckNoEntry(UINT64_MAX, 1, OS_ENOENT);
+    __CheckEntry(TEST_AFTER_RAM, UINT64_MAX - TEST_AFTER_RAM + 1, TEST_RESERVED_WB, 0x1000,
+                 OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(0, UINT64_MAX, TEST_ACPI, 0x1000, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    assert(__CountEntries(0, UINT64_MAX) == sizeof(g_mapEntries) / sizeof(g_mapEntries[0]));
+    __TestQueryArguments(TEST_ACPI);
+}
+#endif
+
 #ifdef TEST_ARM64
 // The AArch64 classifier. RAM in the page tables is firmware RAM only for
 // ACPI and NVS entries, and kernel RAM for every other type, for RAM the map
@@ -268,6 +397,8 @@ __TestClassifier(void)
     // Before the map is saved, RAM is kernel RAM and the rest is refused.
     __CheckClass(TEST_ACPI, 0x1000, FirmwareMemoryClassKernelRam, 0, FirmwareMemoryVisibilityNone, 0, 0);
     __CheckRefusedClass(TEST_RESERVED_WB, 0x1000, FirmwareMemoryVisibilityNone, 0);
+    // No map is not the same as a range without entries.
+    __CheckNoEntry(TEST_ACPI, 0x1000, OS_ENOTSUPPORTED);
 
     *boot = (struct VBoot){ .Magic = VBOOT_MAGIC, .Version = VBOOT_VERSION,
         .Memory = { sizeof(g_mapEntries) / sizeof(g_mapEntries[0]), sizeof(g_mapEntries[0]),
@@ -560,6 +691,7 @@ __TestX86BeforeSave(void)
 {
     CHECK_UNLISTED(0xB0000000, 0x1000, KERNEL_RAM);
     CHECK_UNLISTED(0x7F000000, 0x1000, KERNEL_RAM);
+    __CheckNoEntry(0x7F000000, 0x1000, OS_ENOTSUPPORTED);
     __CheckRefused(0xfed00000, 0x400, OS_EPERMISSIONS);
 }
 
@@ -674,6 +806,44 @@ __TestX86UefiMap(void)
 #endif
 }
 
+// The entries of the UEFI-style map, which is not sorted.
+static void
+__TestQueryX86(void)
+{
+    // Page 0 is one entry with the RAM behind it here. Only the classifier
+    // treats the page on its own.
+    __CheckEntry(0, 0x100000000ULL, 0, 0xA0000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0xA0000, 0x100000000ULL, 0x100000, 0x700000, OSFIRMWAREMEMORYENTRY_RAM);
+    // The first entry of the table that touches the range is not the lowest.
+    __CheckEntry(0x80F000, 0x200000, 0x80F000, 0x1000, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    __CheckEntry(0x810000, 0x200000, 0x810000, 0xF0000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0x7FF000, 0x2000, 0x7FF000, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0x900000, 0x1000, 0x900000, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0xA00000, 0x1000, 0xA00000, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0xA01000, 0x1000, 0xA01000, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckEntry(0x7F000000, 0x1000, 0x7F000000, 0x1000, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    __CheckEntry(0x7F010000, 0x1000, 0x7F010000, 0x1000, OSFIRMWAREMEMORYENTRY_RAM);
+    // Cut at the start, at the end and on both sides.
+    __CheckEntry(0xB8000000, 0x10000000, 0xB8000000, 0x8000000, OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(0xA0000000, 0x10000001, 0xB0000000, 1, OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(0xBFFFFFFF, 1, 0xBFFFFFFF, 1, OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(0xC0000000, 0x40000000, 0xFFC00000, 0x400000, OSFIRMWAREMEMORYENTRY_RESERVED);
+    // One byte short of an entry on both sides.
+    __CheckNoEntry(0xC0000000, 0x3FC00000, OS_ENOENT);
+    __CheckNoEntry(0xA0000000, 0x10000000, OS_ENOENT);
+    __CheckNoEntry(0x2000000, 0x1000, OS_ENOENT);
+    // Above 4 GiB, on i386 too, and an entry that ends at the last address.
+    __CheckEntry(0x100000000ULL, 0x1000000000ULL, 0x100000000ULL, 0x40000000, OSFIRMWAREMEMORYENTRY_RAM);
+    __CheckNoEntry(0x17F000000ULL, 0x1000, OS_ENOENT);
+    __CheckEntry(0x200000000ULL, UINT64_MAX - 0x200000000ULL + 1, 0xFFFFFFFFFFFFF000ULL, 0x1000,
+                 OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(UINT64_MAX, 1, UINT64_MAX, 1, OSFIRMWAREMEMORYENTRY_RESERVED);
+    __CheckEntry(0, UINT64_MAX, 0, 0xA0000, OSFIRMWAREMEMORYENTRY_RAM);
+    // Every entry but the empty one.
+    assert(__CountEntries(0, UINT64_MAX) == sizeof(g_uefiMap) / sizeof(g_uefiMap[0]) - 1);
+    __TestQueryArguments(0x100000);
+}
+
 // The BIOS-style map. The BIOS loader leaves the entry size at 0.
 static void
 __TestX86BiosMap(void)
@@ -774,6 +944,8 @@ __TestX86LargeMaps(void)
     assert(g_saveWarnings == warnings && g_errors == errors);
     CHECK_LISTED(last, 0x1000, FIRMWARE_RAM, last, VBootMemoryType_ACPI, TEST_RAM_ATTRIBUTES);
     CHECK_UNLISTED(0x10001000, 0x1000, DEVICE);
+    __CheckEntry(0, 0x100000000ULL, 0x10000000, 0x1000, OSFIRMWAREMEMORYENTRY_FIRMWARE);
+    __CheckNoEntry(0x10001000, 0x1000, OS_ENOENT);
 
     // Full with ACPI entries, and Reserved entries that don't fit.
     count = __BuildLargeMap(X86_MEMORY_MAP_CAPACITY, 8, 4);
@@ -783,6 +955,9 @@ __TestX86LargeMaps(void)
     CHECK_LISTED(last, 0x1000, FIRMWARE_RAM, last, VBootMemoryType_ACPI, TEST_RAM_ATTRIBUTES);
     CHECK_UNLISTED(0x20000000, 0x1000, DEVICE);
     CHECK_UNLISTED(0x10001000, 0x1000, DEVICE);
+    // The query can't tell any more, also where an entry was kept.
+    __CheckNoEntry(0x10000000, 0x1000, OS_EINCOMPLETE);
+    __CheckNoEntry(0x20000000, 0x1000, OS_EINCOMPLETE);
 
     // Room for some of the Reserved entries: the ones that fit are listed.
     count = __BuildLargeMap(X86_MEMORY_MAP_CAPACITY - 2, 8, 0);
@@ -791,6 +966,7 @@ __TestX86LargeMaps(void)
     CHECK_LISTED(0x20000000, 0x1000, DEVICE, 0x20000000, VBootMemoryType_Reserved, 0);
     CHECK_LISTED(0x20001000, 0x1000, DEVICE, 0x20001000, VBootMemoryType_Reserved, 0);
     CHECK_UNLISTED(0x20002000, 0x1000, DEVICE);
+    __CheckNoEntry(0x20000000, 0x1000, OS_EINCOMPLETE);
 
     // One ACPI entry too many: the map is partial.
     count = __BuildLargeMap(X86_MEMORY_MAP_CAPACITY + 1, 2, 0);
@@ -803,6 +979,12 @@ __TestX86LargeMaps(void)
     CHECK_UNLISTED(0x20000000, 0x1000, KERNEL_RAM);
     CHECK_UNLISTED(0xFEC00000, 0x1000, KERNEL_RAM);
     __CheckRefused(0xfed00000, 0x400, OS_EPERMISSIONS);
+    __CheckNoEntry(0x10000000, 0x1000, OS_EINCOMPLETE);
+
+    // One entry too many of the ACPI kind alone.
+    count = __BuildLargeMap(X86_MEMORY_MAP_CAPACITY + 1, 0, 0);
+    __SaveX86Map(g_largeMap, count, sizeof(struct VBootMemoryEntry));
+    __CheckNoEntry(0x10000000, 0x1000, OS_EINCOMPLETE);
 }
 #endif
 
@@ -919,6 +1101,7 @@ main(void)
     unsigned int hookWarnings;
 
     __TestClassifier();
+    __TestQueryArm64();
 
     // ACPI tables and NVS: cached firmware RAM. The page offset is kept.
     __CheckMapped(TEST_ACPI + 0x18, 36, FirmwareMemoryClassFirmwareRam, OSFIRMWAREMEMORY_CACHED, 0, 0x1000);
@@ -953,6 +1136,7 @@ main(void)
     __TestX86LargeMaps();
     // The UEFI map last: the tests below expect 0x9000000 to be registers.
     __TestX86UefiMap();
+    __TestQueryX86();
 #endif
     __TestBadArguments();
     __TestMapFailures();

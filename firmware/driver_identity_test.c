@@ -39,6 +39,9 @@ gracht_server_t* __crt_get_service_server(void) { return NULL; }
 int usched_job_sleep(const struct timespec* until) { (void)until; CHECK(0); return -1; }
 int sys_device_event_device_update_all(gracht_server_t* server, const uuid_t deviceId, const uint8_t connected)
 { (void)server; (void)deviceId; (void)connected; CHECK(0); return -1; }
+int sys_device_event_driver_ended_single(gracht_server_t* server, const gracht_conn_t client, const uuid_t deviceId)
+{ (void)server; (void)client; (void)deviceId; CHECK(0); return -1; }
+int gracht_server_register_client(const struct gracht_message* message) { (void)message; return 0; }
 
 int
 sys_device_event_protocol_device_all(gracht_server_t* server, const uuid_t deviceId,

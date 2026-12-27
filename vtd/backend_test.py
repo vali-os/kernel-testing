@@ -471,12 +471,13 @@ MUTATIONS = (
 
 
 def prepare(output, mutation):
-    paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / X86_IOMMU / "mmio.h"]
+    paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / X86_IOMMU / "include/x86/iommu/mmio.h"]
     paths += [ROOT / TESTS / name for name in TEST_SOURCES + ("model.h",)]
-    paths += [ROOT / IOMMU / name for name in ("memory.c", "deadline.c",
-                                               "mapping.c", "page-table.c",
-                                               "unit-base.c", "unit.c")]
-    paths += [ROOT / DMA / name for name in ("private.h", "iova.h")]
+    paths += [ROOT / IOMMU / "backend" / name for name in ("memory.c", "deadline.c",
+                                                           "mapping.c", "page-table.c",
+                                                           "unit-base.c")]
+    paths += [ROOT / IOMMU / name for name in ("unit.c", "unit_internal.h")]
+    paths += [ROOT / DMA / "space" / name for name in ("private.h", "iova.h")]
     for source in paths:
         target = output / source.relative_to(ROOT)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -499,14 +500,16 @@ def build(output):
              # A mutation can leave a local variable or a helper unused.
              "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
+    flags += ["-I" + str(output / X86_IOMMU / "include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / VTD / name for name in BACKEND_SOURCES]
     sources += [output / TESTS / name for name in TEST_SOURCES]
-    sources += [output / IOMMU / name for name in ("memory.c", "deadline.c", "mapping.c", "page-table.c",
-                                                   "unit-base.c", "unit.c")]
+    sources += [output / IOMMU / "backend" / name for name in ("memory.c", "deadline.c", "mapping.c",
+                                                               "page-table.c", "unit-base.c")]
+    sources += [output / IOMMU / "unit.c"]
     sources += [ROOT / path for path in ("kernel/components/memory.c", "kernel/utils/memory_stack.c",
                                          "librt/libds/list.c")]
     binary = output / "vtd-backend-test"
@@ -535,14 +538,15 @@ def compile_target(output):
              "--target=amd64-uml-vali", "-std=gnu11", "-fms-extensions", "-ffreestanding",
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
-    for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
+    for directory in ("kernel/include", "kernel/arch/x86/iommu/include", "boot/include",
+                      "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
     for name in BACKEND_SOURCES:
         subprocess.run(flags + ["-c", str(ROOT / VTD / name), "-o", str(output / (name + ".obj"))],
                        check=True)
     headers = [ROOT / VTD / (name + ".h") for name in ("vtd", "private", "registers")]
-    headers += [ROOT / X86_IOMMU / "mmio.h"]
+    headers += [ROOT / X86_IOMMU / "include/x86/iommu/mmio.h"]
     for header in headers:
         source = output / "header.c"
         source.write_text('#include "' + str(header) + '"\n')

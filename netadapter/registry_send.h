@@ -3,7 +3,9 @@
  * packet stack does: take a TX buffer with NetworkAdapterRegistryTxAcquire,
  * copy the frame into it and queue it with NetworkAdapterRegistryTxSubmit.
  * The tests that run inside netd use this instead of repeating those steps.
- * It takes the registry lock, so never call it from a registry hook.
+ * The stack worker makes each of the calls (registry_worker.h), so never use it
+ * in a registry hook. The copy is done by the caller. The buffer belongs to the
+ * caller between the two calls.
  */
 
 #ifndef __NET_TEST_REGISTRY_SEND_H__
@@ -11,7 +13,7 @@
 
 #include <ddk/utils.h>
 #include <string.h>
-#include "adapters/registry/registry.h"
+#include "registry_worker.h"
 
 /**
  * @brief Copy a frame into a TX buffer of a port and queue it.
@@ -36,7 +38,7 @@ NetTestRegistrySend(
     oserr_t              status;
     oserr_t              cancelStatus;
 
-    status = NetworkAdapterRegistryTxAcquire(device, port, instance, &packet);
+    status = NetTestRegistryTxAcquire(device, port, instance, &packet);
     if (status != OS_EOK) {
         return status;
     }
@@ -45,14 +47,14 @@ NetTestRegistrySend(
         status = OS_EINVALPARAMS;
     } else {
         memcpy(packet.Data, frame, length);
-        status = NetworkAdapterRegistryTxSubmit(device, port, instance, &packet, length, cookie);
+        status = NetTestRegistryTxSubmit(device, port, instance, &packet, length, cookie);
         if (status == OS_EOK) {
             return OS_EOK;
         }
     }
 
     // The caller still holds the buffer after a failed submit.
-    cancelStatus = NetworkAdapterRegistryTxCancel(device, port, instance, &packet);
+    cancelStatus = NetTestRegistryTxCancel(device, port, instance, &packet);
     if (cancelStatus != OS_EOK) {
         ERROR("NetTestRegistrySend: cancel failed with %u after send error %u", cancelStatus, status);
         return cancelStatus;

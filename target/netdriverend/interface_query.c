@@ -73,7 +73,11 @@ oserr_t
 TestInterfaceQuery(
     _Out_ TestInterface_t* interfaceOut)
 {
-    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(OSServiceGetNet());
+    // The handle is looked up once. netd can register its path at any time during
+    // the boot. With a second lookup the check below could see netd while the
+    // message has no valid address.
+    uuid_t                   netd = OSServiceGetNet();
+    struct vali_link_message msg = VALI_MSG_INIT_HANDLE(netd);
     struct sys_netif_info    info;
     oserr_t                  oserr;
     oserr_t                  result;
@@ -81,11 +85,12 @@ TestInterfaceQuery(
 
     memset(interfaceOut, 0, sizeof(TestInterface_t));
     interfaceOut->State = TEST_INTERFACE_NONE;
-    if (OSServiceGetNet() == UUID_INVALID) {
+    if (netd == UUID_INVALID) {
         return OS_ENOENT;
     }
 
-    // No interface has ID 0, so this asks for the first one.
+    // No interface has ID 0, so this asks for the first one. netd registers its
+    // path when it can receive messages, so a failed send is always an error.
     status = sys_netconfig_get_interface(GetGrachtClient(), &msg.base, 0);
     if (status != 0) {
         ERROR("netdriverend: sending the query to netd failed: %i, errno %i", status, errno);

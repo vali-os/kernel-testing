@@ -22,6 +22,7 @@
  * - A console that starts without a framebuffer of the firmware.
  * - Every call that fails or has no answer, and a driver that comes back.
  * - The order of the locks, and the callers of inhibit.
+ * - A display that shows a copy of the image, and the rows that syslogd names for it.
  */
 
 #include <stddef.h>
@@ -32,6 +33,8 @@
 #include "reader.h"
 #include "screen.h"
 #include "screen_session.h"
+
+extern const uint32_t g_fontHeight;
 
 #define MODE(width, height, hertz) { .Width = (width), .Height = (height), .RefreshRate = (hertz) * 1000U }
 #define PREFERRED(width, height, hertz) \
@@ -102,9 +105,9 @@ __OpenClient(
     CHECK(DisplayTestImportSessionToken(&g_machine.Display, &client->Peer) == OS_EOK);
 }
 
-// Shows a picture of the client in a mode of the list.
+// Applies a picture of the client in a mode of the list. The scaler has not taken it yet.
 static void
-__ClientShows(
+__ClientApplies(
     _InOut_ struct Client* client,
     _In_    uint32_t       mode,
     _In_    uint64_t       creationId)
@@ -120,6 +123,16 @@ __ClientShows(
     state = DisplayTestShowState(mode, &client->Image);
     state.ListNumber = g_machine.Display.Backend.Outputs[0].ListNumber;
     CHECK(DisplayTestApplyState(&g_machine.Display, &client->Peer, &client->Session, 0, &state) == OS_EOK);
+}
+
+// Shows a picture of the client in a mode of the list.
+static void
+__ClientShows(
+    _InOut_ struct Client* client,
+    _In_    uint32_t       mode,
+    _In_    uint64_t       creationId)
+{
+    __ClientApplies(client, mode, creationId);
     MachineFrame();
     CHECK(MachineScreen() == NULL);
 }
@@ -1144,6 +1157,325 @@ __TestForeignEvents(void)
     MachineStop();
 }
 
+static const struct MachineOptions g_copying = { .KernelSerial = true, .Copies = true };
+
+// The pixel row at which a text row of the console begins.
+static uint32_t
+__TextTop(
+    _In_ uint32_t row)
+{
+    return FRAMEBUFFER_MARGIN + row * g_fontHeight;
+}
+
+// Tells whether the last call named these rows.
+static bool
+__LastRowsAre(
+    _In_ uint32_t firstRow,
+    _In_ uint32_t rowCount)
+{
+    return g_machine.Rows.FirstRow == firstRow && g_machine.Rows.RowCount == rowCount;
+}
+
+// Tells whether the screen has every pixel of the console image.
+static bool
+__ScreenHasImage(void)
+{
+    const uint8_t* image = MachineImage();
+
+    return image != NULL && memcmp(MachineScreen(), image, WIDTH * 4U * HEIGHT) == 0;
+}
+
+/**
+ * The first draw after presented names every row, a later one the rows it drew. Nothing is
+ * sent while nothing is drawn.
+ */
+static void
+__TestNamedRows(void)
+{
+    uint32_t sent;
+    int      row;
+
+    MachineStart(&g_copying);
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "before the display");
+    JobsRun(100);
+    MachineStartDisplay(g_modes, 2);
+    JobsRun(100);
+    CHECK(g_machine.Rows.Sent == 0);
+
+    // One round of the reader. The lines about presented can come in the next one.
+    MachineTakeList();
+    CHECK(!__ScreenShows(WIDTH, HEIGHT, "before the display"));
+    g_machine.Rows.Sent = 0;
+    JobsRun(25);
+    CHECK(g_machine.Rows.Sent >= 1);
+    JobsRun(100);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "before the display") && __ScreenHasImage());
+
+    sent = g_machine.Rows.Sent;
+    JobsRun(5000);
+    CHECK(g_machine.Rows.Sent == sent);
+
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "one more line");
+    JobsRun(50);
+    row = MachineFindLine(MachineScreen(), WIDTH, HEIGHT, "one more line");
+    CHECK(row > 0 && g_machine.Rows.Sent == sent + 1);
+    CHECK(__LastRowsAre(__TextTop((uint32_t)row), g_fontHeight));
+
+    // The kernel's own trace lines are read and not drawn.
+    MachineLog(OSSYSLOGLEVEL_TRACE, "never drawn");
+    JobsRun(50);
+    CHECK(g_machine.Rows.Sent == sent + 1 && __ScreenHasImage());
+    CHECK(g_machine.Calls == START_CALLS && g_machine.Errors == 0 && g_machine.Warnings == 0);
+    MachineStop();
+}
+
+/** The text scrolls: every text row is named. An uninhibit clears the margins as well. */
+static void
+__TestNamedRowsOfFullDraws(void)
+{
+    char     line[32];
+    uint32_t rows = (HEIGHT - 2 * FRAMEBUFFER_MARGIN) / g_fontHeight;
+
+    __StartShown(&g_copying);
+    for (uint32_t i = 0; i < 2 * rows; i++) {
+        snprintf(&line[0], sizeof(line), "line %u", i);
+        MachineLog(OSSYSLOGLEVEL_DEBUG, &line[0]);
+        JobsRun(50);
+    }
+    CHECK(__LastRowsAre(__TextTop(0), rows * g_fontHeight) && __ScreenHasImage());
+
+    CHECK(MachineInhibit(MachineCallerDisplayModule) == OS_EOK);
+    g_machine.Rows.Sent = 0;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "held back");
+    JobsRun(100);
+    CHECK(g_machine.Rows.Sent == 0);
+    MachineUninhibit(MachineCallerDisplayModule);
+    JobsRun(50);
+    CHECK(g_machine.Rows.Sent == 1 && __LastRowsAre(0, HEIGHT) && __ScreenHasImage());
+    MachineStop();
+}
+
+/** A display whose image is the screen hears of no rows, and neither does one before it. */
+static void
+__TestNoRowsWithoutTheBit(void)
+{
+    __StartShown(&g_firmware);
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "drawn on the screen itself");
+    JobsRun(100);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "drawn on the screen itself"));
+    CHECK(g_machine.Rows.Sent == 0 && g_machine.Rows.Failed == 0);
+    MachineStop();
+}
+
+/**
+ * A client has the screen. No rows are named until the console is back, and then all of
+ * them are.
+ */
+static void
+__TestNoRowsBehindClient(void)
+{
+    struct Client client = { 0 };
+
+    __StartShown(&g_copying);
+    __OpenClient(&client);
+    __ClientShows(&client, 0, 1);
+    JobsRun(100);
+    g_machine.Rows.Sent = 0;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "behind the client");
+    JobsRun(2000);
+    CHECK(g_machine.Rows.Sent == 0 && g_machine.Rows.Failed == 0);
+
+    CHECK(DisplayTestClose(&g_machine.Display, &client.Peer, &client.Session) == OS_EOK);
+    DisplayTestHandleRelease(&g_machine.Display.Handles, client.Peer.SessionHandle);
+    MachineTakeList();
+    JobsRun(1);
+    JobsRun(25);
+    CHECK(g_machine.Rows.Sent >= 1);
+    JobsRun(100);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "behind the client") && __ScreenHasImage());
+    __DropClient(&client);
+    MachineStop();
+}
+
+/**
+ * The link has no room for some draws. Their rows are sent as one range once there is room,
+ * without another draw. The log gets one line, which is drawn as well.
+ */
+static void
+__TestRowsWaitForRoom(void)
+{
+    uint32_t warnings;
+    int      first;
+    int      last;
+
+    __StartShown(&g_copying);
+    JobsRun(100);
+    warnings            = g_machine.Warnings;
+    g_machine.Rows.Sent = 0;
+    g_machine.Rows.NoRoom = true;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "first of the burst");
+    JobsRun(100);
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "last of the burst");
+    JobsRun(3000);
+    CHECK(g_machine.Rows.Sent == 0 && g_machine.Rows.Failed > 2);
+    CHECK(g_machine.Warnings == warnings + 1);
+    CHECK(MachineLogged("the rows drawn on console image 1 could not be sent"));
+    CHECK(!__ScreenShows(WIDTH, HEIGHT, "first of the burst"));
+
+    // One wait of the reader is enough.
+    g_machine.Rows.NoRoom = false;
+    JobsRun(25);
+    CHECK(g_machine.Rows.Sent == 1 && __ScreenHasImage());
+    first = MachineFindLine(MachineScreen(), WIDTH, HEIGHT, "first of the burst");
+    last  = MachineFindLine(MachineScreen(), WIDTH, HEIGHT, "last of the burst");
+
+    // The warning of syslogd is between the two.
+    CHECK(first > 0 && last > first + 1);
+    CHECK(__LastRowsAre(__TextTop((uint32_t)first), (uint32_t)(last - first + 1) * g_fontHeight));
+    JobsRun(3000);
+    CHECK(g_machine.Rows.Sent == 1);
+
+    // The next time without room is worth a line again.
+    g_machine.Rows.NoRoom = true;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "another burst");
+    JobsRun(1000);
+    CHECK(g_machine.Warnings == warnings + 2);
+    g_machine.Rows.NoRoom = false;
+    JobsRun(100);
+    CHECK(__ScreenHasImage());
+    MachineStop();
+}
+
+/** Rows wait for room when a client takes the screen. They are not sent any more. */
+static void
+__TestWaitingRowsBehindClient(void)
+{
+    struct Client client = { 0 };
+
+    __StartShown(&g_copying);
+    __OpenClient(&client);
+    JobsRun(100);
+    g_machine.Rows.NoRoom = true;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "waits for room");
+    JobsRun(100);
+    CHECK(g_machine.Rows.Failed != 0);
+
+    // The released event reaches syslogd before the reader runs again.
+    __ClientApplies(&client, 0, 1);
+    MachineTakeList();
+    g_machine.Rows.Sent   = 0;
+    g_machine.Rows.Failed = 0;
+    g_machine.Rows.NoRoom = false;
+    JobsRun(1000);
+    CHECK(g_machine.Rows.Sent == 0 && g_machine.Rows.Failed == 0);
+
+    CHECK(DisplayTestClose(&g_machine.Display, &client.Peer, &client.Session) == OS_EOK);
+    DisplayTestHandleRelease(&g_machine.Display.Handles, client.Peer.SessionHandle);
+    MachineFrame();
+    JobsRun(100);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "waits for room") && __ScreenHasImage());
+    __DropClient(&client);
+    MachineStop();
+}
+
+static void
+__ReleaseFirstImage(void)
+{
+    struct ctt_displayobjectref first = { .Slot = 1, .Generation = 1, .Type = CTT_DISPLAYOBJECTTYPE_IMAGE };
+
+    ScreenOutputReleased(&first);
+}
+
+/** The image leaves the screen while its rows are on their way. They are not kept. */
+static void
+__TestImageLeavesDuringSend(void)
+{
+    uint32_t warnings;
+
+    __StartShown(&g_copying);
+    JobsRun(100);
+    warnings              = g_machine.Warnings;
+    g_machine.Rows.NoRoom = true;
+    g_machine.Rows.Hook   = __ReleaseFirstImage;
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "too late");
+    JobsRun(2000);
+    CHECK(MachineLogged("console image 1 is off the screen"));
+    CHECK(g_machine.Rows.Failed == 1 && g_machine.Warnings == warnings);
+    MachineStop();
+}
+
+/** The console gets an image of another size. Its first draw names every row of it. */
+static void
+__TestRowsOfNewImage(void)
+{
+    static const struct DisplayMode changed[] = { PREFERRED(800, 200, 60) };
+
+    __StartShown(&g_copying);
+    MachineChangeModes(changed, 1);
+    JobsRun(100);
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "still on the old one");
+    JobsRun(50);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "still on the old one"));
+    MachineFrame();
+    JobsRun(100);
+    CHECK(__ScreenShows(800, 200, "still on the old one"));
+    CHECK(memcmp(MachineScreen(), MachineImage(), 800U * 4U * 200U) == 0);
+    CHECK(g_machine.Errors == 0 && g_machine.Warnings == 0);
+    MachineStop();
+}
+
+/**
+ * presented of a new image comes before released of the old one, so both count as shown
+ * for a moment. Only the image that was drawn on gets its rows named. The rows of the
+ * other size could lie outside the old one.
+ */
+static void
+__TestRowsOfTwoShownImages(void)
+{
+    static const struct DisplayMode changed[] = { PREFERRED(800, 200, 60) };
+
+    // display-common numbers the images of a service from 1 on.
+    struct ctt_displayobjectref second = { .Slot = 2, .Generation = 2, .Type = CTT_DISPLAYOBJECTTYPE_IMAGE };
+
+    __StartShown(&g_copying);
+    MachineChangeModes(changed, 1);
+    JobsRun(100);
+    g_machine.Rows.Sent = 0;
+    ScreenOutputPresented(0, &second);
+    CHECK(MachineLogged("console image 2 is on the screen"));
+    JobsRun(100);
+    CHECK(g_machine.Rows.Sent == 1 && __LastRowsAre(0, 200));
+    MachineFrame();
+    JobsRun(100);
+    CHECK(__ScreenShows(800, 200, "before the display") && g_machine.Warnings == 0);
+    MachineStop();
+}
+
+/**
+ * The driver ends and says nothing. The rows cannot be sent, which is one line in the log
+ * and no more. The next driver gets every row.
+ */
+static void
+__TestRowsWithoutDriver(void)
+{
+    uint32_t warnings;
+
+    __StartShown(&g_copying);
+    JobsRun(100);
+    warnings = g_machine.Warnings;
+    MachineEndDisplay();
+    MachineLog(OSSYSLOGLEVEL_DEBUG, "nobody sees this");
+    JobsRun(3000);
+    CHECK(g_machine.Warnings == warnings + 1 && g_machine.Rows.Failed > 1);
+
+    MachineStartDisplay(g_modes, 2);
+    JobsRun(100);
+    MachineFrame();
+    JobsRun(100);
+    CHECK(__ScreenShows(WIDTH, HEIGHT, "nobody sees this") && __ScreenHasImage());
+    MachineStop();
+}
+
 int
 main(void)
 {
@@ -1195,6 +1527,16 @@ main(void)
     RUN(__TestDriverHangs());
     RUN(__TestInhibitOnImage());
     RUN(__TestForeignEvents());
+    RUN(__TestNamedRows());
+    RUN(__TestNamedRowsOfFullDraws());
+    RUN(__TestNoRowsWithoutTheBit());
+    RUN(__TestNoRowsBehindClient());
+    RUN(__TestRowsWaitForRoom());
+    RUN(__TestWaitingRowsBehindClient());
+    RUN(__TestImageLeavesDuringSend());
+    RUN(__TestRowsOfNewImage());
+    RUN(__TestRowsOfTwoShownImages());
+    RUN(__TestRowsWithoutDriver());
     printf("syslogd display tests passed\n");
     return 0;
 }

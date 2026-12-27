@@ -219,6 +219,188 @@ __TestShortReportAfterLonger(void)
     HIDStateDestroy(&core);
 }
 
+// A mouse with three buttons, and X, Y and the wheel as three fields of 8 bits in
+// one input item. QEMU's usb-mouse has the same layout with five buttons.
+static const uint8_t g_wheelInOneItem[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0
+};
+
+// A mouse with X and Y in 16 bits and the wheel in 8 bits in an item of its own.
+static const uint8_t g_wheelInOwnItem[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
+    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x01, 0x80, 0x26, 0xFF, 0x7F,
+    0x75, 0x10, 0x95, 0x02, 0x81, 0x06,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+    0xC0, 0xC0
+};
+
+// A pointer with the usages X, Y, Z and wheel in one item.
+static const uint8_t g_wheelAndZ[] = {
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x38,
+    0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x04, 0x81, 0x06, 0xC0
+};
+
+// Checks the oldest cursor event that was not checked yet.
+static void
+__ExpectCursor(
+    _In_ unsigned int* checked,
+    _In_ int           x,
+    _In_ int           y,
+    _In_ int           z)
+{
+    CHECK(*checked < g_cursors);
+    if (g_cursor[*checked][0] != x || g_cursor[*checked][1] != y || g_cursor[*checked][2] != z) {
+        printf("event %u: x %d, y %d, z %d, expected x %d, y %d, z %d\n", *checked, g_cursor[*checked][0],
+               g_cursor[*checked][1], g_cursor[*checked][2], x, y, z);
+        exit(1);
+    }
+    (*checked)++;
+}
+
+static void
+__TestWheelInOneItem(void)
+{
+    HIDState_t    core;
+    const uint8_t up[]       = { 0, 0, 0, 1 };
+    const uint8_t down[]     = { 0, 0, 0, 0xFE };
+    const uint8_t turnMove[] = { 0, 5, 0xFD, 0xFF };
+    const uint8_t move[]     = { 0, 5, 0xFD, 0 };
+    const uint8_t still[]    = { 0, 0, 0, 0 };
+    unsigned int  checked    = 0;
+
+    __Reset();
+    HIDStateInitialize(&core, 45, &g_events);
+    CHECK(HIDStateParseDescriptor(&core, g_wheelInOneItem, sizeof(g_wheelInOneItem)) == OS_EOK);
+    CHECK(core.ReportLength == 4 && core.InputReportCount == 1);
+
+    // A move without the wheel has z 0 and logs no wheel line.
+    CHECK(HIDStateHandleReport(&core, move, sizeof(move)) == OS_EOK);
+    __ExpectCursor(&checked, 5, -3, 0);
+    CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 1);
+
+    // The same step twice in a row gives two events.
+    CHECK(HIDStateHandleReport(&core, up, sizeof(up)) == OS_EOK);
+    CHECK(HIDStateHandleReport(&core, up, sizeof(up)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 1);
+    __ExpectCursor(&checked, 0, 0, 1);
+
+    CHECK(HIDStateHandleReport(&core, down, sizeof(down)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, -2);
+    CHECK(HIDStateHandleReport(&core, turnMove, sizeof(turnMove)) == OS_EOK);
+    __ExpectCursor(&checked, 5, -3, -1);
+    CHECK(HIDStateHandleReport(&core, move, sizeof(move)) == OS_EOK);
+    __ExpectCursor(&checked, 5, -3, 0);
+
+    // A report without any movement gives no event.
+    CHECK(HIDStateHandleReport(&core, still, sizeof(still)) == OS_EOK);
+    CHECK(checked == g_cursors);
+
+    // A step after a move without the wheel gives an event and no second line.
+    CHECK(HIDStateHandleReport(&core, up, sizeof(up)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 1);
+    CHECK(checked == g_cursors && g_buttons == 0);
+
+    // Only the first wheel event logs its line, with its value.
+    CHECK(__CountLine(OSSYSLOGLEVEL_DEBUG, "HID 45: first wheel event, z 1") == 1);
+    CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 2);
+    HIDStateDestroy(&core);
+    CHECK(core.FirstWheelValue == 0);
+}
+
+// The first wheel event comes together with a move. Its line has the value of the
+// wheel and not that of X or Y.
+static void
+__TestFirstWheelWithMove(void)
+{
+    HIDState_t    core;
+    const uint8_t turnMove[] = { 0, 5, 0xFD, 0xFF };
+    unsigned int  checked    = 0;
+
+    __Reset();
+    HIDStateInitialize(&core, 48, &g_events);
+    CHECK(HIDStateParseDescriptor(&core, g_wheelInOneItem, sizeof(g_wheelInOneItem)) == OS_EOK);
+    CHECK(HIDStateHandleReport(&core, turnMove, sizeof(turnMove)) == OS_EOK);
+    __ExpectCursor(&checked, 5, -3, -1);
+    CHECK(checked == g_cursors);
+    CHECK(__CountLine(OSSYSLOGLEVEL_DEBUG, "HID 48: first wheel event, z -1") == 1);
+    HIDStateDestroy(&core);
+}
+
+// The wheel has another size than X and Y, and gives an event of its own.
+static void
+__TestWheelInOwnItem(void)
+{
+    HIDState_t    core;
+    const uint8_t down[]     = { 0, 0, 0, 0, 0, 0xFF };
+    const uint8_t up[]       = { 0, 0, 0, 0, 0, 1 };
+    const uint8_t turnMove[] = { 0, 0x2C, 0x01, 0xD4, 0xFE, 2 };
+    const uint8_t move[]     = { 0, 0x2C, 0x01, 0xD4, 0xFE, 0 };
+    const uint8_t highest[]  = { 0, 0, 0, 0, 0, 0x7F };
+    const uint8_t lowest[]   = { 0, 0, 0, 0, 0, 0x81 };
+    const uint8_t bitSix[]   = { 0, 0, 0, 0, 0, 0x40 };
+    unsigned int  checked    = 0;
+
+    __Reset();
+    HIDStateInitialize(&core, 46, &g_events);
+    CHECK(HIDStateParseDescriptor(&core, g_wheelInOwnItem, sizeof(g_wheelInOwnItem)) == OS_EOK);
+    CHECK(core.ReportLength == 6 && core.InputReportCount == 1);
+
+    CHECK(HIDStateHandleReport(&core, down, sizeof(down)) == OS_EOK);
+    CHECK(HIDStateHandleReport(&core, down, sizeof(down)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, -1);
+    __ExpectCursor(&checked, 0, 0, -1);
+    CHECK(HIDStateHandleReport(&core, up, sizeof(up)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 1);
+
+    // Each input item sends its own event, so the move comes first.
+    CHECK(HIDStateHandleReport(&core, turnMove, sizeof(turnMove)) == OS_EOK);
+    __ExpectCursor(&checked, 300, -300, 0);
+    __ExpectCursor(&checked, 0, 0, 2);
+    CHECK(HIDStateHandleReport(&core, move, sizeof(move)) == OS_EOK);
+    __ExpectCursor(&checked, 300, -300, 0);
+
+    // The limits of the 8 bits, 127 and -127, and a value with bit 6 alone. Only bit 7
+    // is the sign.
+    CHECK(HIDStateHandleReport(&core, highest, sizeof(highest)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 127);
+    CHECK(HIDStateHandleReport(&core, lowest, sizeof(lowest)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, -127);
+    CHECK(HIDStateHandleReport(&core, bitSix, sizeof(bitSix)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 64);
+    CHECK(checked == g_cursors);
+
+    // The first-report line and one wheel line, also after the moves in between.
+    CHECK(__CountLine(OSSYSLOGLEVEL_DEBUG, "HID 46: first wheel event, z -1") == 1);
+    CHECK(__CountLines(OSSYSLOGLEVEL_DEBUG) == 2);
+    HIDStateDestroy(&core);
+}
+
+// Z and the wheel share the z value of the event. The last one that is not 0 counts.
+static void
+__TestWheelAndZ(void)
+{
+    HIDState_t    core;
+    const uint8_t both[]  = { 0, 0, 3, 0xFF };
+    const uint8_t onlyZ[] = { 0, 0, 3, 0 };
+    unsigned int  checked = 0;
+
+    __Reset();
+    HIDStateInitialize(&core, 47, &g_events);
+    CHECK(HIDStateParseDescriptor(&core, g_wheelAndZ, sizeof(g_wheelAndZ)) == OS_EOK);
+    CHECK(HIDStateHandleReport(&core, both, sizeof(both)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, -1);
+    CHECK(HIDStateHandleReport(&core, onlyZ, sizeof(onlyZ)) == OS_EOK);
+    __ExpectCursor(&checked, 0, 0, 3);
+    CHECK(checked == g_cursors);
+    HIDStateDestroy(&core);
+}
+
 static void
 __TestRefusals(void)
 {
@@ -245,7 +427,12 @@ main(void)
     __TestDescription();
     __TestReports();
     __TestShortReportAfterLonger();
+    __TestWheelInOneItem();
+    __TestFirstWheelWithMove();
+    __TestWheelInOwnItem();
+    __TestWheelAndZ();
     __TestRefusals();
-    puts("HID core: description, input types, short and long reports with IDs, events, lines and refusals passed");
+    puts("HID core: description, input types, short and long reports with IDs, events, the wheel, lines and refusals "
+         "passed");
     return 0;
 }

@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-IOMMU = Path("kernel/memory/dma/iommu")
+IOMMU = Path("kernel/memory/dma/iommu/backend")
 MAPPING = IOMMU / "mapping.c"
 
 

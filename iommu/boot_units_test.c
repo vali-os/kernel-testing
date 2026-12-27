@@ -361,7 +361,7 @@ TestStartWhenBeginFails(void)
     g_beginResult = OS_ENOTSUPPORTED;
     DMAIOMMUBootUnitsStart();
     assert(g_beginCalls == 1 && g_threadCalls == 0 && g_finishCalls == 0);
-    assert(g_errors == 1 && strstr(g_lastError, "DMAIOMMUBootUnitsStart: unit start could not begin") != NULL);
+    assert(g_errors == 1 && strstr(g_lastError, "DMAIOMMUBootUnitsStartWorker: unit start could not begin") != NULL);
     assert(g_startCount == 0 && __State(0) == DMAIOMMUBootUnitWaiting);
 }
 
@@ -386,7 +386,7 @@ TestStartWhenThreadFails(void)
     g_finishResult = OS_EUNKNOWN;
     DMAIOMMUBootUnitsStart();
     assert(g_finishCalls == 1 && g_errors == 2);
-    assert(strstr(g_lastError, "DMAIOMMUBootUnitsStart: recording that unit start finished failed") != NULL);
+    assert(strstr(g_lastError, "DMAIOMMUBootUnitsStartWorker: recording that unit start finished failed") != NULL);
 }
 
 // A failed Finish on the start thread is logged. The units are still started

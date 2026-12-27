@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-IOMMU = ROOT / "kernel/memory/dma/iommu"
+IOMMU = ROOT / "kernel/memory/dma/iommu/backend"
 HEADERS = ROOT / "kernel/include/dma/iommu"
 
 

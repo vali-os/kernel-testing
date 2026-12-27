@@ -28,6 +28,8 @@
 #include "dri_screen.h"
 #include "mesa_interface.h"
 #include "pipe/p_screen.h"
+#include "util/format/u_format.h"
+#include "egl_dri2.h"
 
 #include "dri_frontend.h"
 #include "machine.h"
@@ -85,6 +87,8 @@ struct __Screen {
     struct dri_screen                Base;
     struct pipe_screen               Pipe;
     const __DRIimageLoaderExtension* Loader;
+    // Set for the software screen only.
+    const __DRIswrastLoaderExtension* SoftwareLoader;
 };
 
 enum DriFrontendFault g_driFrontendFault;
@@ -195,11 +199,22 @@ driCreateNewScreen3(
     (void)number;
     (void)driverNameIsInferred;
     (void)hasMultibuffer;
-    g_machine.ScreenCreates++;
-    // The V3D driver on Vali opens the graphics service itself.
-    assert(fd == -1 && type == DRI_SCREEN_DRI3);
-    if (g_machine.Graphics != OS_EOK) {
-        return NULL;
+    assert(fd == -1 && (type == DRI_SCREEN_DRI3 || type == DRI_SCREEN_SWRAST));
+    // The real call does not get the name of the driver. EGL keeps it beside the screen, and
+    // tells it to the application (eglGetDisplayDriverName).
+    assert(strcmp(dri2_egl_display(loaderPrivate)->driver_name, type == DRI_SCREEN_SWRAST ? "swrast" : "v3d") == 0);
+    if (type == DRI_SCREEN_SWRAST) {
+        g_machine.SoftwareCreates++;
+        if (g_machine.Software == MachineSoftwareMissing || g_machine.GraphicsFound) {
+            return NULL;
+        }
+    } else {
+        // The V3D driver on Vali opens the graphics service itself.
+        g_machine.ScreenCreates++;
+        g_machine.GraphicsFound |= g_machine.Graphics != OS_ENOENT;
+        if (g_machine.Graphics != OS_EOK) {
+            return NULL;
+        }
     }
 
     screen = calloc(1, sizeof(*screen));
@@ -207,9 +222,16 @@ driCreateNewScreen3(
     for (i = 0; loaderExtensions[i] != NULL; i++) {
         if (strcmp(loaderExtensions[i]->name, __DRI_IMAGE_LOADER) == 0) {
             screen->Loader = (const __DRIimageLoaderExtension*)loaderExtensions[i];
+        } else if (strcmp(loaderExtensions[i]->name, __DRI_SWRAST_LOADER) == 0) {
+            screen->SoftwareLoader = (const __DRIswrastLoaderExtension*)loaderExtensions[i];
         }
     }
-    assert(screen->Loader != NULL && screen->Loader->getBuffers != NULL);
+    if (type == DRI_SCREEN_SWRAST) {
+        assert(screen->SoftwareLoader != NULL && screen->SoftwareLoader->getDrawableInfo != NULL);
+        assert(screen->SoftwareLoader->putImage != NULL && screen->SoftwareLoader->getImage != NULL);
+    } else {
+        assert(screen->SoftwareLoader == NULL && screen->Loader != NULL && screen->Loader->getBuffers != NULL);
+    }
     screen->Pipe.is_format_supported = __IsFormatSupported;
     screen->Base.base.screen = &screen->Pipe;
     screen->Base.loaderPrivate = loaderPrivate;
@@ -402,6 +424,9 @@ driDestroyDrawable(
 {
     g_drawables--;
     g_liveDrawable = 0;
+    if (((const struct __Screen*)drawable->Screen)->SoftwareLoader != NULL && drawable->Back != NULL) {
+        __DropImage(drawable->Back);
+    }
     free(drawable);
 }
 
@@ -413,6 +438,34 @@ dri_invalidate_drawable(
     drawable->Stamp++;
 }
 
+static struct __Image*
+__NewImage(
+    _In_ struct dri_screen* screen,
+    _In_ int                width,
+    _In_ int                height);
+
+/** The buffer of the software driver: one for the drawable, in the size the loader names. */
+static void
+__ValidateSoftware(
+    _In_ struct dri_drawable* drawable)
+{
+    const struct __Screen* screen = (const struct __Screen*)drawable->Screen;
+    int                    x;
+    int                    y;
+    int                    width;
+    int                    height;
+
+    // drisw_allocate_textures would take the buffers of an image loader. For a window those
+    // are images of the display.
+    assert(screen->Loader == NULL);
+    screen->SoftwareLoader->getDrawableInfo(drawable, &x, &y, &width, &height, drawable->LoaderPrivate);
+    if (drawable->Back == NULL) {
+        assert(width > 0 && height > 0);
+        drawable->Back = __NewImage(drawable->Screen, width, height);
+    }
+    assert(drawable->Back->Target.Width == (uint32_t)width && drawable->Back->Target.Height == (uint32_t)height);
+}
+
 /** Asks the loader for the back buffer, as dri_st_framebuffer_validate does. */
 static void
 __Validate(
@@ -422,6 +475,10 @@ __Validate(
     struct __DRIimageList  images;
     uint32_t               stamp = drawable->Stamp;
 
+    if (screen->SoftwareLoader != NULL) {
+        __ValidateSoftware(drawable);
+        return;
+    }
     if (drawable->Stamp == drawable->SeenStamp) {
         return;
     }
@@ -461,6 +518,9 @@ __Send(
         return;
     }
     drawable->Unsent = false;
+    if (((const struct __Screen*)drawable->Screen)->SoftwareLoader != NULL) {
+        return;
+    }
     if (g_machine.Graphics != OS_EOK || __TakeFault(DriFrontendFaultSubmitLost)) {
         // The device layer notes the ID of a job whose answer was lost, also
         // when the service never got the job (rule 14 of v3d_vali_submit.c).
@@ -506,6 +566,83 @@ dri_flush(
         }
         drawable->LastFrame = g_machine.Accepted;
     }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// The swap of the software driver.
+
+/**
+ * The first word of every row of the images that the display uses. A copy into one of
+ * them changes it, as each frame of the tests differs from the ones before.
+ */
+static uint64_t
+__SumOfShown(void)
+{
+    uint64_t sum = 0;
+    uint32_t i;
+    uint32_t word;
+
+    for (i = 0; i < g_machine.Fixture.Backend.StorageCount; i++) {
+        const struct DisplayTestStorage* storage = &g_machine.Fixture.Backend.Storages[i];
+        const uint32_t*                  pixels;
+
+        if (storage->State != DisplayTestStorageLive || !MachineIsShown(storage)) {
+            continue;
+        }
+        pixels = MachinePixels(storage);
+        for (word = 0; pixels != NULL && word < storage->Size / 4U; word += 256U) {
+            sum = sum * 31U + pixels[word];
+        }
+    }
+    return sum;
+}
+
+void
+driSwapBuffers(
+    struct dri_drawable* drawable)
+{
+    const struct __Screen* screen = (const struct __Screen*)drawable->Screen;
+    uint64_t               before;
+    uint32_t               width;
+    uint32_t               height;
+    uint32_t*              rows;
+    uint32_t               y;
+
+    MachineTrace(MachineTraceSoftwareSwap);
+    assert(screen->SoftwareLoader != NULL);
+    if (g_current == NULL || drawable->Back == NULL || __TakeFault(DriFrontendFaultNoFrame)) {
+        return;
+    }
+    drawable->Unsent = false;
+
+    // The memory holds exactly what the call names. A read past it is an error of ASan.
+    width = (uint32_t)((int32_t)drawable->Back->Target.Width + g_machine.RowPixels);
+    height = (uint32_t)((int32_t)drawable->Back->Target.Height + g_machine.Rows);
+    rows = malloc((size_t)width * height * 4U);
+    assert(rows != NULL);
+    memset(rows, 0xEE, (size_t)width * height * 4U);
+    for (y = 0; y < height && y < drawable->Back->Target.Height; y++) {
+        memcpy(rows + (size_t)y * width, drawable->Back->Target.Pixels + (size_t)y * drawable->Back->Target.Width,
+               (width < drawable->Back->Target.Width ? width : drawable->Back->Target.Width) * 4U);
+    }
+    before = __SumOfShown();
+    screen->SoftwareLoader->putImage(drawable, __DRI_SWRAST_IMAGE_OP_SWAP, 0, 0, (int)width, (int)height, (char*)rows,
+                                     drawable->LoaderPrivate);
+    if (__SumOfShown() != before) {
+        g_machine.WrongDraws++;
+    }
+    free(rows);
+}
+
+const __DRIswrastLoaderExtension*
+DriFrontendSoftwareLoader(
+    _Out_ struct dri_drawable** drawableOut,
+    _Out_ void**                privateOut)
+{
+    assert(g_current != NULL && g_current->Draw != NULL);
+    *drawableOut = g_current->Draw;
+    *privateOut = g_current->Draw->LoaderPrivate;
+    return ((const struct __Screen*)g_current->Draw->Screen)->SoftwareLoader;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -664,6 +801,20 @@ dri_fence_get_caps(
     (void)screen;
     // The V3D driver offers no native fences on Vali.
     return 0;
+}
+
+/** The surfaceless platform only asks whether a color has 16 bits. No format here does. */
+const struct util_format_description*
+util_format_description(
+    enum pipe_format format)
+{
+    static const struct util_format_description eightBits = {
+        .nr_channels = 1,
+        .channel = { { .type = UTIL_FORMAT_TYPE_UNSIGNED, .normalized = 1, .size = 8 } }
+    };
+
+    (void)format;
+    return &eightBits;
 }
 
 void

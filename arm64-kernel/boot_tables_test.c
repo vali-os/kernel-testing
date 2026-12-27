@@ -9,8 +9,11 @@
 // used for translation, so the high physical addresses in the map are never
 // touched. It also checks the mask that __AllocateTable passes to the
 // physical allocator after boot, and the layout MmuGetMemoryConfiguration
-// reports. The last part maps, commits and protects pages of a process and
-// checks which frames get a code sync, and when. memory.c holds AArch64 system
+// reports. The next part maps, commits and protects pages of a process and
+// checks which frames get a code sync, and when. The last part checks that a
+// range of pages is mapped under one hold of the page table lock, with one
+// invalidation of cached translations, and that a reservation does the same for
+// each page table's worth of pages. memory.c holds AArch64 system
 // instructions, so this is a freestanding AArch64 program run under
 // qemu-aarch64, without a C library.
 #ifndef MEMORY_SOURCE
@@ -141,10 +144,11 @@ Arm64SelectedDevicePool(void)
 
 // Arm64GetRangeContent reads the system space page tables through the
 // machine structure, under the page table lock. This program runs on one CPU,
-// so the lock only records that it is held. Taking it twice would hang a real
-// CPU. Logging is dropped.
+// so the lock only records that it is held, and how often it was taken. Taking
+// it twice would hang a real CPU. Logging is dropped.
 static SystemMachine_t g_machine;
 static unsigned int    g_tableLockHeld;
+static unsigned int    g_tableLockCount;
 
 SystemMachine_t*
 GetMachine(void)
@@ -158,6 +162,7 @@ SpinlockAcquireIrq(
 {
     CHECK(spinlock == &g_tableLock && !g_tableLockHeld);
     g_tableLockHeld = 1;
+    g_tableLockCount++;
 }
 
 void
@@ -915,8 +920,8 @@ __TestSyncOfRange(void)
 
 // memory.c invalidates cached translations after each table change, with an
 // instruction that is not allowed in user mode. There are no translations to
-// invalidate in this program, so the fault handler steps over that one
-// instruction. Every other illegal instruction fails the test.
+// invalidate in this program, so the fault handler counts that one instruction
+// and steps over it. Every other illegal instruction fails the test.
 #define SYSCALL_SIGACTION   134
 #define SIGNAL_ILLEGAL      4
 #define SIGNAL_WITH_CONTEXT 4UL
@@ -930,6 +935,9 @@ struct SignalAction {
     unsigned long Mask;
 };
 
+// Invalidations that ran while the page table lock was held.
+static unsigned int g_lockedInvalidations;
+
 static void
 __HandleIllegalInstruction(
     _In_ int   signal,
@@ -942,6 +950,240 @@ __HandleIllegalInstruction(
     CHECK(signal == SIGNAL_ILLEGAL);
     CHECK(*(const uint32_t*)*pc == INSTRUCTION_TLBI);
     *pc += ARM64_INSTRUCTION_SIZE;
+    g_lockedInvalidations += g_tableLockHeld;
+}
+
+// A range of 256 pages, half of it on each side of a page table boundary. The
+// table after the second one does not exist until a test needs it.
+#define TEST_RANGE_COUNT  256
+#define TEST_RANGE_HALF   (TEST_RANGE_COUNT / 2)
+#define TEST_TABLE_LENGTH (ARM64_TABLE_ENTRIES * ARM64_PAGE_SIZE)
+#define TEST_RANGE        (TEST_CODE + TEST_TABLE_LENGTH - TEST_RANGE_HALF * ARM64_PAGE_SIZE)
+#define TEST_NO_TABLE     (TEST_CODE + 2 * TEST_TABLE_LENGTH)
+
+// The longest range that fits in the two tables.
+#define TEST_LONGEST_RANGE (2 * (int)ARM64_TABLE_ENTRIES)
+
+// The entry of a read-only data page of a process that is only reserved.
+#define TEST_RESERVED_FLAGS (MAPPING_USERSPACE | MAPPING_READONLY)
+#define TEST_RESERVED_ENTRY (PAGE_ACCESS | PAGE_INNER_SHAREABLE | PAGE_RESERVED | \
+                             PAGE_USER | PAGE_PXN | PAGE_UXN | PAGE_READONLY)
+
+// Reads one entry of the process. A page without a table has no entry.
+static uint64_t
+__ProcessEntry(
+    _In_ uintptr_t address)
+{
+    unsigned int level;
+    uint64_t*    entry = __WalkTable(
+        g_process.PlatformData.TablePhysical,
+        address,
+        ARM64_TABLE_PAGE_LEVEL,
+        0,
+        &level
+    );
+    return entry ? *entry : 0;
+}
+
+static void
+__BeginTableCounts(void)
+{
+    g_tableLockCount = 0;
+    g_lockedInvalidations = 0;
+}
+
+// Expects a number of holds of the lock, with one invalidation in each.
+static void
+__ExpectTableUpdates(
+    _In_ unsigned int count)
+{
+    CHECK(g_tableLockCount == count && g_lockedInvalidations == count && !g_tableLockHeld);
+}
+
+// Clears pages that have no frame, or whose frames are not of interest.
+static void
+__ClearRange(
+    _In_ uintptr_t address,
+    _In_ int       count)
+{
+    static paddr_t frames[TEST_LONGEST_RANGE];
+    int            freed;
+    int            cleared;
+
+    CHECK(ArchMmuClearVirtualPages(&g_process, address, count, frames, &freed, &cleared) == OS_EOK);
+    CHECK(cleared == count);
+}
+
+static void
+__TestReservedRange(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B };
+    const uintptr_t      boundary = TEST_RANGE + TEST_RANGE_HALF * ARM64_PAGE_SIZE;
+    int                  reserved = -1;
+    int                  committed = -1;
+
+    // MAPPING_COMMIT does not turn a reservation into mappings of page zero.
+    __BeginSyncs(0);
+    __BeginTableCounts();
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_RANGE, TEST_RANGE_COUNT,
+                                     TEST_RESERVED_FLAGS | MAPPING_COMMIT, &reserved) == OS_EOK);
+    __ExpectTableUpdates(1);
+    __ExpectNoSync();
+    CHECK(reserved == TEST_RANGE_COUNT);
+    for (int i = 0; i < TEST_RANGE_COUNT; i++) {
+        CHECK(__ProcessEntry(TEST_RANGE + (uintptr_t)i * ARM64_PAGE_SIZE) == TEST_RESERVED_ENTRY);
+    }
+    CHECK(!__ProcessEntry(TEST_RANGE - ARM64_PAGE_SIZE));
+    CHECK(!__ProcessEntry(TEST_RANGE + TEST_RANGE_COUNT * ARM64_PAGE_SIZE));
+
+    // The pages on both sides of the boundary get their frames later.
+    CHECK(ArchMmuCommitVirtualPage(&g_process, boundary - ARM64_PAGE_SIZE, frames, 2, &committed) == OS_EOK);
+    CHECK(committed == 2);
+    CHECK(__ProcessEntry(boundary - ARM64_PAGE_SIZE) ==
+          ((TEST_RESERVED_ENTRY & ~PAGE_RESERVED) | TABLE_NEXT | TEST_FRAME_A));
+    CHECK(__ProcessEntry(boundary) == ((TEST_RESERVED_ENTRY & ~PAGE_RESERVED) | TABLE_NEXT | TEST_FRAME_B));
+    __ClearRange(TEST_RANGE, TEST_RANGE_COUNT);
+
+    // An empty call changes nothing.
+    reserved = -1;
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_RANGE, 0, TEST_RESERVED_FLAGS, &reserved) == OS_EOK);
+    CHECK(reserved == 0 && !__ProcessEntry(TEST_RANGE));
+}
+
+// A long reservation releases the lock after each table's worth of pages, as
+// interrupts are masked while it is held.
+static void
+__TestReservationBatches(void)
+{
+    static const struct {
+        int          Count;
+        unsigned int Batches;
+    } ranges[] = { { 256, 1 }, { 512, 1 }, { 513, 2 }, { 1024, 2 } };
+    static const paddr_t frame = TEST_FRAME_A;
+    const uintptr_t      occupied = TEST_CODE + 600 * ARM64_PAGE_SIZE;
+    uint64_t             before;
+    int                  reserved;
+
+    for (unsigned int i = 0; i < sizeof(ranges) / sizeof(ranges[0]); i++) {
+        reserved = -1;
+        __BeginTableCounts();
+        CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, ranges[i].Count,
+                                         TEST_RESERVED_FLAGS | MAPPING_COMMIT, &reserved) == OS_EOK);
+        __ExpectTableUpdates(ranges[i].Batches);
+        CHECK(reserved == ranges[i].Count);
+        for (int j = 0; j < TEST_LONGEST_RANGE; j++) {
+            CHECK(__ProcessEntry(TEST_CODE + (uintptr_t)j * ARM64_PAGE_SIZE) ==
+                  (j < ranges[i].Count ? TEST_RESERVED_ENTRY : 0));
+        }
+        __ClearRange(TEST_CODE, ranges[i].Count);
+    }
+
+    // The second batch fails. The first one stays, and so do the pages before
+    // the occupied slot.
+    __SetPages(occupied, &frame, 1, MAPPING_USERSPACE | MAPPING_COMMIT);
+    before = __ProcessEntry(occupied);
+    reserved = -1;
+    __BeginTableCounts();
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, TEST_LONGEST_RANGE,
+                                     TEST_RESERVED_FLAGS, &reserved) == OS_EEXISTS);
+    __ExpectTableUpdates(2);
+    CHECK(reserved == 600 && __ProcessEntry(occupied) == before);
+    for (int i = 0; i < 600; i++) {
+        CHECK(__ProcessEntry(TEST_CODE + (uintptr_t)i * ARM64_PAGE_SIZE) == TEST_RESERVED_ENTRY);
+    }
+    CHECK(!__ProcessEntry(occupied + ARM64_PAGE_SIZE));
+    __ClearRange(TEST_CODE, 601);
+
+    // The first batch fails, and the second one is never tried.
+    __SetPages(TEST_CODE, &frame, 1, MAPPING_USERSPACE | MAPPING_COMMIT);
+    reserved = -1;
+    __BeginTableCounts();
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, TEST_LONGEST_RANGE,
+                                     TEST_RESERVED_FLAGS, &reserved) == OS_EEXISTS);
+    __ExpectTableUpdates(1);
+    CHECK(reserved == 0 && !__ProcessEntry(TEST_CODE + TEST_TABLE_LENGTH));
+    __ClearRange(TEST_CODE, 1);
+}
+
+// A reservation that fails part of the way keeps its first pages and reports
+// how many there are.
+static void
+__TestReservationErrors(void)
+{
+    static const paddr_t frame = TEST_FRAME_A;
+    const uintptr_t      occupied = TEST_RANGE + 100 * ARM64_PAGE_SIZE;
+    uint64_t             before;
+    int                  reserved = -1;
+
+    __SetPages(occupied, &frame, 1, MAPPING_USERSPACE | MAPPING_COMMIT);
+    before = __ProcessEntry(occupied);
+    __BeginTableCounts();
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_RANGE, TEST_RANGE_COUNT,
+                                     TEST_RESERVED_FLAGS, &reserved) == OS_EEXISTS);
+    __ExpectTableUpdates(1);
+    CHECK(reserved == 100 && __ProcessEntry(occupied) == before);
+    for (int i = 0; i < 100; i++) {
+        CHECK(__ProcessEntry(TEST_RANGE + (uintptr_t)i * ARM64_PAGE_SIZE) == TEST_RESERVED_ENTRY);
+    }
+    CHECK(!__ProcessEntry(occupied + ARM64_PAGE_SIZE));
+
+    // Another reservation occupies its slot as well.
+    reserved = -1;
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_RANGE, 1, TEST_RESERVED_FLAGS, &reserved) == OS_EEXISTS);
+    CHECK(reserved == 0);
+    __ClearRange(TEST_RANGE, 101);
+
+    // RAM of the identity map is mapped by an earlier block.
+    reserved = -1;
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_USER_PHYSICAL, 1, TEST_RESERVED_FLAGS,
+                                     &reserved) == OS_EEXISTS);
+    CHECK(reserved == 0);
+
+    // The table for the last four pages cannot be allocated.
+    reserved = -1;
+    g_failAllocation = g_allocatedCount + 1;
+    __BeginTableCounts();
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_NO_TABLE - 4 * ARM64_PAGE_SIZE, 8,
+                                     TEST_RESERVED_FLAGS, &reserved) == OS_EOOM);
+    __ExpectTableUpdates(1);
+    g_failAllocation = 0;
+    CHECK(reserved == 4 && __ProcessEntry(TEST_NO_TABLE - ARM64_PAGE_SIZE) == TEST_RESERVED_ENTRY);
+    __ClearRange(TEST_NO_TABLE - 4 * ARM64_PAGE_SIZE, 4);
+}
+
+// ArchMmuSetVirtualPages writes its entries through the same function.
+static void
+__TestMappedRange(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+    const uintptr_t      address = TEST_RANGE + (TEST_RANGE_HALF - 1) * ARM64_PAGE_SIZE;
+    int                  updated = -1;
+
+    // The code sync looks up the kernel mapping of each frame, which takes the
+    // lock too. So the lock is counted for pages without a code sync.
+    __BeginSyncs(address);
+    __BeginTableCounts();
+    __SetPages(address, frames, 3, TEST_USER_CODE);
+    __ExpectSyncedFrames(frames, 3);
+    CHECK(g_lockedInvalidations == 1);
+    for (unsigned int i = 0; i < 3; i++) {
+        CHECK((__ProcessEntry(address + i * ARM64_PAGE_SIZE) & (TABLE_ADDRESS | TABLE_NEXT)) ==
+              (frames[i] | TABLE_NEXT));
+    }
+
+    // The slot after a free one is taken.
+    __ClearPages(address, 1);
+    __BeginTableCounts();
+    CHECK(ArchMmuSetVirtualPages(&g_process, address, frames, 2, MAPPING_USERSPACE | MAPPING_COMMIT,
+                                 &updated) == OS_EEXISTS);
+    __ExpectTableUpdates(1);
+    CHECK(updated == 1);
+    __ClearPages(address, 3);
+
+    __BeginTableCounts();
+    __SetPages(address, frames, 3, MAPPING_USERSPACE | MAPPING_COMMIT);
+    __ExpectTableUpdates(1);
+    __ClearPages(address, 3);
 }
 
 static void
@@ -1024,6 +1266,11 @@ _start(void)
     __WriteText("ARM64 root slots of a new address space: PASS\n");
     __TestCodeSyncs();
     __WriteText("ARM64 code sync of executable user pages: PASS\n");
+    __TestReservedRange();
+    __TestReservationBatches();
+    __TestReservationErrors();
+    __TestMappedRange();
+    __WriteText("ARM64 page ranges updated under bounded lock holds: PASS\n");
     __Syscall(SYSCALL_EXIT, 0, 0, 0);
     __builtin_unreachable();
 }

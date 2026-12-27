@@ -90,7 +90,7 @@ static void __Error(const char* format, ...)
 #define ERROR(...) __Error(__VA_ARGS__)
 #define WARNING(...) ((void)0)
 #ifndef DMA_IOVA_SOURCE
-#define DMA_IOVA_SOURCE "../kernel/memory/dma/iova.c"
+#define DMA_IOVA_SOURCE "../kernel/memory/dma/space/iova.c"
 #endif
 #include DMA_IOVA_SOURCE
 

@@ -2,7 +2,8 @@
 // handler must signal once per packet, after the last byte of the packet is
 // stored. The event handler must report every complete packet in the ring and
 // leave a partial packet for the next event. The packet boundary must stay in
-// place when the indices pass the end of the ring.
+// place when the indices pass the end of the ring. The moves and the wheel must
+// have the same signs as those of a USB mouse.
 #ifndef PS2_MOUSE_SOURCE
 #define PS2_MOUSE_SOURCE "../modules/input/ps2/devices/mouse.c"
 #endif
@@ -35,6 +36,8 @@ static unsigned int             g_writeIndexAtSignal;
 static struct __CursorEvent     g_cursorEvents[MAX_CURSOR_EVENTS];
 static unsigned int             g_cursorEventCount;
 static unsigned int             g_buttonEventCount;
+static uint8_t                  g_buttonKey;
+static uint16_t                 g_buttonModifiers;
 
 static size_t
 __ReadIoSpace(
@@ -88,8 +91,8 @@ ctt_input_event_button_event_all(
 {
     (void)server;
     (void)deviceId;
-    (void)keyCode;
-    (void)modifiers;
+    g_buttonKey = keyCode;
+    g_buttonModifiers = modifiers;
     g_buttonEventCount++;
     return 0;
 }
@@ -186,7 +189,7 @@ __TestSignalAfterLastByte(void)
     CHECK(g_signals == 1 && g_writeIndexAtSignal == 3);
     PS2MouseInterrupt(&g_port);
     CHECK(g_cursorEventCount == 1);
-    CHECK(g_cursorEvents[0].X == 5 && g_cursorEvents[0].Y == 6);
+    CHECK(g_cursorEvents[0].X == 5 && g_cursorEvents[0].Y == -6);
     CHECK(g_port.ResponseReadIndex == 3);
 
     // A 4-byte packet with the wheel byte signals once, after the fourth byte.
@@ -199,7 +202,7 @@ __TestSignalAfterLastByte(void)
     CHECK(g_signals == 1 && g_writeIndexAtSignal == 4);
     PS2MouseInterrupt(&g_port);
     CHECK(g_cursorEventCount == 1);
-    CHECK(g_cursorEvents[0].X == 1 && g_cursorEvents[0].Y == 2 && g_cursorEvents[0].Z == -1);
+    CHECK(g_cursorEvents[0].X == 1 && g_cursorEvents[0].Y == -2 && g_cursorEvents[0].Z == 1);
     CHECK(g_port.ResponseReadIndex == 4);
     puts("signal: 3-byte and 4-byte packets signal after their last byte");
 }
@@ -259,12 +262,110 @@ __TestRingWrap(void)
             PS2MouseInterrupt(&g_port);
             CHECK(g_cursorEventCount == packet + 1);
             CHECK(g_cursorEvents[packet].X == (int16_t)(packet + 1));
-            CHECK(g_cursorEvents[packet].Y == 0x7F && g_cursorEvents[packet].Z == 0);
+            CHECK(g_cursorEvents[packet].Y == -0x7F && g_cursorEvents[packet].Z == 0);
         }
         CHECK(g_port.ResponseReadIndex == packetCount * packetBytes);
         CHECK(g_buttonEventCount == 0);
     }
     puts("ring: packet boundaries stay in place past the end of the ring");
+}
+
+// Delivers one packet and checks the cursor event it gives. All three values
+// 0 stand for no event.
+static void
+__ExpectMove(
+    _In_ uint8_t mode,
+    _In_ uint8_t flags,
+    _In_ uint8_t x,
+    _In_ uint8_t y,
+    _In_ uint8_t fourth,
+    _In_ int     expectedX,
+    _In_ int     expectedY,
+    _In_ int     expectedZ)
+{
+    int                  expected = expectedX != 0 || expectedY != 0 || expectedZ != 0;
+    struct __CursorEvent event = { 0 };
+
+    g_cursorEventCount = 0;
+    __Interrupt(flags);
+    __Interrupt(x);
+    __Interrupt(y);
+    if (mode != 0) {
+        __Interrupt(fourth);
+    }
+    PS2MouseInterrupt(&g_port);
+    if (g_cursorEventCount == 1) {
+        event = g_cursorEvents[0];
+    }
+    if ((int)g_cursorEventCount != expected ||
+        event.X != expectedX || event.Y != expectedY || event.Z != expectedZ) {
+        printf("line %d: mode %u, packet %02x %02x %02x %02x: %u events, x %d, y %d, z %d, "
+               "expected x %d, y %d, z %d\n", __LINE__, mode, flags, x, y, fourth, g_cursorEventCount,
+               event.X, event.Y, event.Z, expectedX, expectedY, expectedZ);
+        exit(1);
+    }
+}
+
+// Byte 0 of a packet without buttons: bit 3 is always set, bit 4 is the sign of x
+// and bit 5 the sign of y.
+#define PACKET     0x08
+#define PACKET_XS  0x18
+#define PACKET_YS  0x28
+#define PACKET_XYS 0x38
+
+static void
+__TestMoveSigns(void)
+{
+    uint8_t mode;
+
+    // A move up is negative and a move to the right is positive, in every mode. Only
+    // the sign bit tells whether 0xFB is 251 or -5.
+    for (mode = 0; mode < 3; mode++) {
+        __Reset(mode);
+        __ExpectMove(mode, PACKET, 0, 5, 0, 0, -5, 0);
+        __ExpectMove(mode, PACKET_YS, 0, 0xFB, 0, 0, 5, 0);
+        __ExpectMove(mode, PACKET, 0, 0xFB, 0, 0, -251, 0);
+        __ExpectMove(mode, PACKET_YS, 0, 5, 0, 0, 251, 0);
+        __ExpectMove(mode, PACKET, 7, 0, 0, 7, 0, 0);
+        __ExpectMove(mode, PACKET_XS, 0xF9, 0, 0, -7, 0, 0);
+        __ExpectMove(mode, PACKET_XYS, 0xF9, 0xFB, 0, -7, 5, 0);
+        __ExpectMove(mode, PACKET, 0, 0, 0, 0, 0, 0);
+        CHECK(g_buttonEventCount == 0);
+    }
+    puts("moves: up is negative and right is positive in every mode");
+}
+
+static void
+__TestWheelSigns(void)
+{
+    // The wheel in 8 bits: a step away from the user, a step towards the user, the
+    // limits, and the wheel together with a move up and to the right.
+    __Reset(1);
+    __ExpectMove(1, PACKET, 0, 0, 0xFF, 0, 0, 1);
+    __ExpectMove(1, PACKET, 0, 0, 0x01, 0, 0, -1);
+    __ExpectMove(1, PACKET, 0, 0, 0x7F, 0, 0, -127);
+    __ExpectMove(1, PACKET, 0, 0, 0x80, 0, 0, 128);
+    __ExpectMove(1, PACKET, 3, 2, 0xFE, 3, -2, 2);
+    CHECK(g_buttonEventCount == 0);
+
+    // The wheel in 4 bits, with the same steps and its own limits.
+    __Reset(2);
+    __ExpectMove(2, PACKET, 0, 0, 0x0F, 0, 0, 1);
+    __ExpectMove(2, PACKET, 0, 0, 0x01, 0, 0, -1);
+    __ExpectMove(2, PACKET, 0, 0, 0x07, 0, 0, -7);
+    __ExpectMove(2, PACKET, 0, 0, 0x08, 0, 0, 8);
+    __ExpectMove(2, PACKET, 3, 2, 0x0E, 3, -2, 2);
+    CHECK(g_buttonEventCount == 0);
+
+    // The extra buttons are bits 4 and 5 of the same byte. They do not change the
+    // wheel, and the wheel does not change them.
+    __ExpectMove(2, PACKET, 0, 0, 0x1F, 0, 0, 1);
+    CHECK(g_buttonEventCount == 1 && g_buttonKey == VK_XBUTTON0 && g_buttonModifiers == 0);
+    __ExpectMove(2, PACKET, 0, 0, 0x31, 0, 0, -1);
+    CHECK(g_buttonEventCount == 2 && g_buttonKey == VK_XBUTTON1 && g_buttonModifiers == 0);
+    __ExpectMove(2, PACKET, 0, 0, 0x20, 0, 0, 0);
+    CHECK(g_buttonEventCount == 3 && g_buttonKey == VK_XBUTTON0 && g_buttonModifiers == VK_MODIFIER_RELEASED);
+    puts("wheel: away from the user is positive in 8 and in 4 bits");
 }
 
 int
@@ -273,5 +374,7 @@ main(void)
     __TestSignalAfterLastByte();
     __TestDrain();
     __TestRingWrap();
+    __TestMoveSigns();
+    __TestWheelSigns();
     return 0;
 }

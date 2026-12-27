@@ -51,10 +51,10 @@ static OSTimestamp_t                  g_future = {.Seconds = 1000};
 static MemorySpace_t                  g_space = {.GroupGlobalHandleID = 11};
 static MSContextSecurity_t            g_security = {.GlobalHandleID = 11, .Capabilities = 7};
 
-// A thread that sleeps in the kernel is an element in the queue of the futex.
-static element_t g_thread;
-static int       g_blockedThreads;
-static int       g_wokenThreads;
+// The one thread of this test, and how often it slept in the kernel and was woken.
+static int g_thread;
+static int g_blockedThreads;
+static int g_wokenThreads;
 
 // Runs once, right before the next lock is taken.
 static void (*g_lockHook)(void);
@@ -71,7 +71,8 @@ oserr_t       SchedulerGetTimeoutReason(void) { return OS_EOK; }
 MemorySpace_t* GetCurrentMemorySpace(void) { return &g_space; }
 MSContextSecurity_t* MemorySpaceGetSecurityContext(void) { return &g_security; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }
-SchedulerObject_t* ThreadSchedulerHandle(Thread_t* thread) { (void)thread; return (SchedulerObject_t*)1; }
+SchedulerObject_t* ThreadSchedulerHandle(Thread_t* thread) { (void)thread; return (SchedulerObject_t*)&g_thread; }
+uuid_t        ThreadCurrentHandle(void) { return 1; }
 
 void
 SpinlockAcquireIrq(
@@ -132,17 +133,24 @@ SchedulerBlock(
     _In_ OSTimestamp_t* deadline)
 {
     (void)deadline;
+    assert(queue == NULL && "the futex keeps its own queue");
     g_blockedThreads++;
-    ELEMENT_INIT(&g_thread, 0, &g_thread);
-    list_append(queue, &g_thread);
     return OS_EOK;
 }
 
-oserr_t
-SchedulerQueueObject(
+enum SchedulerReadyResult
+SchedulerMakeReady(
     _In_ SchedulerObject_t* object)
 {
-    assert((element_t*)object == &g_thread);
+    assert(object == (SchedulerObject_t*)&g_thread);
+    return SchedulerReadyResult_SEND_NEEDED;
+}
+
+oserr_t
+SchedulerSendReadyObject(
+    _In_ SchedulerObject_t* object)
+{
+    assert(object == (SchedulerObject_t*)&g_thread);
     g_wokenThreads++;
     return OS_EOK;
 }

@@ -56,6 +56,7 @@ struct __Job {
     uint64_t        WakeAt;
     int             TimedOut;
     int             HeldLocks;
+    int             Cancelled;
 };
 
 static struct {
@@ -116,10 +117,12 @@ __JobMain(
     }
     pthread_mutex_unlock(&g_jobs.Mutex);
 
-    job->Entry(job->Argument, NULL);
+    // The job itself is its cancellation token.
+    job->Entry(job->Argument, job);
     CHECK(job->HeldLocks == 0);
 
     pthread_mutex_lock(&g_jobs.Mutex);
+    JobsWake(job);
     job->State     = __JOB_ENDED;
     g_jobs.Running = NULL;
     pthread_cond_signal(&g_jobs.TestTurn);
@@ -212,6 +215,14 @@ JobsRun(
 }
 
 void
+JobsSpend(
+    _In_ uint64_t microseconds)
+{
+    CHECK(g_jobs.Running != NULL);
+    g_jobs.Now += microseconds;
+}
+
+void
 JobsCancel(void)
 {
     g_jobs.Cancelled = 1;
@@ -272,6 +283,12 @@ JobsNow(void)
     return g_jobs.Now / 1000U;
 }
 
+uint64_t
+JobsNowUs(void)
+{
+    return g_jobs.Now;
+}
+
 int
 JobsHeldLocks(void)
 {
@@ -325,8 +342,47 @@ bool
 usched_is_cancelled(
     _In_ const void* cancellationToken)
 {
-    (void)cancellationToken;
-    return g_jobs.Cancelled != 0;
+    const struct __Job* job = cancellationToken;
+
+    return g_jobs.Cancelled != 0 || (job != NULL && job->Cancelled);
+}
+
+static struct __Job*
+__FindJob(
+    _In_ uuid_t id)
+{
+    CHECK(id != UUID_INVALID && id <= (uuid_t)g_jobs.Count);
+    return &g_jobs.Jobs[id - 1U];
+}
+
+int
+usched_job_cancel(
+    _In_ uuid_t jobID)
+{
+    struct __Job* job = __FindJob(jobID);
+
+    if (job->State == __JOB_ENDED) {
+        errno = ENOENT;
+        return -1;
+    }
+    job->Cancelled = 1;
+    return 0;
+}
+
+int
+usched_job_join(
+    _In_  uuid_t jobID,
+    _Out_ int*   exitCode)
+{
+    struct __Job* job = __FindJob(jobID);
+
+    // The job that is waited for can need a lock of the caller to end.
+    CHECK(JobsHeldLocks() == 0 && job != g_jobs.Running);
+    while (job->State != __JOB_ENDED) {
+        JobsWait(job);
+    }
+    *exitCode = 0;
+    return 0;
 }
 
 int
@@ -392,6 +448,26 @@ usched_cnd_init(
 }
 
 void
+usched_cnd_wait(
+    _In_ struct usched_cnd* condition,
+    _In_ struct usched_mtx* mutex)
+{
+    // Another lock would stay held for the whole wait.
+    CHECK(JobsHeldLocks() == 1);
+    usched_mtx_unlock(mutex);
+    JobsWait(condition);
+    usched_mtx_lock(mutex);
+}
+
+void
+usched_cnd_notify_one(
+    _In_ struct usched_cnd* condition)
+{
+    // More than one waiter would need an order, which no test has had a use for.
+    JobsWake(condition);
+}
+
+void
 usched_cnd_notify_all(
     _In_ struct usched_cnd* condition)
 {
@@ -404,7 +480,8 @@ usched_cnd_timedwait(
     _In_ struct usched_mtx*     mutex,
     _In_ const struct timespec* until)
 {
-    uint64_t wakeAt = (uint64_t)until->tv_sec * 1000000U + (uint64_t)until->tv_nsec / 1000U;
+    // A wait does not end before its time, so a part of a microsecond counts as a whole.
+    uint64_t wakeAt = (uint64_t)until->tv_sec * 1000000U + ((uint64_t)until->tv_nsec + 999U) / 1000U;
     bool     woken;
 
     // Another lock would stay held for the whole wait.

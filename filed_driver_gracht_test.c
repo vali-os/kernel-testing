@@ -38,11 +38,16 @@
 #endif
 #include "thread_api.h"
 static int __TestWait(cnd_t* condition, mtx_t* mutex);
+static int __TestLock(mtx_t* mutex);
 #undef cnd_wait
 #define cnd_wait __TestWait
+#undef mtx_lock
+#define mtx_lock __TestLock
 #include GRACHT_CLIENT_SOURCE
 #undef cnd_wait
 #define cnd_wait pthread_cond_wait
+#undef mtx_lock
+#define mtx_lock pthread_mutex_lock
 
 #include <ddk/utils.h>
 #include <vfs/interface.h>
@@ -64,6 +69,7 @@ static enum __AnswerTime  g_answerTime;
 static uint32_t           g_lastMessageId;
 static int                g_sends;
 static int                g_waits;
+static int                g_streamLocks;
 static int                g_errors;
 static int                g_abandonErrors;
 
@@ -163,6 +169,56 @@ __TestWait(
     return 0;
 }
 
+// Counts how often the client takes the lock of its stream pools.
+static int
+__TestLock(
+    _In_ mtx_t* mutex)
+{
+    if (g_client != NULL && mutex == &g_client->stream_pools_lock) {
+        g_streamLocks++;
+    }
+    return pthread_mutex_lock(mutex);
+}
+
+// The generated code returns the buffer of each answer. Only one from a stream pool
+// takes the lock of these pools. The pools give the buffer they got last first.
+static void
+__TestReturnAnswers(void)
+{
+    struct gracht_buffer buffer = { 0 };
+    uint32_t             size;
+    char                 foreign;
+
+    g_streamLocks = 0;
+    buffer.data   = gracht_buffer_pool_acquire(g_client->recv_pool);
+    CHECK(buffer.data != NULL);
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+    CHECK(g_streamLocks == 0);
+    CHECK(gracht_buffer_pool_acquire(g_client->recv_pool) == buffer.data);
+    CHECK(gracht_buffer_pool_release(g_client->recv_pool, buffer.data) == 1);
+
+    buffer.data = __acquire_stream_recv_buffer(g_client, 0, &size);
+    CHECK(buffer.data != NULL);
+    g_streamLocks = 0;
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+    CHECK(g_streamLocks == 1);
+    CHECK(__acquire_stream_recv_buffer(g_client, 0, &size) == buffer.data);
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+
+    // An answer of no pool changes nothing. An empty answer is fine, and none is refused.
+    buffer.data = &foreign;
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+    buffer.data = gracht_buffer_pool_acquire(g_client->recv_pool);
+    CHECK(buffer.data != NULL && buffer.data != &foreign);
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+    g_streamLocks = 0;
+    buffer.data   = NULL;
+    CHECK(gracht_client_status_finalize(g_client, &buffer) == 0);
+    CHECK(g_streamLocks == 0);
+    errno = 0;
+    CHECK(gracht_client_status_finalize(g_client, NULL) == -1 && errno == EINVAL);
+}
+
 static void
 __CreateClient(void)
 {
@@ -235,6 +291,7 @@ main(void)
                g_answerTimeNames[answerTime], count, g_client->messages.element_count);
     }
 
+    __TestReturnAnswers();
     gracht_client_shutdown(g_client);
     printf("filed driver requests through gracht passed\n");
     return 0;

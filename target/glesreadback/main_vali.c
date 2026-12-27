@@ -38,11 +38,9 @@
 
 #include "glesreadback.h"
 
-// The stack of the job that runs the test. A job gets 16 KiB by default
-// (usched_job_parameters_init in librt/libos/uthreads/job.c), and a stack
-// that overflows writes into the heap below it: a job's stack is plain heap
-// memory without a guard page. Mesa's shader compiler is written for the
-// 8 MiB a Linux program's main thread gets, so the test job gets the same.
+// The stack of the job that runs the test. Mesa's shader compiler is written
+// for the 8 MiB a Linux program's main thread gets, which is larger than the
+// default job stack (USCHED_DEFAULT_STACK_SIZE).
 #define __TEST_STACK_BYTES (8U * 1024U * 1024U)
 
 void

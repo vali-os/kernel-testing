@@ -198,18 +198,24 @@ def eisa_id(text):
 
 # Resource descriptors (ACPI 6.5, section 6.4).
 
-def word_bus_numbers(first, last):
+def word_bus_numbers(first, last, length=None):
     """A Word Address Space descriptor for a bus number range, produced by the
-    bridge (WordBusNumber)."""
+    bridge (WordBusNumber). length replaces the right length, as faulty
+    firmware does."""
     flags = 0x0c  # MinFixed, MaxFixed, positive decode, producer
-    return b'\x88' + struct.pack('<HBBBHHHHH', 13, 2, flags, 0, 0, first, last, 0, last - first + 1)
+    return b'\x88' + struct.pack('<HBBBHHHHH', 13, 2, flags, 0, 0, first, last, 0,
+                                 last - first + 1 if length is None else length)
 
 
-def dword_memory(minimum, maximum, translation=0, prefetchable=False, producer=True):
-    flags = 0x0c | (0 if producer else 0x01)
+def dword_memory(minimum, maximum, translation=0, prefetchable=False, producer=True, length=None,
+                 subtractive=False, source=None):
+    """A DWordMemory address descriptor. length replaces the right length, as
+    faulty firmware does. source names another device (a ResourceSource)."""
+    flags = 0x0c | (0 if producer else 0x01) | (0x02 if subtractive else 0)
     specific = 0x01 | ((0x03 if prefetchable else 0x01) << 1)
-    return b'\x87' + struct.pack('<HBBBIIIII', 23, 0, flags, specific, 0, minimum, maximum, translation,
-                                 maximum - minimum + 1)
+    tail = b'' if source is None else b'\x00' + source.encode('ascii') + b'\x00'
+    return b'\x87' + struct.pack('<HBBBIIIII', 23 + len(tail), 0, flags, specific, 0, minimum, maximum, translation,
+                                 maximum - minimum + 1 if length is None else length) + tail
 
 
 def qword_memory(minimum, maximum, translation=0, prefetchable=False):

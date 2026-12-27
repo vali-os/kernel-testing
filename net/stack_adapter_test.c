@@ -1,7 +1,7 @@
 /**
  * Joined host test of the packet stack and the production adapter code.
  *
- * One test program holds the adapter registry (hooks, locking, instances), the
+ * One test program holds the adapter registry (hooks, instances), the
  * adapter core (sessions, queues, pools), the bridge, the stack worker and the
  * runtime, all compiled from the production sources. Only the boundaries of the
  * operating system and of the driver are replaced:
@@ -10,28 +10,79 @@
  *   - the driver is the deterministic controller model of net_adapter_test.c,
  *     which answers the control requests, batches and events of the adapter,
  *   - shared memory is the mock of net_shm_mock.c.
- * The controller steps run while the registry lock is held, the way the worker
- * services a port, so hooks run under that lock as in production. Most tests step
- * the controller themselves (Pump). The tests of the worker loop leave the steps to
- * the worker, which then learns of driver messages only through its event set.
+ * The device events of main.c are compiled in as well.
  *
- * The runtime starts and stops on its own worker thread. The stop that races a
- * receive hook is forced with a pause inside the bridge.
+ * The registry takes no lock. While the worker runs, every call of the registry must
+ * come from it, and no hook may call the registry. The test checks both at each call
+ * (RegistryCallBegins). The runner makes registry_calls.h for that from registry.h.
+ *
+ * The tests follow the same rule. What a test does with the registry, a session or
+ * the controller model runs on the worker while there is one (OnWorker), so hooks run
+ * there as in production. Most tests step the controller themselves (Pump). The tests
+ * of the worker loop leave the steps to the worker, which then learns of driver
+ * messages only through its event set.
  */
 
 #include <pthread.h>
-#include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <threads.h>
 #include <time.h>
 
 // The registry and the runtime call timespec_add of the Vali C library.
 #include "host_timespec.h"
 
+#include "registry-private.h"
+
 #include "registry.c"
-#include "registry-lock.c"
 #include "registry-calls.c"
+
+// Tells if the stack worker runs, and if the current thread is the worker.
+static atomic_bool        g_workerRuns;
+static _Thread_local bool t_isWorker;
+
+// Tells if the current thread is inside the registry or steps a session, which is
+// when hooks run.
+static _Thread_local bool t_isInRegistry;
+
+struct RegistryCall { const char* Name; };
+
+// Begins a call of the registry. The runner can leave the check of the thread out with
+// UNCHECKED_CALLERS. ThreadSanitizer then has to find a call from a wrong thread.
+static struct RegistryCall
+RegistryCallBegins(
+    const char* name)
+{
+    // CHECK comes with net_adapter_test.c, further down.
+#ifndef UNCHECKED_CALLERS
+    if (atomic_load(&g_workerRuns) && !t_isWorker) {
+        fprintf(stderr, "%s:%d: %s was called by a thread that is not the worker\n", __FILE__, __LINE__, name);
+        abort();
+    }
+#endif
+    if (t_isInRegistry) {
+        fprintf(stderr, "%s:%d: %s was called by a hook\n", __FILE__, __LINE__, name);
+        abort();
+    }
+    t_isInRegistry = true;
+    return (struct RegistryCall) { .Name = name };
+}
+
+static void
+RegistryCallEnds(
+    const struct RegistryCall* call)
+{
+    (void)call;
+    t_isInRegistry = false;
+}
+
+#define REGISTRY_CALL(name) \
+    const struct RegistryCall call_ __attribute__((cleanup(RegistryCallEnds))) = RegistryCallBegins(name)
+
+// Every call of a public function below this line is checked.
+#include "registry_calls.h"
 #include "wire/bridge/bridge-private.h"
 
 // The runtime frees the stack through this function, so a test can make one
@@ -70,8 +121,46 @@ TestCoreNextDeadline(
     return deadline != 0 ? deadline : NetCoreGetNextDeadline(core);
 }
 
+// The worker reads the statistics of the stack exactly when it looks at its latency, so
+// the looks are counted here. The last report is kept.
+static atomic_uint     g_latencyChecks;
+static pthread_mutex_t g_reportLock = PTHREAD_MUTEX_INITIALIZER;
+static char            g_latencyReport[512];
+
+static void
+TestCoreGetStats(
+    NetCore_t*      core,
+    NetCoreStats_t* statsOut)
+{
+    atomic_fetch_add(&g_latencyChecks, 1);
+    NetCoreGetStats(core, statsOut);
+}
+
+static void
+KeepLatencyReport(
+    const char* format,
+    ...)
+{
+    va_list arguments;
+
+    if (strstr(format, "worker latency") == NULL) {
+        return;
+    }
+    va_start(arguments, format);
+    pthread_mutex_lock(&g_reportLock);
+    vsnprintf(g_latencyReport, sizeof(g_latencyReport), format, arguments);
+    pthread_mutex_unlock(&g_reportLock);
+    va_end(arguments);
+}
+
 #define NetCoreGetNextDeadline TestCoreNextDeadline
+#define NetCoreGetStats        TestCoreGetStats
+#pragma push_macro("WARNING")
+#undef WARNING
+#define WARNING(...) (KeepLatencyReport(__VA_ARGS__), NetTestLog("WARN", __VA_ARGS__))
 #include "runtime/worker.c"
+#pragma pop_macro("WARNING")
+#undef NetCoreGetStats
 #undef NetCoreGetNextDeadline
 
 // The warnings of the interface query are counted.
@@ -81,6 +170,35 @@ static atomic_uint g_queryWarnings;
 #define WARNING(...) (atomic_fetch_add(&g_queryWarnings, 1), NetTestLog("WARN", __VA_ARGS__))
 #include "runtime/interfaces.c"
 #pragma pop_macro("WARNING")
+
+// The device events and the start of the stack.
+#include "main.c"
+
+// The calls of the acceptance suites. ThreadSanitizer does not see the C11 functions
+// of glibc, so the lock and the condition are those of pthread.
+static int
+HostTimedWait(pthread_cond_t* condition, pthread_mutex_t* mutex, const struct timespec* until)
+{
+    return pthread_cond_timedwait(condition, mutex, until) == 0 ? thrd_success : thrd_timedout;
+}
+
+#define mtx_t                              pthread_mutex_t
+#define cnd_t                              pthread_cond_t
+#define mtx_init(mutex, type)              pthread_mutex_init(mutex, NULL)
+#define mtx_lock(mutex)                    pthread_mutex_lock(mutex)
+#define mtx_unlock(mutex)                  pthread_mutex_unlock(mutex)
+#define cnd_init(condition)                pthread_cond_init(condition, NULL)
+#define cnd_broadcast(condition)           pthread_cond_broadcast(condition)
+#define cnd_timedwait(condition, mutex, t) HostTimedWait(condition, mutex, t)
+#include "netadapter/registry_worker.h"
+#undef mtx_t
+#undef cnd_t
+#undef mtx_init
+#undef mtx_lock
+#undef mtx_unlock
+#undef cnd_init
+#undef cnd_broadcast
+#undef cnd_timedwait
 
 #define main adapter_model_main
 #include "net_adapter_test.c"
@@ -98,40 +216,22 @@ static atomic_uint g_queryWarnings;
  * Operating system boundary.
  */
 
-// The registry has a single lock, and so has the interface query. Both are
-// pthread mutexes, since ThreadSanitizer does not see the C11 mutex functions
-// of glibc.
-static pthread_mutex_t g_hostLock = PTHREAD_MUTEX_INITIALIZER;
+// The interface query has the only lock of the runtime. It is a pthread mutex, since
+// ThreadSanitizer does not see the C11 mutex functions of glibc.
 static pthread_mutex_t g_hostQueryLock = PTHREAD_MUTEX_INITIALIZER;
-
-static pthread_mutex_t*
-HostLock(struct usched_mtx* mutex)
-{
-    return mutex == &g_queryLock ? &g_hostQueryLock : &g_hostLock;
-}
-
-void usched_mtx_init(struct usched_mtx* mutex, int type) { }
-
-// Counts the calls of usched_mtx_lock, so a test can tell that a thread is about
-// to wait. The order is relaxed. A stronger one would add an order between the
-// threads that ThreadSanitizer sees and the system does not have.
-static atomic_uint g_lockCalls;
 
 void
 usched_mtx_lock(struct usched_mtx* mutex)
 {
-    atomic_fetch_add_explicit(&g_lockCalls, 1, memory_order_relaxed);
-    pthread_mutex_lock(HostLock(mutex));
+    CHECK(mutex == &g_queryLock);
+    pthread_mutex_lock(&g_hostQueryLock);
 }
 
-void usched_mtx_unlock(struct usched_mtx* mutex) { pthread_mutex_unlock(HostLock(mutex)); }
-int usched_mtx_trylock(struct usched_mtx* mutex)
+void
+usched_mtx_unlock(struct usched_mtx* mutex)
 {
-    if (pthread_mutex_trylock(HostLock(mutex)) != 0) {
-        errno = EBUSY;
-        return -1;
-    }
-    return 0;
+    CHECK(mutex == &g_queryLock);
+    pthread_mutex_unlock(&g_hostQueryLock);
 }
 
 // The condition of the interface query, the only one of the runtime. main sets
@@ -189,14 +289,15 @@ static bool SendToModel(struct AdapterEntry* entry, uint64_t now);
 // When the last wait of the worker ended. Only the worker uses it.
 static uint64_t g_lastWaitEnd;
 
-// The visits of a port are counted. A test also says how many more times a port
-// uses up its request budget, and learns how often the worker slept before the
-// first and the last of those visits.
-static uint32_t    g_visits;
+// A test says how many more times a port uses up its request budget, and learns how
+// often the worker slept before the first and the last of those visits.
 static uint32_t    g_budgetsUsed;
 static uint32_t    g_sleepsAtUsedBudget[2];
 static atomic_uint g_waits;
 static atomic_uint g_sleeps;
+
+// Set by a test to make the next visit of a port take this long.
+static atomic_uint g_slowVisitMilliseconds;
 
 static bool IsReady(int descriptor);
 static void ClearClient(int descriptor);
@@ -228,7 +329,11 @@ void NetAdapterTransportReadMessage(struct AdapterEntry* entry, uint64_t now)
 
 bool NetAdapterTransportSendRequests(struct AdapterEntry* entry, uint64_t now)
 {
-    g_visits++;
+    uint32_t slow = atomic_exchange(&g_slowVisitMilliseconds, 0);
+
+    if (slow != 0) {
+        nanosleep(&(struct timespec) { .tv_nsec = (long)slow * 1000000 }, NULL);
+    }
     entry->Now = now;
     CHECK(now >= g_lastWaitEnd / NSEC_PER_MSEC);
     if (g_budgetsUsed != 0) {
@@ -319,6 +424,109 @@ CountMembers(void)
     }
     pthread_mutex_unlock(&g_mockLock);
     return count;
+}
+
+// What a test wants to do with the registry, a session or the controller model.
+// g_mockLock protects the fields. The worker takes tasks from its start until its
+// function returns.
+static struct {
+    void (*Function)(void* context);
+    void*  Context;
+    bool   WorkerTakesTasks;
+} g_task;
+
+// How long a test waits for the worker to do a task. The worker can be held by another
+// test step for up to HOLD_LIMIT_MILLISECONDS.
+#define TASK_LIMIT_SECONDS 30
+
+// Runs a function on the worker and waits for it. Without a worker it runs right here.
+//
+// The worker runs it inside its wait for events, so between two rounds, and goes on
+// waiting. The function itself therefore wakes nobody. A test can look at the registry
+// and the wait of the worker still only ends for its own reasons.
+static void
+OnWorker(void (*function)(void*), void* context)
+{
+    struct timespec until;
+    bool            done;
+
+    CHECK(!t_isWorker && clock_gettime(CLOCK_MONOTONIC, &until) == 0);
+    until.tv_sec += TASK_LIMIT_SECONDS;
+    pthread_mutex_lock(&g_mockLock);
+    CHECK(g_task.Function == NULL);
+    g_task.Function = function;
+    g_task.Context = context;
+    pthread_cond_broadcast(&g_mockCondition);
+    while (g_task.WorkerTakesTasks && g_task.Function != NULL) {
+        CHECK(pthread_cond_timedwait(&g_mockCondition, &g_mockLock, &until) == 0);
+    }
+    done = g_task.Function == NULL;
+    g_task.Function = NULL;
+    pthread_mutex_unlock(&g_mockLock);
+    if (!done) {
+        function(context);
+    }
+}
+
+// Runs the task of a test, if there is one. The caller holds g_mockLock, which is
+// released meanwhile, because the function can signal events.
+static void
+RunTask(void)
+{
+    void (*function)(void*) = g_task.Function;
+    void*  context = g_task.Context;
+
+    if (function == NULL || !t_isWorker) {
+        return;
+    }
+    pthread_mutex_unlock(&g_mockLock);
+    function(context);
+    pthread_mutex_lock(&g_mockLock);
+    g_task.Function = NULL;
+    pthread_cond_broadcast(&g_mockCondition);
+}
+
+static void
+SetWorkerTakesTasks(bool takesTasks)
+{
+    pthread_mutex_lock(&g_mockLock);
+    g_task.WorkerTakesTasks = takesTasks;
+    pthread_cond_broadcast(&g_mockCondition);
+    pthread_mutex_unlock(&g_mockLock);
+}
+
+// Reads and writes numbers that belong to the worker.
+struct WorkerValue { uint32_t* Variable; uint32_t Value; };
+
+static void
+ReadValue(void* context)
+{
+    struct WorkerValue* value = context;
+    value->Value = *value->Variable;
+}
+
+static uint32_t
+ReadOnWorker(uint32_t* variable)
+{
+    struct WorkerValue value = { .Variable = variable };
+
+    OnWorker(ReadValue, &value);
+    return value.Value;
+}
+
+static void
+WriteValue(void* context)
+{
+    struct WorkerValue* value = context;
+    *value->Variable = value->Value;
+}
+
+static void
+WriteOnWorker(uint32_t* variable, uint32_t newValue)
+{
+    struct WorkerValue value = { .Variable = variable, .Value = newValue };
+
+    OnWorker(WriteValue, &value);
 }
 
 static void
@@ -472,6 +680,7 @@ int ioset_wait(int set, struct ioset_event* events, int count, struct timespec* 
     for (;;) {
         struct timespec now;
 
+        RunTask();
         result = CollectEvents(events, count);
         CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
         if (result != 0 || g_waitMode == WAIT_RECORD ||
@@ -486,7 +695,7 @@ int ioset_wait(int set, struct ioset_event* events, int count, struct timespec* 
         }
     }
     if (g_waitMode != WAIT_RECORD) {
-        g_lastWaitEnd = NetworkAdapterRegistryMonotonicNanoseconds();
+        g_lastWaitEnd = __MonotonicNanoseconds();
     }
     pthread_mutex_unlock(&g_mockLock);
     return result;
@@ -502,7 +711,9 @@ static struct {
 static void*
 JobMain(void* unused)
 {
+    t_isWorker = true;
     g_mockJob.Entry(g_mockJob.Argument, NULL);
+    SetWorkerTakesTasks(false);
     return NULL;
 }
 
@@ -516,6 +727,8 @@ usched_job_queue3(usched_task_fn entry, void* argument, struct usched_job_parame
     }
     g_mockJob.Entry = entry;
     g_mockJob.Argument = argument;
+    atomic_store(&g_workerRuns, true);
+    SetWorkerTakesTasks(true);
     CHECK(pthread_create(&g_jobThread, NULL, JobMain, NULL) == 0);
     return 1;
 }
@@ -524,6 +737,7 @@ int
 usched_job_join(uuid_t jobID, int* exitCode)
 {
     CHECK(pthread_join(g_jobThread, NULL) == 0);
+    atomic_store(&g_workerRuns, false);
     *exitCode = 0;
     return 0;
 }
@@ -551,8 +765,8 @@ __wrap_NetIfconfigDhcpOnLinkUp(struct NetIfconfigDhcp* dhcp, const NetInterfaceR
 static struct Fake          g_model;
 static struct AdapterEntry* g_entry;
 
-// Tells if the worker steps the controller model. If not, the test does (Pump).
-// Changed and read with the registry lock held, like the model.
+// Tells if the worker steps the controller model. If not, the test does (Pump). It
+// belongs to the worker, like the model.
 static bool g_workerServesModel;
 
 // The clock of the model is the monotonic clock in milliseconds, which is also the
@@ -566,32 +780,29 @@ AdvanceModel(uint64_t now)
 }
 
 static void
-Pump(void)
+StepModel(void* unused)
 {
-    // The worker holds the lock while it hands requests to the driver and
-    // delivers its events and replies.
-    usched_mtx_lock(&g_lock);
     CHECK(!g_workerServesModel);
-    AdvanceModel(NetworkAdapterRegistryMonotonicNanoseconds() / NSEC_PER_MSEC);
+    AdvanceModel(__MonotonicNanoseconds() / NSEC_PER_MSEC);
+
+    // The step hands requests to the driver and delivers its events and replies, so
+    // hooks run inside it, as they do inside the registry.
+    t_isInRegistry = true;
     Step(&g_model);
-    usched_mtx_unlock(&g_lock);
+    t_isInRegistry = false;
 }
 
-// Tells if the model has an event for the worker. The worker asks without the
-// registry lock, and the driver side of a real client is safe for that. The model is
-// not, so the lock is taken here.
+static void
+Pump(void)
+{
+    OnWorker(StepModel, NULL);
+}
+
+// Tells if the model has an event for the worker.
 static bool
 ModelHasMessage(const struct AdapterEntry* entry)
 {
-    bool hasMessage;
-
-    if (entry->Device != DEVICE) {
-        return false;
-    }
-    pthread_mutex_lock(&g_hostLock);
-    hasMessage = g_workerServesModel && g_model.Events != 0;
-    pthread_mutex_unlock(&g_hostLock);
-    return hasMessage;
+    return entry->Device == DEVICE && g_workerServesModel && g_model.Events != 0;
 }
 
 static void
@@ -638,22 +849,29 @@ SendToModel(struct AdapterEntry* entry, uint64_t now)
 }
 
 static void
-SetWorkerServesModel(bool serve)
+StoreWorkerServesModel(void* serve)
 {
-    usched_mtx_lock(&g_lock);
-    g_workerServesModel = serve;
-    usched_mtx_unlock(&g_lock);
+    g_workerServesModel = *(bool*)serve;
 }
 
-// The registry hands out a snapshot under its lock, and so does this.
+static void
+SetWorkerServesModel(bool serve)
+{
+    OnWorker(StoreWorkerServesModel, &serve);
+}
+
+static void
+StoreSnapshot(void* snapshotOut)
+{
+    *(NetAdapterSnapshot_t*)snapshotOut = Snapshot(&g_model);
+}
+
 static NetAdapterSnapshot_t
-LockedSnapshot(void)
+ModelSnapshot(void)
 {
     NetAdapterSnapshot_t snapshot;
 
-    usched_mtx_lock(&g_lock);
-    snapshot = Snapshot(&g_model);
-    usched_mtx_unlock(&g_lock);
+    OnWorker(StoreSnapshot, &snapshot);
     return snapshot;
 }
 
@@ -698,7 +916,7 @@ static void
 BringAdapterUp(void)
 {
     NetworkAdapterRegistryDiscover(DEVICE, DRIVER);
-    g_entry = NetworkAdapterRegistryFindPortLocked(DEVICE, PORT);
+    g_entry = NetworkAdapterRegistryFindPort(DEVICE, PORT);
     CHECK(g_entry != NULL);
     __AttachPendingPort(g_entry, 1000);
     CHECK(g_entry->Adapter != NULL && g_entry->InstanceId != 0 && CountMembers() == 2);
@@ -714,7 +932,7 @@ BringAdapterUp(void)
     memset(&g_model, 0, sizeof(g_model));
     g_model.Adapter = g_entry->Adapter;
 
-    PUMP_UNTIL(LockedSnapshot().State == NET_ADAPTER_RUNNING);
+    PUMP_UNTIL(ModelSnapshot().State == NET_ADAPTER_RUNNING);
     PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
 }
 
@@ -820,81 +1038,21 @@ BridgeStats(void)
 // Offers a frame to the stack the way the adapter does: the driver reports a
 // completed receive buffer, and the adapter core offers it through the hook.
 static void
-ReceiveFrame(void)
+CompleteReceive(void* unused)
 {
     CHECK(g_model.RxCount > 0);
-    usched_mtx_lock(&g_lock);
     Record(&g_model, &g_model.Rx[--g_model.RxCount], true, false);
-    usched_mtx_unlock(&g_lock);
+}
+
+static void
+ReceiveFrame(void)
+{
+    OnWorker(CompleteReceive, NULL);
 }
 
 /**
  * Tests.
  */
-
-static void*
-LockedCaller(void* unused)
-{
-    NetworkAdapterRegistryLockStats_t stats;
-
-    NetworkAdapterRegistryGetLockStats(&stats);
-    return NULL;
-}
-
-// A caller that finds the registry lock taken waits, and only that wait is
-// timed. A caller that finds it free is counted without a clock reading.
-static void
-TestLockWaitIsMeasured(void)
-{
-    NetworkAdapterRegistryLockStats_t before;
-    NetworkAdapterRegistryLockStats_t after;
-    pthread_t                         caller;
-    uint32_t                          calls;
-
-    NetworkAdapterRegistryGetLockStats(&before);
-    NetworkAdapterRegistryGetLockStats(&after);
-    CHECK(after.Taken == before.Taken + 1 && after.Contended == before.Contended);
-
-    // The time only counts from the moment the caller finds the lock taken. A busy
-    // host can start the thread late, so the test waits for that moment.
-    usched_mtx_lock(&g_lock);
-    calls = atomic_load_explicit(&g_lockCalls, memory_order_relaxed);
-    CHECK(pthread_create(&caller, NULL, LockedCaller, NULL) == 0);
-    WAIT_UNTIL(atomic_load_explicit(&g_lockCalls, memory_order_relaxed) != calls);
-    nanosleep(&(struct timespec) { .tv_nsec = 30000000 }, NULL);
-    usched_mtx_unlock(&g_lock);
-    CHECK(pthread_join(caller, NULL) == 0);
-
-    NetworkAdapterRegistryGetLockStats(&after);
-    CHECK(after.Contended == before.Contended + 1);
-    CHECK(after.WaitMaxNanoseconds >= 20000000);
-    CHECK(after.WaitTotalNanoseconds >= before.WaitTotalNanoseconds + 20000000);
-}
-
-// The registry worker takes one section for each port that changed, and none for a
-// free slot. A section is never longer than the whole end of the pass. A caller
-// therefore waits for one port.
-static void
-TestWorkerLocksOnePortAtATime(void)
-{
-    NetworkAdapterRegistryLockStats_t before;
-    NetworkAdapterRegistryLockStats_t after;
-    uint64_t                          start;
-    uint64_t                          elapsed;
-
-    NetworkAdapterRegistryGetLockStats(&before);
-    g_visits = 0;
-    start = NetworkAdapterRegistryMonotonicNanoseconds();
-    NetworkAdapterRegistryMarkPortLocked(g_entry);
-    NetworkAdapterRegistryEndPass(start);
-    elapsed = NetworkAdapterRegistryMonotonicNanoseconds() - start;
-    NetworkAdapterRegistryGetLockStats(&after);
-
-    CHECK(g_visits == 1);
-    CHECK(after.WorkerSections == before.WorkerSections + 1);
-    CHECK(after.WorkerHoldMaxNanoseconds <= elapsed);
-    CHECK(after.WorkerHoldTotalNanoseconds - before.WorkerHoldTotalNanoseconds <= elapsed);
-}
 
 // The runtime holds no stack and no hooks, and it can be started. The events
 // exist once the registry is initialized, and then they stay.
@@ -935,26 +1093,40 @@ static void
 TestFailedStartLeavesNothingBehind(void)
 {
     g_failEventSet = true;
-    CHECK(NetworkRuntimeStart() == OS_EUNKNOWN);
+    CHECK(NetworkRuntimeStart(true) == OS_EUNKNOWN);
     g_failEventSet = false;
     CheckRuntimeIsStopped();
 
     g_failWakeEvent = true;
-    CHECK(NetworkRuntimeStart() == OS_EUNKNOWN);
+    CHECK(NetworkRuntimeStart(true) == OS_EUNKNOWN);
     g_failWakeEvent = false;
     CheckRuntimeIsStopped();
 
     g_failSetAdd = true;
-    CHECK(NetworkRuntimeStart() == OS_EUNKNOWN);
+    CHECK(NetworkRuntimeStart(true) == OS_EUNKNOWN);
     g_failSetAdd = false;
     CheckRuntimeIsStopped();
 
     g_failJob = true;
     CHECK(!NetworkAdapterRegistryIsInitialized());
-    CHECK(NetworkRuntimeStart() == OS_EOOM);
+    CHECK(NetworkRuntimeStart(true) == OS_EOOM);
     g_failJob = false;
     CHECK(NetworkAdapterRegistryIsInitialized() && CountMembers() == 1);
     CheckRuntimeIsStopped();
+}
+
+// A start that fails after it has told the stack about an adapter takes the hooks
+// back before it frees the stack. The adapter is not disturbed.
+static void
+TestFailedStartRemovesTheHooks(void)
+{
+    g_failJob = true;
+    CHECK(NetworkRuntimeStart(true) == OS_EOOM);
+    g_failJob = false;
+    CheckRuntimeIsStopped();
+    ReceiveFrame();
+    PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
+    CHECK(ModelSnapshot().State == NET_ADAPTER_RUNNING);
 }
 
 /**
@@ -1207,11 +1379,11 @@ TestWaitCollectsEvents(void)
 static void
 CheckDeadlines(uint64_t stack, uint64_t portMilliseconds, uint64_t expected)
 {
-    struct AdapterEntry* entry = NetworkAdapterRegistryFindPortLocked(SILENT_DEVICE, 0);
+    struct AdapterEntry* entry = NetworkAdapterRegistryFindPort(SILENT_DEVICE, 0);
 
     atomic_store(&g_stackDeadline, stack);
     entry->AttachAfter = portMilliseconds;
-    NetworkAdapterRegistryMarkPortLocked(entry);
+    NetworkAdapterRegistryMarkPort(entry);
     NetworkAdapterRegistryEndPass(NSEC_PER_SEC);
     CHECK(__EarlierDeadline(&g_runtime) == expected);
     atomic_store(&g_stackDeadline, 0);
@@ -1234,33 +1406,24 @@ TestEarlierDeadlineWins(void)
     atomic_store(&g_stackDeadline, NET_TIME_NONE);
     CHECK(__EarlierDeadline(&g_runtime) == NET_TIME_NONE);
     atomic_store(&g_stackDeadline, 0);
-    // The visits above began at made-up times, which must not count as hold times.
-    memset(&g_lockStats, 0, sizeof(g_lockStats));
 }
 
-// Starts the runtime and connects it to the adapters, as main.c does.
+// Starts the runtime and connects it to the adapters, with the function of main.c.
 static void
 StartRuntime(void)
 {
-    OK(NetworkRuntimeStart());
-    OK(NetworkRuntimeConnectAdapters());
+    OK(__StartPacketStack());
 }
 
 static void
 TestStartInstallsHooksAndReplaysState(void)
 {
-    // The hooks are a step of their own, which needs a running stack.
-    CHECK(NetworkRuntimeConnectAdapters() == OS_ENOTSUPPORTED);
-    OK(NetworkRuntimeStart());
-    usched_mtx_lock(&g_lock);
-    CHECK(g_hooks.State == NULL && g_hooks.ReceivePacket == NULL);
-    usched_mtx_unlock(&g_lock);
-
     // The adapter is running before the runtime starts. Installing the hooks
-    // tells the stack about it, so its interface appears without a new event.
-    OK(NetworkRuntimeConnectAdapters());
+    // tells the stack about it, so its interface appears without a new event. The
+    // hooks are there before the worker runs, which RegistryCallBegins checks.
+    StartRuntime();
     CHECK(g_hooks.State != NULL && g_hooks.ReceivePacket != NULL && g_hooks.Transmitted != NULL && g_hooks.Link != NULL);
-    CHECK(NetworkRuntimeStart() == OS_EEXISTS);
+    CHECK(NetworkRuntimeStart(true) == OS_EEXISTS);
     WaitForInterface();
 }
 
@@ -1290,67 +1453,63 @@ TestTransmitReachesTheDriver(void)
     CHECK(BridgeStats().TxAccepted == before.TxAccepted + 1);
 }
 
-// A receive hook that is inside the bridge when the stop starts must not
-// let the worker leave. The stop reports idle only after the buffer has gone
-// back to the adapter.
 static atomic_bool g_offerPaused;
-static atomic_bool g_offerRelease;
-static atomic_bool g_stopDone;
 static oserr_t     g_stopStatus;
 
+// Keeps a receive hook inside the bridge until a stop has begun. The hook runs on the
+// worker.
 static void
 PauseOffer(void)
 {
+    CHECK(t_isWorker);
     atomic_store(&g_offerPaused, true);
-    while (!atomic_load(&g_offerRelease)) {
-        sched_yield();
-    }
-}
-
-static void*
-DeliverPaused(void* unused)
-{
-    // The step that delivers the completion runs the hook, which pauses.
-    ReceiveFrame();
-    Pump();
-    Pump();
-    return NULL;
+    WAIT_UNTIL(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING);
 }
 
 static void*
 StopRuntime(void* unused)
 {
     g_stopStatus = NetworkRuntimeStop();
-    atomic_store(&g_stopDone, true);
     return NULL;
 }
 
-static void
-TestStopWaitsForHookInsideBridge(void)
+static void*
+StopDuringOffer(void* unused)
 {
-    pthread_t deliver;
+    WAIT_UNTIL(atomic_load(&g_offerPaused));
+    return StopRuntime(NULL);
+}
+
+// Continues a stop that returned status until it is finished. One call gives up after
+// __STOP_TIMEOUT_NANOSECONDS, and on a busy host the worker can need longer than that
+// for its last passes.
+static oserr_t
+FinishStop(oserr_t status)
+{
+    for (uint32_t tries = 0; status == OS_EBUSY && tries < 10; tries++) {
+        status = NetworkRuntimeStop();
+    }
+    return status;
+}
+
+// A receive hook is inside the bridge when a stop begins. The worker runs the hook and
+// the shutdown, so the shutdown cannot begin before the hook is done. The frame is in
+// the bridge then, and the stop ends only after its buffer has gone back to the
+// adapter.
+static void
+TestStopReturnsAFrameThatJustArrived(void)
+{
     pthread_t stop;
 
     NetBridgeTestOfferPause = PauseOffer;
-    CHECK(pthread_create(&deliver, NULL, DeliverPaused, NULL) == 0);
-    WAIT_UNTIL(atomic_load(&g_offerPaused));
-
-    CHECK(pthread_create(&stop, NULL, StopRuntime, NULL) == 0);
-    WAIT_UNTIL(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING);
-    // Give the worker time to run its shutdown. It must not finish while the
-    // hook is inside, and the stop must not have returned.
-    for (int i = 0; i < 100; i++) {
-        Nap();
-    }
-    CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING && !atomic_load(&g_stopDone));
-
-    atomic_store(&g_offerRelease, true);
-    CHECK(pthread_join(deliver, NULL) == 0);
-    NetBridgeTestOfferPause = NULL;
+    CHECK(pthread_create(&stop, NULL, StopDuringOffer, NULL) == 0);
+    ReceiveFrame();
+    PUMP_UNTIL(atomic_load(&g_offerPaused));
     CHECK(pthread_join(stop, NULL) == 0);
-    CHECK(g_stopStatus == OS_EOK);
+    NetBridgeTestOfferPause = NULL;
+    OK(FinishStop(g_stopStatus));
 
-    // The hooks are gone, and the buffer that was inside was given back.
+    // The hooks are gone, and the buffer was given back.
     CHECK(g_hooks.State == NULL && g_hooks.ReceivePacket == NULL && g_hooks.Transmitted == NULL && g_hooks.Link == NULL);
     PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
     CHECK(NetworkRuntimeStop() == OS_ENOENT);
@@ -1363,7 +1522,18 @@ TestFramesAfterStopAreDroppedByTheAdapter(void)
     // the buffer again. It does not call a hook that is gone.
     ReceiveFrame();
     PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
-    CHECK(LockedSnapshot().State == NET_ADAPTER_RUNNING);
+    CHECK(ModelSnapshot().State == NET_ADAPTER_RUNNING);
+}
+
+// The driver takes one request and does not answer yet.
+static void
+TakeRequest(void* unused)
+{
+    NetAdapterRequest_t request;
+
+    if (Next(&g_model, &request)) {
+        Handle(&g_model, &request);
+    }
 }
 
 static void
@@ -1383,12 +1553,7 @@ TestStopWaitsForTransmitInFlight(void)
     // hooks and stack in place.
     SubmitFrame();
     while (g_model.Highest == completions) {
-        NetAdapterRequest_t request;
-        usched_mtx_lock(&g_lock);
-        if (Next(&g_model, &request)) {
-            Handle(&g_model, &request);
-        }
-        usched_mtx_unlock(&g_lock);
+        OnWorker(TakeRequest, NULL);
         Nap();
     }
     CHECK(g_model.Events > 0);
@@ -1418,13 +1583,20 @@ FindPhysicalInterface(NetCore_t* core, void* context)
 static void
 TestStopKeepsTheCoreItCannotFree(void)
 {
+    uint32_t tries = 0;
+
     StartRuntime();
     WaitForInterface();
     g_refuseDestroy = true;
-    CHECK(NetworkRuntimeStop() == OS_EBUSY);
-    CHECK(!g_refuseDestroy && g_runtime.Core != NULL && g_hooks.State == NULL);
+    // A call whose time is over before the worker has left does not get as far as the
+    // refusal.
+    do {
+        CHECK(NetworkRuntimeStop() == OS_EBUSY);
+        CHECK(++tries <= 10);
+    } while (g_refuseDestroy);
+    CHECK(g_runtime.Core != NULL && g_hooks.State == NULL);
     CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_UNHOOKED);
-    CHECK(NetworkRuntimeStart() == OS_EEXISTS);
+    CHECK(NetworkRuntimeStart(true) == OS_EEXISTS);
     OK(NetworkRuntimeStop());
     CHECK(g_runtime.Core == NULL && NetworkRuntimeStop() == OS_ENOENT);
 }
@@ -1432,17 +1604,6 @@ TestStopKeepsTheCoreItCannotFree(void)
 // The tests of the worker loop below turn the end of a wait off, so nothing but
 // an event ends the sleep of the worker. BridgeStats wakes the worker, so it is
 // only used when the work under test is done.
-
-static uint32_t
-LockedRxCount(void)
-{
-    uint32_t count;
-
-    usched_mtx_lock(&g_lock);
-    count = g_model.RxCount;
-    usched_mtx_unlock(&g_lock);
-    return count;
-}
 
 // Waits until the worker sleeps, with every event collected.
 static void
@@ -1471,9 +1632,9 @@ TestDriverMessageEndsTheWait(void)
     SetWorkerServesModel(true);
     WaitForSleep();
     ReceiveFrame();
-    CHECK(LockedRxCount() == 7);
+    CHECK(ReadOnWorker(&g_model.RxCount) == 7);
     SignalClient(g_entry->Endpoint);
-    WAIT_UNTIL(LockedRxCount() == 8);
+    WAIT_UNTIL(ReadOnWorker(&g_model.RxCount) == 8);
     CHECK(BridgeStats().RxReturned == before.RxReturned + 1);
 }
 
@@ -1500,21 +1661,10 @@ TestSubmitEndsTheWait(void)
 static void
 TestUsedBudgetKeepsTheWorkerAwake(void)
 {
-    uint32_t left;
-    uint32_t tries = 0;
-
     WaitForSleep();
-    usched_mtx_lock(&g_lock);
-    g_budgetsUsed = 5;
-    usched_mtx_unlock(&g_lock);
+    WriteOnWorker(&g_budgetsUsed, 5);
     SignalClient(g_entry->Endpoint);
-    do {
-        Nap();
-        usched_mtx_lock(&g_lock);
-        left = g_budgetsUsed;
-        usched_mtx_unlock(&g_lock);
-        CHECK(++tries < 5000);
-    } while (left != 0);
+    WAIT_UNTIL(ReadOnWorker(&g_budgetsUsed) == 0);
     CHECK(g_sleepsAtUsedBudget[0] == g_sleepsAtUsedBudget[1]);
 }
 
@@ -1555,32 +1705,57 @@ TestFramesOfAPassLeaveTogether(void)
     uint32_t         tries = 0;
 
     WaitForSleep();
-    usched_mtx_lock(&g_lock);
-    batches = g_txBatches;
-    usched_mtx_unlock(&g_lock);
+    batches = ReadOnWorker(&g_txBatches);
     OK(RunCommand(&command));
     while (BridgeStats().TxResults != before.TxResults + 2) {
         Nap();
         CHECK(++tries < 5000);
     }
-    usched_mtx_lock(&g_lock);
-    CHECK(g_txBatches == batches + 1 && g_txBatchFrames == 2);
-    usched_mtx_unlock(&g_lock);
+    CHECK(ReadOnWorker(&g_txBatches) == batches + 1 && ReadOnWorker(&g_txBatchFrames) == 2);
+}
+
+// Reports a device the way deviced does. The handlers of main.c hand the event to
+// the worker and return.
+static void
+AnnounceDevice(uuid_t device, uuid_t driver)
+{
+    g_deviceEvents.protocol_device(NULL, NULL, device, driver, SERVICE_CTT_NETADAPTER_ID);
+}
+
+static void
+AnnounceRemoval(uuid_t device)
+{
+    g_deviceEvents.device_update(NULL, NULL, device, false);
+}
+
+// A copy of the registry entry of port 0 of a device. It is all zero, which is
+// ADAPTER_ENTRY_FREE, if the registry has no such port.
+struct EntryCopy { uuid_t Device; struct AdapterEntry Entry; };
+
+static void
+CopyEntry(void* context)
+{
+    struct EntryCopy*    copy = context;
+    struct AdapterEntry* entry = __FindEntry(copy->Device, 0);
+
+    if (entry != NULL) {
+        copy->Entry = *entry;
+    }
+}
+
+static struct AdapterEntry
+ReadEntry(uuid_t device)
+{
+    struct EntryCopy copy = { .Device = device };
+
+    OnWorker(CopyEntry, &copy);
+    return copy.Entry;
 }
 
 static enum AdapterEntryState
-LockedPortState(uuid_t device)
+PortState(uuid_t device)
 {
-    enum AdapterEntryState state = ADAPTER_ENTRY_FREE;
-    struct AdapterEntry*   entry;
-
-    usched_mtx_lock(&g_lock);
-    entry = __FindEntry(device, 0);
-    if (entry != NULL) {
-        state = entry->State;
-    }
-    usched_mtx_unlock(&g_lock);
-    return state;
+    return ReadEntry(device).State;
 }
 
 // A port that appears wakes the worker, which attaches it. A failed attach leaves
@@ -1588,35 +1763,28 @@ LockedPortState(uuid_t device)
 static void
 TestWorkerAttachesPorts(void)
 {
-    uint64_t retryAt = 0;
-    uint32_t tries = 0;
-
     WaitForSleep();
     CHECK(CountMembers() == 2);
-    NetworkAdapterRegistryDiscover(SILENT_DEVICE, SILENT_DRIVER);
-    WAIT_UNTIL(LockedPortState(SILENT_DEVICE) == ADAPTER_ENTRY_ATTACHED);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_ATTACHED);
     CHECK(CountMembers() == 3);
-    NetworkAdapterRegistryRemove(SILENT_DEVICE);
-    WAIT_UNTIL(LockedPortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+    AnnounceRemoval(SILENT_DEVICE);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
     CHECK(CountMembers() == 2);
 
     pthread_mutex_lock(&g_mockLock);
     g_failSetAdd = true;
     pthread_mutex_unlock(&g_mockLock);
-    NetworkAdapterRegistryDiscover(SILENT_DEVICE, SILENT_DRIVER);
-    do {
-        Nap();
-        usched_mtx_lock(&g_lock);
-        retryAt = __FindEntry(SILENT_DEVICE, 0)->AttachAfter;
-        usched_mtx_unlock(&g_lock);
-        CHECK(++tries < 5000);
-    } while (retryAt == 0);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_WAITING_FOR_DRIVER);
+    WAIT_UNTIL(ReadEntry(SILENT_DEVICE).AttachAfter != 0);
     WaitForSleep();
-    CHECK(LockedPortState(SILENT_DEVICE) == ADAPTER_ENTRY_WAITING_FOR_DRIVER && CountMembers() == 2);
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_WAITING_FOR_DRIVER && CountMembers() == 2);
     pthread_mutex_lock(&g_mockLock);
     g_failSetAdd = false;
     pthread_mutex_unlock(&g_mockLock);
-    NetworkAdapterRegistryRemove(SILENT_DEVICE);
+    AnnounceRemoval(SILENT_DEVICE);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
     SetWaitMode(WAIT_REAL_TIME);
 }
 
@@ -1649,12 +1817,18 @@ CheckLoopSleepsUntil(void (*setDeadline)(uint64_t milliseconds))
 }
 
 static void
+StorePortDeadline(void* milliseconds)
+{
+    struct AdapterEntry* entry = __FindEntry(SILENT_DEVICE, 0);
+
+    entry->AttachAfter = *(uint64_t*)milliseconds;
+    NetworkAdapterRegistryMarkPort(entry);
+}
+
+static void
 SetPortDeadline(uint64_t milliseconds)
 {
-    usched_mtx_lock(&g_lock);
-    __FindEntry(SILENT_DEVICE, 0)->AttachAfter = milliseconds;
-    NetworkAdapterRegistryMarkPortLocked(__FindEntry(SILENT_DEVICE, 0));
-    usched_mtx_unlock(&g_lock);
+    OnWorker(StorePortDeadline, &milliseconds);
 }
 
 static void
@@ -1663,36 +1837,72 @@ SetStackDeadline(uint64_t milliseconds)
     atomic_store(&g_stackDeadline, milliseconds * NSEC_PER_MSEC);
 }
 
+static void
+DelayPolls(void* unused)
+{
+    g_entry->Adapter->Config.PollMilliseconds = 1000000;
+    g_entry->Adapter->Config.IdlePollMilliseconds = 1000000;
+    g_entry->Adapter->Drain.NextPoll += 1000000;
+    g_entry->Adapter->Drain.NextIdlePoll += 1000000;
+}
+
+static void
+RestorePolls(void* unused)
+{
+    g_entry->Adapter->Config.PollMilliseconds = 30;
+    g_entry->Adapter->Config.IdlePollMilliseconds = 30;
+    g_entry->Adapter->Drain.NextPoll = g_entry->Adapter->Drain.NextIdlePoll = 0;
+}
+
 // The loop sleeps until the deadline of a port, and until one of the stack. The
 // port of the model has no deadline of its own here, as its next poll is moved
 // far away.
 static void
 TestLoopSleepsUntilTheDeadline(void)
 {
-    usched_mtx_lock(&g_lock);
-    g_entry->Adapter->Config.PollMilliseconds = 1000000;
-    g_entry->Adapter->Config.IdlePollMilliseconds = 1000000;
-    g_entry->Adapter->Drain.NextPoll += 1000000;
-    g_entry->Adapter->Drain.NextIdlePoll += 1000000;
-    usched_mtx_unlock(&g_lock);
+    OnWorker(DelayPolls, NULL);
 
     pthread_mutex_lock(&g_mockLock);
     g_failSetAdd = true;
     pthread_mutex_unlock(&g_mockLock);
-    NetworkAdapterRegistryDiscover(SILENT_DEVICE, SILENT_DRIVER);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_WAITING_FOR_DRIVER);
     CheckLoopSleepsUntil(SetPortDeadline);
-    NetworkAdapterRegistryRemove(SILENT_DEVICE);
+    AnnounceRemoval(SILENT_DEVICE);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
     pthread_mutex_lock(&g_mockLock);
     g_failSetAdd = false;
     pthread_mutex_unlock(&g_mockLock);
 
     CheckLoopSleepsUntil(SetStackDeadline);
     atomic_store(&g_stackDeadline, 0);
-    usched_mtx_lock(&g_lock);
-    g_entry->Adapter->Config.PollMilliseconds = 30;
-    g_entry->Adapter->Config.IdlePollMilliseconds = 30;
-    g_entry->Adapter->Drain.NextPoll = g_entry->Adapter->Drain.NextIdlePoll = 0;
-    usched_mtx_unlock(&g_lock);
+    OnWorker(RestorePolls, NULL);
+}
+
+// The longest end of a pass is in the latency report. The slow visit comes right after
+// the worker has looked at its latency, so many quick ends follow before the next look.
+static void
+TestLongestEndOfAPassIsReported(void)
+{
+    uint32_t           checks = atomic_load(&g_latencyChecks);
+    unsigned long long longest = 0;
+    char               report[sizeof(g_latencyReport)];
+    const char*        number;
+
+    WAIT_UNTIL(NetworkRuntimeWakeWorker(&g_runtime) == OS_EOK && atomic_load(&g_latencyChecks) != checks);
+    checks = atomic_load(&g_latencyChecks);
+    atomic_store(&g_slowVisitMilliseconds, 100);
+    SignalClient(g_entry->Endpoint);
+    WAIT_UNTIL(NetworkRuntimeWakeWorker(&g_runtime) == OS_EOK && atomic_load(&g_latencyChecks) != checks);
+
+    // The report is written right after the look. A command runs in a later round.
+    (void)BridgeStats();
+    pthread_mutex_lock(&g_reportLock);
+    memcpy(report, g_latencyReport, sizeof(report));
+    pthread_mutex_unlock(&g_reportLock);
+    number = strstr(report, "longest end of a pass ");
+    CHECK(number != NULL && sscanf(number, "longest end of a pass %llu ns", &longest) == 1);
+    CHECK(longest >= 100000000);
 }
 
 // The drivers are served during a stop as well. The driver holds a frame when the
@@ -1705,13 +1915,12 @@ TestStopServesTheDrivers(void)
     // The worker is kept away from the model until the stop has begun.
     SetWorkerServesModel(false);
     SubmitFrame();
-    atomic_store(&g_stopDone, false);
     CHECK(pthread_create(&stop, NULL, StopRuntime, NULL) == 0);
     WAIT_UNTIL(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING);
     SetWorkerServesModel(true);
     SignalClient(g_entry->Endpoint);
     CHECK(pthread_join(stop, NULL) == 0);
-    OK(g_stopStatus);
+    OK(FinishStop(g_stopStatus));
     SetWorkerServesModel(false);
     PUMP_UNTIL(!g_model.Events && g_model.RxCount == 8);
 }
@@ -1728,6 +1937,7 @@ TestWorkerLoop(void)
     TestFramesOfAPassLeaveTogether();
     TestWorkerAttachesPorts();
     TestLoopSleepsUntilTheDeadline();
+    TestLongestEndOfAPassIsReported();
     TestStopServesTheDrivers();
 }
 
@@ -1744,7 +1954,7 @@ TestRegistryRemovalReachesCore(void)
     StartRuntime();
     WaitForInterface();
     CHECK(g_hooks.Removed != NULL && CountMembers() == 2);
-    NetworkAdapterRegistryRemove(DEVICE);
+    AnnounceRemoval(DEVICE);
     do {
         status = RunCommand(&command);
         CHECK(status == OS_EOK || status == OS_ENOENT);
@@ -1754,9 +1964,9 @@ TestRegistryRemovalReachesCore(void)
         Nap();
         CHECK(++attempts < 2000);
     } while (true);
-    WAIT_UNTIL(LockedPortState(DEVICE) == ADAPTER_ENTRY_FREE);
+    WAIT_UNTIL(PortState(DEVICE) == ADAPTER_ENTRY_FREE);
     CHECK(CountMembers() == 1);
-    OK(NetworkRuntimeStop());
+    OK(FinishStop(NetworkRuntimeStop()));
 }
 
 /**
@@ -1767,14 +1977,27 @@ TestRegistryRemovalReachesCore(void)
 static atomic_bool g_workerHeld;
 static atomic_bool g_workerRelease;
 
+// How long a test can hold the worker. It is far longer than the time limit of any
+// caller. A caller without a limit then gets its answer after all, and the test fails
+// at the check of the limit. It would wait forever otherwise.
+#define HOLD_LIMIT_MILLISECONDS 10000
+
+// If the registry had the silent device when the worker was let go.
+static enum AdapterEntryState g_heldPortState;
+
 // Keeps the stack worker inside a command until the test lets it go.
 static oserr_t
 HoldWorker(NetCore_t* core, void* context)
 {
+    uint64_t             start = HostMilliseconds();
+    struct AdapterEntry* entry;
+
     atomic_store(&g_workerHeld, true);
-    while (!atomic_load(&g_workerRelease)) {
+    while (!atomic_load(&g_workerRelease) && HostMilliseconds() - start < HOLD_LIMIT_MILLISECONDS) {
         Nap();
     }
+    entry = __FindEntry(SILENT_DEVICE, 0);
+    g_heldPortState = entry != NULL ? entry->State : ADAPTER_ENTRY_FREE;
     return OS_EOK;
 }
 
@@ -1954,7 +2177,222 @@ TestInterfaceQueries(void)
     TestQueryWithFullQueue();
     TestQueryGivesUp();
     TestQueryAnsweredAtTheDeadline();
-    OK(NetworkRuntimeStop());
+    OK(FinishStop(NetworkRuntimeStop()));
+}
+
+/**
+ * The device events of main.c, which are handed to the worker. AddressSanitizer
+ * sees a record that is freed twice or never.
+ */
+
+// Fills the command queue behind a worker that is held.
+static void
+FillCommandQueue(void)
+{
+    NetCommand_t command = { .Type = NET_COMMAND_CALL, .Function = DoNothing };
+    oserr_t      status;
+
+    do {
+        status = NetCoreSubmit(g_runtime.Core, &command);
+    } while (status == OS_EOK);
+    CHECK(status == OS_EBUSY);
+}
+
+// Lets a held worker go and returns when it has run every command of a full queue.
+// The last command goes in as soon as one place is free, and the queue is full again
+// then. So the test waits for that command and submits none behind it.
+static void
+DrainCommandQueue(void)
+{
+    NetCommand_t command = { .Type = NET_COMMAND_CALL, .Function = DoNothing, .Completion = CommandDone };
+
+    atomic_store(&g_commandDone, 0);
+    atomic_store(&g_workerRelease, true);
+    WAIT_UNTIL(NetCoreSubmit(g_runtime.Core, &command) == OS_EOK);
+    WAIT_UNTIL(atomic_load(&g_commandDone) == 1);
+}
+
+// Events arrive while the worker goes round without a sleep. Nothing here orders the
+// server loop and the worker, so ThreadSanitizer sees a registry that both use.
+static void
+TestDeviceEventsMeetABusyWorker(void)
+{
+    // This deadline of the stack has always passed.
+    atomic_store(&g_stackDeadline, 1);
+    for (int i = 0; i < 100; i++) {
+        AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+        AnnounceRemoval(SILENT_DEVICE);
+        Nap();
+    }
+    atomic_store(&g_stackDeadline, 0);
+    FlushCommands();
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE && PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
+}
+
+// Events that wait in the queue together keep their order. The last one decides if
+// the device is there.
+static void
+TestDeviceEventsKeepTheirOrder(void)
+{
+    uint64_t instance;
+
+    StartHoldingWorker();
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    AnnounceRemoval(SILENT_DEVICE);
+    atomic_store(&g_workerRelease, true);
+    FlushCommands();
+    CHECK(g_heldPortState == ADAPTER_ENTRY_FREE);
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_ATTACHED);
+    instance = ReadEntry(SILENT_DEVICE).InstanceId;
+
+    // The device is pulled and comes back at once with a new driver.
+    StartHoldingWorker();
+    AnnounceRemoval(SILENT_DEVICE);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER + 1);
+    atomic_store(&g_workerRelease, true);
+    FlushCommands();
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_ATTACHED);
+    CHECK(ReadEntry(SILENT_DEVICE).InstanceId > instance);
+    CHECK(ReadEntry(SILENT_DEVICE).Driver == SILENT_DRIVER + 1);
+
+    AnnounceRemoval(SILENT_DEVICE);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+}
+
+// Only the events of network adapters that appear or leave reach the worker.
+static void
+TestOtherDeviceEventsAreIgnored(void)
+{
+    g_deviceEvents.protocol_device(NULL, NULL, SILENT_DEVICE, SILENT_DRIVER, SERVICE_CTT_NETADAPTER_ID + 1);
+    FlushCommands();
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+    g_deviceEvents.device_update(NULL, NULL, DEVICE, true);
+    FlushCommands();
+    CHECK(PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
+}
+
+// An event that finds the queue full is lost with one error line.
+static void
+TestDeviceEventWithFullQueue(void)
+{
+    unsigned errors = atomic_load(&NetTestErrorLines);
+
+    StartHoldingWorker();
+    FillCommandQueue();
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    CHECK(atomic_load(&NetTestErrorLines) == errors + 1);
+    AnnounceRemoval(DEVICE);
+    CHECK(atomic_load(&NetTestErrorLines) == errors + 2);
+    DrainCommandQueue();
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE && PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
+}
+
+// A stack that has stopped refuses every event.
+static void
+TestDeviceEventWithoutStack(void)
+{
+    unsigned errors = atomic_load(&NetTestErrorLines);
+
+    CHECK(NetworkRuntimeCallWorker(DoNothing, NULL) == OS_ENOTSUPPORTED);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    AnnounceRemoval(DEVICE);
+    CHECK(atomic_load(&NetTestErrorLines) == errors + 2);
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE && PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
+}
+
+static void
+TestDeviceEvents(void)
+{
+    StartRuntime();
+    WaitForInterface();
+    CHECK(NetworkRuntimeCallWorker(NULL, NULL) == OS_EINVALPARAMS);
+    TestDeviceEventsMeetABusyWorker();
+    TestDeviceEventsKeepTheirOrder();
+    TestOtherDeviceEventsAreIgnored();
+    TestDeviceEventWithFullQueue();
+    OK(FinishStop(NetworkRuntimeStop()));
+    TestDeviceEventWithoutStack();
+}
+
+/**
+ * The registry calls of the acceptance suites (netadapter/registry_worker.h), in a
+ * stack without adapters, as main.c starts it in a build with a suite.
+ */
+
+static atomic_uint g_suiteStates;
+
+static void
+SuiteState(void* context, uuid_t device, uint32_t port, uint64_t instance, const NetAdapterStatus_t* status)
+{
+    CHECK(t_isWorker && context == &g_suiteStates && device == DEVICE);
+    atomic_fetch_add(&g_suiteStates, 1);
+}
+
+// Every wrapper makes its call on the worker and brings the result back.
+static void
+TestSuiteCallsRunOnTheWorker(void)
+{
+    const NetworkAdapterRegistryHooks_t hooks = { .Context = &g_suiteStates, .State = SuiteState };
+    NetAdapterSnapshot_t                snapshot;
+    NetAdapterTxPacket_t                packet;
+    NetAdapterRxPacket_t                received;
+
+    CHECK(g_hooks.State == NULL);
+    OK(NetTestRegistrySetHooks(&hooks));
+    CHECK(atomic_load(&g_suiteStates) == 1);
+    OK(NetTestRegistrySetHooks(NULL));
+    CHECK(g_hooks.State == NULL);
+
+    OK(NetTestRegistrySnapshot(DEVICE, PORT, &snapshot));
+    CHECK(snapshot.State == NET_ADAPTER_RUNNING && snapshot.InstanceId == g_entry->InstanceId);
+    CHECK(NetTestRegistrySnapshot(SILENT_DEVICE, PORT, &snapshot) == OS_ENOENT);
+
+    OK(NetTestRegistryTxAcquire(DEVICE, PORT, g_entry->InstanceId, &packet));
+    CHECK(packet.Data != NULL);
+    CHECK(NetTestRegistryTxSubmit(DEVICE, PORT, g_entry->InstanceId + 1, &packet, 60, 1) == OS_ENOENT);
+    CHECK(packet.Data != NULL);
+    OK(NetTestRegistryTxCancel(DEVICE, PORT, g_entry->InstanceId, &packet));
+    CHECK(packet.Data == NULL);
+
+    memset(&received, 0, sizeof(received));
+    CHECK(NetTestRegistryRxRelease(DEVICE, PORT, g_entry->InstanceId, &received) != OS_EOK);
+    CHECK(NetTestRegistrySetRunning(SILENT_DEVICE, PORT, true) == OS_ENOENT);
+    CHECK(NetTestRegistryClose(SILENT_DEVICE, PORT) == OS_ENOENT);
+}
+
+// A caller gives up when the worker does not make the call in time, and the worker
+// then frees the record. A call that is refused changes nothing.
+static void
+TestSuiteCallGivesUp(void)
+{
+    NetAdapterSnapshot_t snapshot;
+    NetAdapterSnapshot_t untouched;
+    uint64_t             start;
+
+    memset(&snapshot, 0xA5, sizeof(snapshot));
+    memset(&untouched, 0xA5, sizeof(untouched));
+    StartHoldingWorker();
+    start = HostMilliseconds();
+    CHECK(NetTestRegistrySnapshot(DEVICE, PORT, &snapshot) == OS_ETIMEOUT);
+    CHECK(HostMilliseconds() - start >= NET_TEST_CALL_TIMEOUT_MILLISECONDS - 50);
+    FillCommandQueue();
+    CHECK(NetTestRegistrySnapshot(DEVICE, PORT, &snapshot) == OS_EBUSY);
+    CHECK(memcmp(&snapshot, &untouched, sizeof(snapshot)) == 0);
+    DrainCommandQueue();
+    OK(NetTestRegistrySnapshot(DEVICE, PORT, &snapshot));
+}
+
+static void
+TestSuiteCalls(void)
+{
+    OK(NetworkRuntimeStart(false));
+    TestSuiteCallsRunOnTheWorker();
+    TestSuiteCallGivesUp();
+    OK(FinishStop(NetworkRuntimeStop()));
+    PUMP_UNTIL(!g_model.Events && g_model.RxCount == 8);
 }
 
 int
@@ -1974,22 +2412,23 @@ main(void)
     TestEarlierDeadlineWins();
     BringAdapterUp();
 
-    TestLockWaitIsMeasured();
-    TestWorkerLocksOnePortAtATime();
     TestBridgeLimits();
     TestReceiveGate();
     TestFloodDelaysNothing();
     TestMessageQuota();
     TestQueryNeedsRunningRuntime();
+    TestFailedStartRemovesTheHooks();
     TestStartInstallsHooksAndReplaysState();
     TestReceiveIsReturnedToTheAdapter();
     TestTransmitReachesTheDriver();
-    TestStopWaitsForHookInsideBridge();
+    TestStopReturnsAFrameThatJustArrived();
     TestQueryNeedsRunningRuntime();
     TestFramesAfterStopAreDroppedByTheAdapter();
     TestStopWaitsForTransmitInFlight();
     TestStopKeepsTheCoreItCannotFree();
     TestInterfaceQueries();
+    TestDeviceEvents();
+    TestSuiteCalls();
     TestWorkerLoop();
     TestRegistryRemovalReachesCore();
     CheckRuntimeIsStopped();

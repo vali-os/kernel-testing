@@ -58,12 +58,16 @@ enum MachineCaller {
  * BootWidth, BootHeight: The framebuffer of the firmware. Zero for none.
  * KernelSerial: The kernel prints to a serial port itself.
  * DevicedAfter: When deviced comes up, in milliseconds after the start of syslogd.
+ * Copies: The display shows a copy of an image, as the one on the framebuffer of the
+ *         firmware does. It copies a list when the scaler takes it, and after that
+ *         only the rows that syslogd names.
  */
 struct MachineOptions {
     uint32_t BootWidth;
     uint32_t BootHeight;
     bool     KernelSerial;
     uint32_t DevicedAfter;
+    bool     Copies;
 };
 
 /**
@@ -79,10 +83,27 @@ enum MachineDriver {
 };
 
 /**
+ * What syslogd sent of update_rows.
+ * Sent: The calls that left syslogd. FirstRow and RowCount are those of the last one.
+ * Failed: The calls that found no room.
+ * NoRoom: While it is set, no call finds room. The other calls are not affected.
+ * Hook: Runs once, in the job of syslogd that makes the next call that finds no room.
+ */
+struct MachineRows {
+    uint32_t Sent;
+    uint32_t FirstRow;
+    uint32_t RowCount;
+    uint32_t Failed;
+    bool     NoRoom;
+    void     (*Hook)(void);
+};
+
+/**
  * Display: The display service. Only valid once MachineStartDisplay ran.
  * Driver: What it does.
  * DriverId: The IPC handle of its driver. Another one for each start.
- * Calls: Every call syslogd sent to a display driver, the subscribe included.
+ * Calls: Every call syslogd sent to a display driver, the subscribe included, and
+ *        update_rows not included.
  * FailCallAt: The call with this number cannot be sent, 0 for none.
  * LoseAnswerAt: The answer of the call with this number does not arrive in time.
  * CallHook: Runs in the job of syslogd right after the call with the number HookAt was
@@ -94,6 +115,8 @@ enum MachineDriver {
  * RefuseRelease: The next release_image of syslogd is answered with an error.
  * Subscribed: Whether the driver knows syslogd.
  * RefusedEvents: Events the driver could not send, as it did not know syslogd.
+ * Rows: The calls of update_rows.
+ * Copy: What is on the screen of a display that copies. NULL before its first list.
  * Boot, BootPixels: The framebuffer of the firmware.
  * Wire, WireLength: What the serial port sent.
  * Errors, Warnings: Lines of syslogd and the display service of that level.
@@ -115,6 +138,8 @@ struct Machine {
     bool                      RefuseRelease;
     bool                      Subscribed;
     uint32_t                  RefusedEvents;
+    struct MachineRows        Rows;
+    uint8_t*                  Copy;
     OSBootVideoDescriptor_t   Boot;
     uint8_t*                  BootPixels;
     char                      Wire[256 * 1024];
@@ -226,10 +251,15 @@ MachineLogged(
 
 /**
  * @brief The memory syslogd has mapped for the image that the scaler reads, or NULL when
- * the screen is off or shows an image of another client.
+ * the screen is off or shows an image of another client. A display that copies gives the
+ * copy in place of the memory.
  */
 const uint8_t*
 MachineScreen(void);
+
+/** @brief The memory of the image itself, also for a display that copies. */
+const uint8_t*
+MachineImage(void);
 
 /** @brief The mode of output 0 that the scaler shows. The screen must be on. */
 uint32_t

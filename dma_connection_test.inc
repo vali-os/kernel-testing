@@ -96,7 +96,7 @@ __TestConnectionAdmission(MSContextSecurity_t* service, MSContextSecurity_t* dri
     DMAIOMMUSimSnapshot(fixture.Sim, &before);
     assert(before.Connections == 1 && before.ReservedHardwareIDs == 2);
     assert(before.InstalledHardwareIDs == 0 && before.CachedHardwareIDs == 0);
-    assert(DMAManagerPrepareTranslatedAttachment(fixture.Manager, fixture.Domain,
+    assert(DMAManagerPrepareDomainAttachment(fixture.Manager, fixture.Domain,
         &member, &registration, &attachment) == OS_EBUSY);
     assert(registration == NULL && attachment.Value == 99);
     assert(DMATranslatedDomainConnect(NULL) == OS_EINVALPARAMS);

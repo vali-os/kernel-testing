@@ -86,6 +86,7 @@ static struct __EduTest* g_test;
 
 // Counts the delivery and wakes the test. It leaves the cause set on the
 // device on purpose, so only the kernel's mask keeps the line quiet.
+DDK_IRQ_HANDLER
 static irqstatus_t
 __Interrupt(
     _In_ InterruptFunctionTable_t* functions,

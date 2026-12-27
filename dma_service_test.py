@@ -111,8 +111,8 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         # domain and IOMMU unit checks, so those sources are linked as well.
         sources = [str(ROOT / path) for path in (
             "testing/dma_service_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
-            "kernel/memory/dma/address.c", "kernel/memory/dma/iommu/unit.c",
-            "kernel/memory/dma/translated.c", "kernel/memory/dma/iova.c",
+            "kernel/memory/dma/space/address.c", "kernel/memory/dma/iommu/unit.c",
+            "kernel/memory/dma/space/translated.c", "kernel/memory/dma/space/iova.c",
             "librt/libds/hashtable.c",
             "librt/libds/queue.c", "librt/libds/list.c", "librt/libds/rbtree.c")]
         binary = output / "native"
@@ -218,6 +218,37 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "parameters.AddressLimit = UINT64_MAX;\n    parameters.CachePolicy"),
                 ("skip repeated-event sleep", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
                  "if (eventsRead) {", "if (eventsRead && false) {"),
+                # The delays of a stop that is tried again (__TestStopRetryDelays
+                # and __TestBusyStopSleeps).
+                ("wait a second for a busy stop", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "__RetryDmaStop(host, now, __STOP_RETRY_BUSY_MS);",
+                 "__RetryDmaStop(host, now, __STOP_RETRY_FAILURE_MS);"),
+                ("retry a failed completion as fast as a busy one", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "complete stop failed: %u\", host->Device, status);\n"
+                 "            __RetryDmaStop(host, now, __STOP_RETRY_FAILURE_MS);",
+                 "complete stop failed: %u\", host->Device, status);\n"
+                 "            __RetryDmaStop(host, now, __STOP_RETRY_BUSY_MS);"),
+                ("keep the retry delay", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "    host->RetryDelay *= 2;\n", ""),
+                ("no longest retry delay", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "    if (host->RetryDelay > __STOP_RETRY_MAX_MS) {", "    if (false) {"),
+                ("retry a failure after busy answers early", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "    if (host->RetryDelay < minimumDelay) {", "    if (host->RetryDelay == 0) {"),
+                ("shorten the delay for a busy stop after a failure", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "    if (host->RetryDelay < minimumDelay) {",
+                 "    if (host->RetryDelay < minimumDelay || minimumDelay == __STOP_RETRY_BUSY_MS) {"),
+                ("keep the retry delay of a finished stop", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "        host->State = DmDmaHostStopped;\n        host->RetryDelay = 0;",
+                 "        host->State = DmDmaHostStopped;"),
+                ("sleep past the next attempt", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "if (waitUntil != NULL && OSTimestampCompare(waitUntil, &sleepUntil) < 0) {", "if (false) {"),
+                ("sleep longer than a second for a late attempt", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "if (waitUntil != NULL && OSTimestampCompare(waitUntil, &sleepUntil) < 0) {",
+                 "if (waitUntil != NULL) {"),
+                ("warn about the first busy answer", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "            if (host->RetryDelay >= __STOP_RETRY_FAILURE_MS) {", "            if (true) {"),
+                ("never warn about a busy stop", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
+                 "            if (host->RetryDelay >= __STOP_RETRY_FAILURE_MS) {", "            if (false) {"),
                 ("accept stale idle", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",
                  "events[i].Generation == entry->Binding.Result.Generation", "true"),
                 ("confirm before physical stop", "dma-recovery.c", "DMA_SERVICE_RECOVERY_SOURCE",

@@ -12,7 +12,7 @@ __declspec(dllimport) void __stdcall Sleep(unsigned long);
 
 static _Atomic(int) g_futex, g_beforeInsert, g_wakeAttempted, g_queued;
 static _Thread_local int g_irqEnabled = 1;
-static element_t g_waiter;
+static int g_waiter;
 static int g_failAllocation, g_failBlock, g_forkResult = OS_EFORKED;
 static int g_forkCalls;
 static MemorySpace_t g_space;
@@ -44,17 +44,21 @@ oserr_t GetMemorySpaceMapping(MemorySpace_t* space, vaddr_t address, int count, 
 oserr_t ThreadFork(OSAsyncContext_t* context) { (void)context; g_forkCalls++; return g_forkResult; }
 oserr_t SchedulerBlock(list_t* queue, OSTimestamp_t* deadline) {
     (void)deadline;
+    // The futex keeps its own queue and links the thread after this call.
+    CHECK(queue == NULL);
     if (g_failBlock) { return OS_EUNKNOWN; }
     atomic_store(&g_beforeInsert, 1);
     for (int i = 0; !atomic_load(&g_wakeAttempted) && i < 5000; i++) { Sleep(1); }
     CHECK(atomic_load(&g_wakeAttempted));
     // Give the waker a chance to expose the old check/enqueue gap.
     Sleep(20);
-    ELEMENT_INIT(&g_waiter, 0, &g_waiter);
-    list_append(queue, &g_waiter);
     return OS_EOK;
 }
-oserr_t SchedulerQueueObject(SchedulerObject_t* object) {
+uuid_t ThreadCurrentHandle(void) { return 1; }
+enum SchedulerReadyResult SchedulerMakeReady(SchedulerObject_t* object) {
+    CHECK(object == (SchedulerObject_t*)&g_waiter); return SchedulerReadyResult_SEND_NEEDED;
+}
+oserr_t SchedulerSendReadyObject(SchedulerObject_t* object) {
     CHECK(object == (SchedulerObject_t*)&g_waiter); atomic_store(&g_queued, 1); return OS_EOK;
 }
 void ArchThreadYield(void) {
@@ -70,7 +74,7 @@ void AsyncQueueReservationCancel(AsyncWait_t* wait) { (void)wait; abort(); }
 struct AsyncQueue* AsyncQueueComplete(AsyncWait_t* wait, oserr_t status) { (void)wait; (void)status; abort(); }
 void AsyncQueueWakeWaiters(struct AsyncQueue* queue) { (void)queue; abort(); }
 void AsyncQueueForget(AsyncWait_t* wait) { (void)wait; abort(); }
-void ReleaseGlobalHandle(uuid_t handle) { (void)handle; abort(); }
+oserr_t ReleaseGlobalHandle(uuid_t handle) { (void)handle; abort(); }
 static unsigned long __stdcall Wake(void* context) {
     (void)context;
     while (!atomic_load(&g_beforeInsert)) { Sleep(0); }

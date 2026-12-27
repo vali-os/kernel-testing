@@ -31,6 +31,7 @@
 #define __COLOR     4
 
 enum GlFault g_glFault;
+const char*  g_glRenderer = "stand-in";
 
 static struct {
     GLenum  Error;
@@ -264,7 +265,7 @@ const GLubyte*
 glGetString(
     GLenum name)
 {
-    return (const GLubyte*)(name == GL_RENDERER ? "stand-in" : "OpenGL ES 2.0 stand-in");
+    return (const GLubyte*)(name == GL_RENDERER ? g_glRenderer : "OpenGL ES 2.0 stand-in");
 }
 
 void
