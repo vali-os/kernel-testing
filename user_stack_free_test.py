@@ -84,7 +84,7 @@ QUERY_RANGE = ("    if (!MemorySpaceIsUserRange(address, length)) {\n"
                "    while (done < entries) {")
 COPY_PART = ("        osStatus = MemorySpaceCopyToUser(&attributesArray[done], &part[0], "
              "count * sizeof(unsigned int));\n")
-THREAD_CHECK = ("    if (!MemorySpaceIsUserRange(stackPointer - pageOffset, length)) {\n"
+THREAD_CHECK = ("    if (!MemorySpaceIsUserRange(pageAddress, GetMemorySpacePageSize())) {\n"
                 "        return OS_EINVALPARAMS;\n"
                 "    }\n")
 REMOVE_CLONE = "        cleanupStatus = MemorySpaceUnmap(GetCurrentMemorySpace(), copiedAddress, length);\n"
@@ -93,7 +93,62 @@ PAGE_LIST_TYPE = ("    if (memoryFlags & MAPPING_COMMIT) {\n"
 
 # Each mutation breaks one rule. The name says which. Every replaced text occurs
 # exactly once in its file.
+REMOVE_SYNC = """    if (pagesCleared != 0) {
+        MSSync(memorySpace, address, (size_t)pagesCleared * GetMemorySpacePageSize());
+    }
+"""
+REMOVE = "        __RemoveInstalledPages(memorySpace, %s, %s);\n"
+GIVE_BACK = """        if (__PMTYPE(options->PlacementFlags) != MAPPING_PHYSICAL_FIXED) {
+            FreePhysicalMemory(pageCount, &options->Pages[0]);
+            memset(&options->Pages[0], 0, (size_t)pageCount * sizeof(paddr_t));
+        }
+"""
+FREE = "            FreePhysicalMemory(pageCount, &options->Pages[0]);\n"
+CLEAR_LIST = "            memset(&options->Pages[0], 0, (size_t)pageCount * sizeof(paddr_t));\n"
+ZERO_FRAMES = """    if (flags & MAPPING_CLEAN) {
+        for (int i = 0; i < pageCount; i++) {
+            oserr = ArchMmuZeroFrame(pages[i], flags);
+            if (oserr != OS_EOK) {
+                ERROR("__CommitMapping: ArchMmuZeroFrame 0x%" PRIxIN " failed: %u", pages[i], oserr);
+                return oserr;
+            }
+        }
+    }
+
+"""
+MAP = "kernel/memory/space/map.c"
+
+STACK_CHECKS = ("    if (MemorySpaceIsUserRange(pageAbove, pageSize) &&\n        __HasMemory(memorySpace, pageAbove) &&\n"
+                "        __IsSameMapping(memorySpace, pageAddress, pageAbove)) {\n")
 MUTATIONS = (
+    ("no sync after a failed mapping (the code from before 2026-12-28)", MAP, ((REMOVE_SYNC, ""),)),
+    ("sync after a failed mapping although nothing was removed", MAP,
+     (("    if (pageCount == 0) {\n        return;\n    }\n", ""), (REMOVE_SYNC, REMOVE_SYNC.replace("pagesCleared != 0", "true")))),
+    ("sync of one page after a failed mapping", MAP, ((REMOVE_SYNC, REMOVE_SYNC.replace("(size_t)pagesCleared * ", "")),)),
+    ("sync before the pages are removed", MAP,
+     ((REMOVE_SYNC, ""), ("    oserr = ArchMmuClearVirtualPages(\n", "    MSSync(memorySpace, address, (size_t)pageCount * GetMemorySpacePageSize());\n"
+                                                                    "    oserr = ArchMmuClearVirtualPages(\n"))),
+    ("frames of a failed mapping not given back (the code from before 2026-12-28)", MAP, ((GIVE_BACK, ""),)),
+    ("frames of a failed mapping given back before the sync", MAP,
+     ((GIVE_BACK, ""), (REMOVE % ("address", "pagesUpdated"),
+                        "        FreePhysicalMemory(pageCount, pages);\n" + REMOVE % ("address", "pagesUpdated")))),
+    ("frames that the caller supplied given back", MAP,
+     ((GIVE_BACK, GIVE_BACK.replace("__PMTYPE(options->PlacementFlags) != MAPPING_PHYSICAL_FIXED", "true")),)),
+    ("frames of a failed mapping given back twice", MAP, ((GIVE_BACK, GIVE_BACK.replace(FREE, FREE + FREE)),)),
+    ("frames that were given back still in the list", MAP, ((GIVE_BACK, GIVE_BACK.replace(CLEAR_LIST, "")),)),
+    ("a failed reservation stays", MAP, ((REMOVE % ("virtualBase", "pagesReserved"), ""),)),
+    ("a failed commit stays", MAP, ((REMOVE % ("address", "pagesUpdated"), ""),)),
+    ("a failed contiguous mapping stays", MAP, ((REMOVE % ("virtualStart", "pagesUpdated"), ""),)),
+    ("clean pages mapped and never zeroed", MAP, ((ZERO_FRAMES, ""),)),
+    ("clean pages zeroed after they are mapped", MAP,
+     ((ZERO_FRAMES, ""),
+      ("    }\n    return oserr;\n}\n\nstatic oserr_t\n__ContiguousMapping(",
+       "    }\n" + ZERO_FRAMES + "    return oserr;\n}\n\nstatic oserr_t\n__ContiguousMapping("))),
+    ("only the first clean page zeroed", MAP,
+     ((ZERO_FRAMES, ZERO_FRAMES.replace("i < pageCount", "i < 1")),)),
+    ("every new page zeroed", MAP, ((ZERO_FRAMES, ZERO_FRAMES.replace("(flags & MAPPING_CLEAN)", "(true)")),)),
+    ("pages mapped although they could not be zeroed", MAP,
+     ((ZERO_FRAMES, ZERO_FRAMES.replace("                return oserr;\n", "")),)),
     ("guard page never freed", ALLOCATIONS, ((GUARD_CHECK, "    if (false) {"),)),
     ("guard page marked as freed at creation", ALLOCATIONS,
      (("    allocation->MemorySpace = memorySpace;\n",
@@ -222,8 +277,6 @@ MUTATIONS = (
     ("a later stop reported as a missing range", SYSCALLS,
      (("(osStatus == OS_ENOENT && done != 0) ? OS_EINCOMPLETE : osStatus;", "osStatus;"),)),
     ("any thread memory cloned", SYSCALLS, ((THREAD_CHECK, ""),)),
-    ("only the first byte of thread memory checked", SYSCALLS,
-     ((THREAD_CHECK, THREAD_CHECK.replace("length", "1")),)),
     ("unreported thread memory kept", SYSCALLS, ((REMOVE_CLONE, "        cleanupStatus = OS_EOK;\n"),)),
     ("thread memory reported directly", SYSCALLS,
      (("        status = MemorySpaceCopyToUser(topOfStack, &top, sizeof(void*));\n",
@@ -240,6 +293,36 @@ MUTATIONS = (
                                               "(memoryFlags & MAPPING_COMMIT) && !(memoryFlags & MAPPING_STACK)")),)),
     ("page list not freed", "kernel/api/memory.c",
      (("    kfree(pages);\n    return oserr;\n", "    return oserr;\n"),)),
+    ("always two pages (the code from before 2026-12-28)", SYSCALLS,
+     ((STACK_CHECKS, STACK_CHECKS.replace("if (", "if ((").replace("pageAbove)) {", "pageAbove)) || true) {")),)),
+    ("always one page of a crashed stack", SYSCALLS,
+     ((STACK_CHECKS, STACK_CHECKS.replace("pageAbove)) {", "pageAbove) && false) {")),)),
+    ("page above a crashed stack not checked for user memory", SYSCALLS,
+     (("    if (MemorySpaceIsUserRange(pageAbove, pageSize) &&\n        __HasMemory(",
+       "    if (__HasMemory("),)),
+    ("page above a crashed stack not checked for memory", SYSCALLS,
+     (("        __HasMemory(memorySpace, pageAbove) &&\n", ""),)),
+    ("page of another mapping above a crashed stack", SYSCALLS,
+     (("        __IsSameMapping(memorySpace, pageAddress, pageAbove)) {",
+       "        (__IsSameMapping(memorySpace, pageAddress, pageAbove) || true)) {"),)),
+    ("reserved page above a crashed stack taken as memory", SYSCALLS,
+     (("(attributes & MAPPING_COMMIT) != 0;", "attributes != 0;"),)),
+    ("failed attribute lookup of a crashed stack taken as memory", SYSCALLS,
+     (("    unsigned int attributes = 0;\n    oserr_t      status;\n\n    // An address",
+       "    unsigned int attributes = MAPPING_COMMIT;\n    oserr_t      status;\n\n    // An address"),
+      ("    return status == OS_EOK && (attributes",
+       "    return status != OS_EOK || (attributes"))),
+    ("memory without a record never the same mapping", SYSCALLS,
+     (("        return firstStatus == secondStatus;\n", "        return false;\n"),)),
+    ("memory with and without a record taken as one mapping", SYSCALLS,
+     (("        return firstStatus == secondStatus;\n", "        return true;\n"),)),
+    ("stack pointer without memory not refused first", SYSCALLS,
+     (("    if (!__HasMemory(ThreadMemorySpace(thread), pageAddress)) {\n", "    if (false) {\n"),)),
+    ("top of a crashed stack always two pages up", SYSCALLS,
+     (("    top = (void*)(copiedAddress + length);\n",
+       "    top = (void*)(copiedAddress + 2 * GetMemorySpacePageSize());\n"),)),
+    ("clone of a crashed stack removed with the wrong length", SYSCALLS,
+     ((REMOVE_CLONE, REMOVE_CLONE.replace("length", "2 * GetMemorySpacePageSize()")),)),
 )
 
 

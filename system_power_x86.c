@@ -20,7 +20,7 @@
  */
 
 #ifndef HOOK_SOURCE
-#define HOOK_SOURCE "../kernel/arch/x86/components/power.c"
+#define HOOK_SOURCE "../kernel/arch/x86/power/power.c"
 #endif
 
 #include HOOK_SOURCE

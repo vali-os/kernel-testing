@@ -42,6 +42,10 @@ MUTATIONS = [
      '(controller->HccParams1 & XHCI_HCCPARAMS1_CSZ) ? 32 : 32;', '64-byte contexts are ignored'),
     ('controller.c', '            WRITE_VOLATILE(*capability, value | XHCI_LEGSUP_OS_OWNED);\n', '',
      'the firmware handoff does not ask for the controller'),
+    ('controller.c', '    if (controller->Base.PortCount > USB_MAX_PORTS) {',
+     '    if (controller->Base.PortCount > 16) {', 'root ports above 16 are not used'),
+    ('controller.c', '        controller->Base.PortCount = USB_MAX_PORTS;\n', '',
+     'a controller with more ports than usbd can hold is not limited'),
     ('dwc3.c', '    DEBUG("XHCI %u: DWC3 core GSNPSID',
      '    DeviceIoWrite(registers, DWC3_GLOBAL_BASE + DWC3_GCTL_OFFSET, control, 4);\n'
      '    DEBUG("XHCI %u: DWC3 core GSNPSID', 'the identity log writes GCTL'),

@@ -112,8 +112,8 @@ void             SystemTimerStall(OSTimestamp_t* deadline) { (void)deadline; abo
 void             WriteVolatileMemory(volatile void* pointer, void* data, size_t length) { (void)pointer; (void)data; (void)length; abort(); }
 void*            kmalloc(size_t size) { return malloc(size); }
 void             kfree(void* memory) { free(memory); }
-irqstate_t       InterruptDisable(void) { return 0; }
-irqstate_t       InterruptRestoreState(irqstate_t state) { return state; }
+irqstate_t       ArchIrqStateDisable(void) { return 0; }
+irqstate_t       ArchIrqStateRestore(irqstate_t state) { return state; }
 uuid_t           ArchGetProcessorCoreId(void) { return g_currentCore; }
 SystemCpuCore_t* GetProcessorCore(uuid_t coreId) { return (SystemCpuCore_t*)&g_cores[coreId]; }
 SystemCpuCore_t* CpuCoreCurrent(void) { return GetProcessorCore(g_currentCore); }

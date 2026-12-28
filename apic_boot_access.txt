@@ -102,7 +102,9 @@ ioapic0 read register 1
 ioapic0 read pin 0
 penalty 0
 ioapic0 read pin 0
-penalty 0
+ioapic0 write pin 0 10700
+ioapic0 read pin 0
+ioapic0 write pin 0 10000
 ioapic0 read pin 1
 ioapic0 write pin 1 10000
 ioapic0 read pin 2
@@ -114,7 +116,6 @@ ioapic0 write pin 3 10000
 ioapic0 read pin 4
 ioapic0 write pin 4 10000
 ioapic0 read pin 5
-penalty 5
 ioapic0 read pin 6
 ioapic0 write pin 6 10000
 ioapic0 read pin 7
@@ -214,7 +215,9 @@ ioapic0 read register 1
 ioapic0 read pin 0
 penalty 0
 ioapic0 read pin 0
-penalty 0
+ioapic0 write pin 0 10700
+ioapic0 read pin 0
+ioapic0 write pin 0 10000
 ioapic0 read pin 1
 ioapic0 write pin 1 10000
 ioapic0 read pin 2
@@ -226,7 +229,6 @@ ioapic0 write pin 3 10000
 ioapic0 read pin 4
 ioapic0 write pin 4 10000
 ioapic0 read pin 5
-penalty 5
 ioapic0 read pin 6
 ioapic0 write pin 6 10000
 ioapic0 read pin 7
@@ -835,7 +837,9 @@ ioapic0 read register 1
 ioapic0 read pin 0
 penalty 0
 ioapic0 read pin 0
-penalty 0
+ioapic0 write pin 0 10700
+ioapic0 read pin 0
+ioapic0 write pin 0 10000
 ioapic0 read pin 1
 ioapic0 write pin 1 10000
 ioapic0 read pin 2
@@ -847,7 +851,6 @@ ioapic0 write pin 3 10000
 ioapic0 read pin 4
 ioapic0 write pin 4 10000
 ioapic0 read pin 5
-penalty 5
 ioapic0 read pin 6
 ioapic0 write pin 6 10000
 ioapic0 read pin 7
@@ -1034,6 +1037,9 @@ ioapic0 read register 1
 ioapic0 read pin 0
 penalty 24
 ioapic0 read pin 0
+ioapic0 write pin 0 10700
+ioapic0 read pin 0
+ioapic0 write pin 0 10000
 ioapic0 read pin 1
 ioapic0 write pin 1 10000
 ioapic0 read pin 2
@@ -1141,7 +1147,9 @@ ioapic0 read register 1
 ioapic0 read pin 0
 penalty 0
 ioapic0 read pin 0
-penalty 0
+ioapic0 write pin 0 10700
+ioapic0 read pin 0
+ioapic0 write pin 0 10000
 ioapic0 read pin 1
 ioapic0 write pin 1 10000
 ioapic0 read pin 2
@@ -1153,7 +1161,6 @@ ioapic0 write pin 3 10000
 ioapic0 read pin 4
 ioapic0 write pin 4 10000
 ioapic0 read pin 5
-penalty 5
 ioapic0 read pin 6
 ioapic0 write pin 6 10000
 ioapic0 read pin 7

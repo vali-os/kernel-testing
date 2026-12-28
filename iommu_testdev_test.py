@@ -8,8 +8,8 @@ must also match what testing/virtio_boot.py --iommu-testdev looks for. The
 same sources are compiled for every Vali target if the Vali compiler is there.
 
 Everything runs twice: for the driver with its five cases, and for a build with
-TESTDEV_RESERVED_ADDRESS, which adds case 6. The boot runner does not know that
-case, so only the lines of the first build are compared with it.
+TESTDEV_RESERVED_ADDRESS, which adds case 6. The lines of both builds are compared
+with the boot runner.
 
 Set CC to the host compiler and VALI_CLANG to the Vali compiler.
 --mutation-check changes the driver in ways the test must catch.
@@ -156,15 +156,17 @@ def check_headers(flags, output):
         subprocess.run(flags + ['-fsyntax-only', str(probe)], check=True)
 
 
-def check_log_lines(binary, environment):
-    """The lines of a passing run must be the ones the boot runner looks for."""
-    for route in ('translated', 'direct'):
+def check_log_lines(binary, environment, routes, reserved=None):
+    """The lines of a passing run must be the ones the boot runner looks for.
+    reserved is the reserved memory of a build with case 6."""
+    for route in routes:
         text = subprocess.run([str(binary), 'log', route], env=environment, capture_output=True, text=True,
                               check=True, timeout=30).stdout
-        _, problems = virtio_boot.parse_testdev_cases(text, route == 'translated')
+        _, problems = virtio_boot.parse_testdev_cases(text, route == 'translated', reserved)
         if problems:
             raise RuntimeError(f'The boot runner refuses the lines of a {route} run: {problems}\n{text}')
-    print('iommu-testdev driver: the boot runner accepts its lines', flush=True)
+    print(f'iommu-testdev driver: the boot runner accepts its lines ({", ".join(routes)}'
+          f'{", with case 6" if reserved else ""})', flush=True)
 
 
 def cross_compile(output):
@@ -221,9 +223,11 @@ def main():
         check_headers(flags, output)
         build(flags + RESERVED, DRIVER, binary)
         subprocess.run([str(binary)], env=environment, check=True, timeout=30)
+        # The boot runner has no case for this build without an IOMMU.
+        check_log_lines(binary, environment, ('translated',), virtio_boot.TESTDEV_RESERVED_MEMORY)
         build(flags, DRIVER, binary)
         subprocess.run([str(binary)], env=environment, check=True, timeout=30)
-        check_log_lines(binary, environment)
+        check_log_lines(binary, environment, ('translated', 'direct'))
         cross_compile(output)
         if args.mutation_check:
             mutation_check(flags, output, environment)

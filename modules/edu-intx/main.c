@@ -17,7 +17,8 @@
  *
  * QEMU EDU INTx test driver, built only with VALI_PCI_INTX_SELFTEST.
  * Binds QEMU's 1234:11e8 device and raises its PCI INTx pin through the normal
- * deviced/libddk path.
+ * deviced/libddk path. With VALI_X86_SMEP_SELFTEST it is built instead to make the kernel
+ * use the memory of a program at the end (see program-access.h).
  * Register definitions: https://www.qemu.org/docs/master/specs/edu.html
  */
 #include <ddk/interrupts/pci.h>
@@ -31,6 +32,7 @@
 #include <threads.h>
 #include <time.h>
 #include <ctt_driver_service_server.h>
+#include "program-access.h"
 
 extern gracht_server_t *__crt_get_module_server(void);
 struct ioset_event;
@@ -41,6 +43,9 @@ struct __EduTest {
     DeviceInterrupt_t Interrupt;
     _Atomic(unsigned int) Count;
     int Acquired;
+#if defined(EDU_PROGRAM_ACCESS)
+    struct ProgramAccess Access;
+#endif
 };
 
 // If cleanup fails, keep resources alive for any fast handler still mapped.
@@ -61,6 +66,17 @@ __Interrupt(
         return IRQSTATUS_NOT_HANDLED;
     }
     functions->WriteIoSpace(io, 0x64, pending, 4);
+#if defined(EDU_PROGRAM_ACCESS)
+    // NEVER COPY THIS INTO A DRIVER. A fast handler must call nothing but its function
+    // table. This one calls a function in the memory of the driver process on purpose, to
+    // show that SMEP stops the kernel here.
+    struct ProgramAccess* access = (struct ProgramAccess*)INTERRUPT_RESOURCE(resources, 1);
+    ProgramFunction_t     function = (ProgramFunction_t)atomic_load(&access->Address);
+    if (function != NULL) {
+        function();
+        atomic_store(&access->Address, 0);
+    }
+#endif
     atomic_fetch_add(count, 1);
     return IRQSTATUS_HANDLED;
 }
@@ -141,6 +157,13 @@ __Run(
     if (status != OS_EOK) {
         return status;
     }
+#if defined(EDU_PROGRAM_ACCESS)
+    status = DeviceInterruptAddMemoryResource(&test->Interrupt, 0,
+        (uintptr_t)&test->Access, sizeof(test->Access), 0);
+    if (status != OS_EOK) {
+        return status;
+    }
+#endif
     status = DeviceInterruptEnable(&test->Interrupt);
     if (status != OS_EOK) {
         return status;
@@ -160,7 +183,15 @@ __Run(
             return status;
         }
     }
-    return atomic_load(&test->Count) == 32 ? OS_EOK : OS_EUNKNOWN;
+    if (atomic_load(&test->Count) != 32) {
+        return OS_EUNKNOWN;
+    }
+#if defined(EDU_PROGRAM_ACCESS)
+    // The interrupt works, so the next one can try the access.
+    return ProgramAccessRun(&test->Access, &test->Device->IoSpaces[0]);
+#else
+    return OS_EOK;
+#endif
 }
 
 void

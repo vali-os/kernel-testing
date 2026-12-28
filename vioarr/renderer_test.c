@@ -73,7 +73,8 @@ enum ShaderFault {
     SHADER_FAULT_NONE,
     SHADER_FAULT_COMPILE,
     SHADER_FAULT_LINK,
-    SHADER_FAULT_UNIFORM
+    SHADER_FAULT_UNIFORM,
+    SHADER_FAULT_LARGEST_TEXTURE // no shader, but found when the canvas is made as well
 };
 
 static const char*      g_caseName = "canvas-create";
@@ -178,6 +179,7 @@ void   __real_glDeleteShader(GLuint shader);
 void   __real_glDeleteProgram(GLuint program);
 void   __real_glShaderSource(GLuint shader, GLsizei count, const GLchar* const* text, const GLint* length);
 void   __real_glGetProgramiv(GLuint program, GLenum name, GLint* value);
+void   __real_glGetIntegerv(GLenum name, GLint* value);
 void   __real_glGetShaderInfoLog(GLuint shader, GLsizei size, GLsizei* length, GLchar* text);
 void   __real_glGetProgramInfoLog(GLuint program, GLsizei size, GLsizei* length, GLchar* text);
 GLint  __real_glGetUniformLocation(GLuint program, const GLchar* name);
@@ -239,6 +241,15 @@ __wrap_glGetProgramiv(GLuint program, GLenum name, GLint* value)
     __real_glGetProgramiv(program, name, value);
     if (name == GL_LINK_STATUS && __IsFaultDue(SHADER_FAULT_LINK)) {
         *value = GL_FALSE;
+    }
+}
+
+void
+__wrap_glGetIntegerv(GLenum name, GLint* value)
+{
+    __real_glGetIntegerv(name, value);
+    if (name == GL_MAX_TEXTURE_SIZE && __IsFaultDue(SHADER_FAULT_LARGEST_TEXTURE)) {
+        *value = 0;
     }
 }
 
@@ -620,6 +631,7 @@ __TestTextureSizeRefused(vioarr_canvas_t* canvas)
 
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &largest);
     __BeginLogCapture();
+    CHECK(largest > 0 && vioarr_canvas_largest_texture(canvas) == largest);
     CHECK(vioarr_texture_create(canvas, largest + 1, 1, WM_PIXEL_FORMAT_A8B8G8R8, 0) == NULL);
     CHECK(__EndLogCapture("creating a texture"));
 
@@ -1086,6 +1098,14 @@ __TestShaderUniform(vioarr_canvas_t* unused)
     }
 }
 
+/** Without this size no buffer of a client could be checked. */
+static void
+__TestNoLargestTexture(vioarr_canvas_t* unused)
+{
+    (void)unused;
+    __CheckShaderFault(SHADER_FAULT_LARGEST_TEXTURE, 0, "the largest texture has the size 0");
+}
+
 /**
  * An error that the setup of a screen left behind must not stop the canvas.
  */
@@ -1136,6 +1156,7 @@ static const struct {
     { "shader-compile", __TestShaderCompile },
     { "shader-link", __TestShaderLink },
     { "shader-uniform", __TestShaderUniform },
+    { "no-largest-texture", __TestNoLargestTexture },
     { "earlier-error", __TestEarlierError }
 };
 

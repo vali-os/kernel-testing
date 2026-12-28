@@ -15,7 +15,23 @@
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)
 uintptr_t Arm64MapDevice(uint64_t physical, uint64_t length);
-#include "../../kernel/arch/aarch64/boards/rpi/interrupts/bcm2711-msi.c"
+
+// The backend's unregister of its parent. The undo of a failed start is its only
+// caller, and the tests can refuse it.
+static int g_failUnregister;
+
+static oserr_t
+__BackendUnregister(uuid_t id)
+{
+    return g_failUnregister ? OS_EUNKNOWN : InterruptUnregister(id);
+}
+
+#ifndef BCM2711_MSI_SOURCE
+#define BCM2711_MSI_SOURCE "../../kernel/arch/aarch64/boards/rpi/interrupts/bcm2711-msi.c"
+#endif
+#define InterruptUnregister __BackendUnregister
+#include BCM2711_MSI_SOURCE
+#undef InterruptUnregister
 
 static uint32_t g_registers[BCM2711_MSI_REGISTER_LENGTH / 4];
 static unsigned int g_writes;
@@ -102,7 +118,7 @@ __Child(InterruptFunctionTable_t* functions, void* context)
     uuid_t id;
 
     (void)functions;
-    CHECK(g_active && atomic_load(&g_interruptReaders) == 2);
+    CHECK(g_active && __CountWalks() == 2);
     CHECK(!(g_registers[0x4500 / 4] & bit));
     g_seen |= bit;
     g_handlerCalls++;
@@ -133,7 +149,7 @@ __Dispatch(uint32_t incoming, uint32_t expected)
     g_registers[0x4500 / 4] |= incoming;
     InterruptHandle(NULL, 180);
     CHECK(g_seen == expected && g_ackCalls == acks + 1);
-    CHECK(!g_active && atomic_load(&g_interruptReaders) == 0);
+    CHECK(!g_active && __CountWalks() == 0);
 }
 
 static void
@@ -316,6 +332,51 @@ __TestReceiver(SystemInterruptController_t* domain, uint64_t base, unsigned int 
     CHECK(g_liveDescriptors == baseline);
 }
 
+// Runs a start that must fail with status. The step that failed logs one error
+// with text in it.
+static void
+__CheckFailedStart(
+    _In_ const DeviceTree_t* tree,
+    _In_ uint32_t            gicId,
+    _In_ oserr_t             status,
+    _In_ const char*         text)
+{
+    __CaptureDiagnostics(text, OSSYSLOGLEVEL_ERROR);
+    CHECK(Arm64Bcm2711MsiInitialize(tree, gicId, 1020) == status);
+    g_captureDiagnostics = 0;
+    CHECK(g_matchingDiagnostics == 1);
+}
+
+// The message controller can't be registered, and then the parent can't be
+// unregistered. Its reservation still names the context, so the context stays.
+static void
+__TestFailedUndo(
+    _In_ const DeviceTree_t* tree,
+    _In_ uint32_t            gicId)
+{
+    struct __BcmMsiController* controller;
+    SystemInterrupt_t*         entry;
+    unsigned int               baseline = g_liveDescriptors;
+
+    g_allocationCalls = 0;
+    g_failAllocationCall = 3;
+    g_failUnregister = 1;
+    __CheckFailedStart(tree, gicId, OS_EOOM, "parent interrupt 180 can't be unregistered");
+    g_failUnregister = 0;
+    g_failAllocationCall = 0;
+
+    entry = atomic_load(&__TableEntry(180)->Descriptor);
+    CHECK(entry != NULL && entry->DispatchHandler == __BcmMsiInterrupt);
+    CHECK(g_liveDescriptors == baseline + 2);
+    controller = entry->DispatchContext;
+    CHECK(controller->ParentId == entry->Id && controller->Registers == (uintptr_t)g_registers);
+
+    // Only the test gives them back.
+    CHECK(InterruptUnregister(entry->Id) == OS_EOK);
+    kfree(controller);
+    CHECK(g_liveDescriptors == baseline);
+}
+
 int
 main(int argc, char** argv)
 {
@@ -333,6 +394,10 @@ main(int argc, char** argv)
     InterruptDescriptor_t occupied = { .Line = 180, .Pin = INTERRUPT_NONE };
     InterruptMessageControllerIdentity_t query = { .Version = 1,
         .Kind = InterruptMessageControllerKindDeviceTree };
+    // The step that makes each allocation of the start.
+    static const char* const allocationErrors[] = {
+        "out of memory", "parent interrupt 180 can't be reserved", "the message controller can't be registered"
+    };
     unsigned int baseline;
     unsigned int index;
     uuid_t id;
@@ -370,24 +435,30 @@ main(int argc, char** argv)
         for (index = 1; index <= 3; index++) {
             g_allocationCalls = 0;
             g_failAllocationCall = index;
-            CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EOOM);
+            __CheckFailedStart(tree, gic->Phandle, OS_EOOM, allocationErrors[index - 1]);
             g_failAllocationCall = 0;
             CHECK(g_liveDescriptors == baseline && gicController->Link == NULL);
         }
         g_failMap = 1;
-        CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EOOM);
+        __CheckFailedStart(tree, gic->Phandle, OS_EOOM, "registers at 0xfd500000 can't be mapped");
         g_failMap = 0;
         CHECK(g_liveDescriptors == baseline);
+        __CheckFailedStart(tree, 0x7fffffff, OS_EINVALPARAMS, "is not in the device tree");
+        __TestFailedUndo(tree, gic->Phandle);
+        CHECK(gicController->Link == NULL);
         // The aggregate parent must be exclusive, even before the receiver is
         // initialized. A failed claim must leave the previous owner intact.
         CHECK(InterruptReserve(&occupied, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &occupiedId) == OS_EOK);
-        CHECK(Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020) == OS_EBUSY);
+        __CheckFailedStart(tree, gic->Phandle, OS_EBUSY, "parent interrupt 180 can't be reserved");
         CHECK(atomic_load(&__TableEntry(180)->Descriptor)->Id == occupiedId);
         CHECK(InterruptUnregister(occupiedId) == OS_EOK);
         CHECK(g_liveDescriptors == baseline);
     }
+    __CaptureDiagnostics("BCM2711 MSI", OSSYSLOGLEVEL_ERROR);
     status = Arm64Bcm2711MsiInitialize(tree, gic->Phandle, 1020);
+    g_captureDiagnostics = 0;
     CHECK(status == (oserr_t)atoi(argv[2]) && g_writes == 0);
+    CHECK(g_matchingDiagnostics == (status == OS_EOK ? 0 : 1));
     domain = gicController->Link;
     CHECK((domain != NULL) == !!atoi(argv[3]));
     if (domain) {

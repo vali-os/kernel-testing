@@ -65,13 +65,13 @@ void TestRegionMutexUnlock(void)
     __CheckInterruptPoint();
 }
 
-irqstate_t InterruptDisable(void)
+irqstate_t ArchIrqStateDisable(void)
 {
     bool previous = g_irqDisabled;
     g_irqDisabled = true;
     return previous;
 }
-irqstate_t InterruptRestoreState(irqstate_t state)
+irqstate_t ArchIrqStateRestore(irqstate_t state)
 {
     assert(g_irqDisabled);
     g_irqDisabled = state;

@@ -13,7 +13,7 @@
 #endif
 
 #ifndef AMD64_CONTEXT_SOURCE
-#define AMD64_CONTEXT_SOURCE "../kernel/arch/x86/x64/context.c"
+#define AMD64_CONTEXT_SOURCE "../kernel/arch/x86/thread/context-x64.c"
 #endif
 #include AMD64_CONTEXT_SOURCE
 
@@ -37,8 +37,8 @@ static unsigned int  g_heapAllocations;
 static oserr_t       g_mapStatus;
 static oserr_t       g_commitStatus;
 static int           g_failHeap;
-static unsigned char g_original[16384] __attribute__((aligned(4096)));
-static unsigned char g_cached[16384] __attribute__((aligned(4096)));
+static unsigned char g_original[THREADING_KERNEL_STACK_SIZE] __attribute__((aligned(4096)));
+static unsigned char g_cached[THREADING_KERNEL_STACK_SIZE] __attribute__((aligned(4096)));
 
 // Stack cache replacement. By default the cache is empty and refuses stacks,
 // so the tests above it see the plain map and unmap path.
@@ -492,7 +492,7 @@ main(void)
     __TestBounds();
     __TestStackCache();
     __TestInterceptor();
-    CHECK(THREADING_KERNEL_STACK_SIZE == 16384);
+    CHECK(THREADING_KERNEL_STACK_SIZE == 32768);
     puts("AMD64 stacks: full kernel/fork backing, lazy user stacks, bounds, cleanup, stack cache and signal frames passed");
     return 0;
 }

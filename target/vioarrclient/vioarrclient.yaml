@@ -1,0 +1,6 @@
+# Service manifest of the window client test (testing/target/vioarrclient).
+# Only test images built by testing/sdtransfer_image.py --program vioarr carry it.
+service:
+  # The API path the service registers. The test offers no API, but every
+  # service needs a path of its own.
+  path: /service/vioarrclient

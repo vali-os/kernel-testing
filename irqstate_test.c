@@ -1,4 +1,4 @@
-// Run the five functions of kernel/include/arch/irqstate.h of one architecture
+// Run the five functions of kernel/include/arch/interrupts.h of one architecture
 // against a model of the CPU's interrupt mask. irqstate_test.py builds the file
 // once for each architecture:
 //   TEST_ARM64  the functions of kernel/arch/aarch64/interrupts/interrupts.c, cut
@@ -8,7 +8,7 @@
 //               assembly functions __cli, __sti and __getflags
 // The mask of AArch64 has four bits. The model keeps the other three in view, as
 // only the IRQ bit may ever change.
-#include <arch/irqstate.h>
+#include <arch/interrupts.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -129,14 +129,14 @@ __HardwareOthers(void)
 #error "Build with TEST_ARM64 or TEST_X86"
 #endif
 
-// The mask must be as given, and InterruptIsDisabled must agree with it.
+// The mask must be as given, and ArchIrqStateIsDisabled must agree with it.
 static void
 __CheckHardware(
     _In_ int      enabled,
     _In_ unsigned others)
 {
     CHECK(__HardwareEnabled() == enabled && __HardwareOthers() == others);
-    CHECK(InterruptIsDisabled() == !enabled);
+    CHECK(ArchIrqStateIsDisabled() == !enabled);
     CHECK(__HardwareEnabled() == enabled && __HardwareOthers() == others);
 }
 
@@ -153,25 +153,25 @@ __CheckRestore(
     irqstate_t previous;
 
     __SetHardware(savedEnabled, savedOthers);
-    state = InterruptSaveState();
+    state = ArchIrqStateSave();
     __CheckHardware(savedEnabled, savedOthers);
 
     __SetHardware(currentEnabled, currentOthers);
-    previous = InterruptRestoreState(state);
+    previous = ArchIrqStateRestore(state);
     __CheckHardware(savedEnabled, currentOthers);
 
     // The answer of the restore brings the state before it back.
-    InterruptRestoreState(previous);
+    ArchIrqStateRestore(previous);
     __CheckHardware(currentEnabled, currentOthers);
 
     // Disable and enable answer a state that can be restored as well.
-    state = InterruptDisable();
+    state = ArchIrqStateDisable();
     __CheckHardware(0, currentOthers);
-    InterruptRestoreState(state);
+    ArchIrqStateRestore(state);
     __CheckHardware(currentEnabled, currentOthers);
-    state = InterruptEnable();
+    state = ArchIrqStateEnable();
     __CheckHardware(1, currentOthers);
-    InterruptRestoreState(state);
+    ArchIrqStateRestore(state);
     __CheckHardware(currentEnabled, currentOthers);
 }
 

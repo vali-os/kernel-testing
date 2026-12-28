@@ -13,9 +13,12 @@ and that the check accepts level lines only. It also checks that SetEnabled
 turns an I/O APIC pin off with its mask bit alone, so that the pin follows a
 level line while it is off, that a new reservation of the pin gets its own
 trigger and vector, that an installed pin with another vector is a fatal error,
-and that a level ISA line sets its ELCR bit in both modes. The trigger and polarity
+that an SMI entry of the firmware is replaced with one warning,
+that a line of a second I/O APIC uses the pin counted from its first GSI, and that
+a level ISA line sets its ELCR bit in both modes. The trigger and polarity
 of a line that firmware describes must be the ones firmware gives, also when a MADT
-override describes it. A line without a description keeps its defaults: the ELCR
+override describes it. A line from a legacy ACPI descriptor is edge, active high
+unless it has an override. A line without a description keeps its defaults: the ELCR
 for an ISA line, and level, active low for every other line.
 
 Set CC to the compiler (clang by default)."""
@@ -24,6 +27,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+import x86_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
@@ -56,7 +61,7 @@ MUTATIONS = [
     ('APICIO_SOURCE', '    X86InterruptLock();\n    existing = __ReadIoEntry(ioApicBase, pin);\n',
      '    existing = __ReadIoEntry(ioApicBase, pin);\n    X86InterruptLock();\n',
      'the install reads outside the lock'),
-    ('APICIO_SOURCE', '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApicBase, pin, entry);',
+    ('APICIO_SOURCE', '    if ((existing & APIC_MASKED) || ApicIsSmiEntry(existing)) {\n        __WriteIoEntry(ioApicBase, pin, entry);',
      '    if (1) {\n        __WriteIoEntry(ioApicBase, pin, entry);', 'the install overwrites an installed pin'),
     ('APICIO_SOURCE', '    __WriteIoEntry(ioApicBase, pin, original);\n', '    __WriteIoEntry(ioApicBase, pin, original & ~APIC_MASKED);\n',
      'the EOI of an old I/O APIC drops the mask'),
@@ -71,8 +76,8 @@ MUTATIONS = [
      'the disable drops the trigger'),
     ('LINES_SOURCE', '        ApicMaskIoEntry(ioApic->Registers, pin);\n        return OS_EOK;', '        return OS_EOK;',
      'the disable leaves the pin on'),
-    ('APICIO_SOURCE', '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApicBase, pin, entry);',
-     '    if (existing & APIC_MASKED) {\n        __WriteIoEntry(ioApicBase, pin, existing == APIC_MASKED ? entry : existing & ~(uint64_t)APIC_MASKED);',
+    ('APICIO_SOURCE', '    if ((existing & APIC_MASKED) || ApicIsSmiEntry(existing)) {\n        __WriteIoEntry(ioApicBase, pin, entry);',
+     '    if ((existing & APIC_MASKED) || ApicIsSmiEntry(existing)) {\n        __WriteIoEntry(ioApicBase, pin, existing == APIC_MASKED ? entry : existing & ~(uint64_t)APIC_MASKED);',
      'an enable reuses the entry of an earlier reservation'),
     ('PIC_SOURCE', '    X86InterruptLock();\n\n    if (g_elcrInitialized == 1 && LevelTriggered != -1) {',
      '\n    if (g_elcrInitialized == 1 && LevelTriggered != -1) {',
@@ -82,21 +87,24 @@ MUTATIONS = [
     ('LINES_SOURCE', EDGE_PIN_CHECK, '    if (0) {', 'an edge pin accepted'),
     ('LINES_SOURCE', EDGE_PIN_CHECK, '    if (__GetTriggerFlags(resource) != (APIC_LEVEL_TRIGGER | APIC_ACTIVE_LOW)) {',
      'a level, active high pin refused for a one-shot line'),
-    ('LINES_SOURCE', '    status = __FindIoApicPin(context, resource, &pin);\n    if (status != OS_EOK) {\n        return status;\n    }\n',
-     '', 'a line without an I/O APIC pin accepted'),
+    ('LINES_SOURCE', '= resource->ControllerLine;', '= resource->Line;', 'the enable uses the GSI as the pin'),
+    ('LINES_SOURCE', 'ApicMaskIoEntry(ioApic->Registers, resource->ControllerLine);',
+     'ApicMaskIoEntry(ioApic->Registers, resource->Line);', 'the mask uses the GSI as the pin'),
+    ('LINES_SOURCE', 'ApicUnmaskIoEntry(ioApic->Registers, resource->ControllerLine);',
+     'ApicUnmaskIoEntry(ioApic->Registers, resource->Line);', 'the unmask uses the GSI as the pin'),
     ('LINES_SOURCE', ' && PicIsElcrPresent())) {', ')) {', 'a PIC line without the ELCR accepted'),
     ('LINES_SOURCE', EDGE_PIC_CHECK, '    if (0) {', 'an edge PIC line accepted'),
-    ('LINES_SOURCE', '        return;\n    }\n    ApicMaskIoEntry(ioApic->Registers, pin);',
-     '        return;\n    }\n    ApicUnmaskIoEntry(ioApic->Registers, pin);', 'the mask operation unmasks'),
-    ('LINES_SOURCE', '    (void)context;\n    PicConfigureLine(resource->Source, 0, -1);',
-     '    (void)context;\n    PicConfigureLine(resource->Source, 1, -1);', 'the PIC mask unmasks'),
-    ('LINES_SOURCE', '            PicConfigureLine(resource->Source, 0, -1);', '            PicConfigureLine(resource->Source, 1, -1);',
+    ('LINES_SOURCE', 'ApicMaskIoEntry(ioApic->Registers, resource->ControllerLine);',
+     'ApicUnmaskIoEntry(ioApic->Registers, resource->ControllerLine);', 'the mask operation unmasks'),
+    ('LINES_SOURCE', '    (void)context;\n    PicConfigureLine(resource->Line, 0, -1);',
+     '    (void)context;\n    PicConfigureLine(resource->Line, 1, -1);', 'the PIC mask unmasks'),
+    ('LINES_SOURCE', '            PicConfigureLine(resource->Line, 0, -1);', '            PicConfigureLine(resource->Line, 1, -1);',
      'the PIC disable unmasks'),
     ('LINES_SOURCE', '        if (LOBYTE(LOWORD(LODWORD(existing))) != tableIndex) {', '        if (0) {',
      'an installed pin with another vector accepted'),
     ('LINES_SOURCE', '    __ConfigureIsaTrigger(resource, apicFlags);\n\n', '\n', 'the I/O APIC enable leaves the ELCR of a level line'),
-    ('LINES_SOURCE', 'PicConfigureLine(resource->Source, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : 0);',
-     'PicConfigureLine(resource->Source, 1, -1);', 'the PIC enable leaves the ELCR of a level line'),
+    ('LINES_SOURCE', 'PicConfigureLine(resource->Line, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : 0);',
+     'PicConfigureLine(resource->Line, 1, -1);', 'the PIC enable leaves the ELCR of a level line'),
     ('LINES_SOURCE', ' && (apicFlags & APIC_LEVEL_TRIGGER)) {', ') {', 'an edge line gets its ELCR bit'),
     ('LINES_SOURCE', '        if (resource->AcpiConform & INTERRUPT_ACPICONFORM_POLARITY) {',
      '        if (triggerFlags & APIC_LEVEL_TRIGGER) {', 'the polarity of a described line is ignored'),
@@ -126,10 +134,24 @@ MUTATIONS = [
     ('LINES_SOURCE', ' && resource->Pin == INTERRUPT_NONE;', ';', 'a line below 16 with a PCI pin follows the ELCR'),
     ('LINES_SOURCE', '    if (__IsIsaLine(resource)) {\n        // The destination', '    if (0) {\n        // The destination',
      'an ISA line goes to all CPUs'),
-    ('GSIV_SOURCE', '    *acpiConformInOut |= INTERRUPT_ACPICONFORM_PRESENT;\n', '',
+    ('GSIV_SOURCE', '    *acpiConformOut |= INTERRUPT_ACPICONFORM_PRESENT;\n', '',
      'an override does not count as a description'),
-    ('GSIV_SOURCE', ' | (entry->OverrideFlags & __TRIGGER_FLAGS);', ' | (*acpiConformInOut & __TRIGGER_FLAGS);',
+    ('GSIV_SOURCE', ' | (entry->OverrideFlags & __TRIGGER_FLAGS);', ' | (acpiConform & __TRIGGER_FLAGS);',
      'an override keeps the trigger and polarity of the descriptor'),
+    ('GSIV_SOURCE', '    return acpiConform & ~__TRIGGER_FLAGS;', '    return acpiConform;',
+     'the pin of a legacy descriptor gets the trigger and polarity of the descriptor'),
+    ('GSIV_SOURCE', '    if (!(acpiConform & INTERRUPT_ACPICONFORM_ISA_IRQ)) {', '    if (0) {',
+     'the pin of an Interrupt() descriptor gets the ISA default'),
+    ('APICIO_SOURCE', ' || ApicIsSmiEntry(existing)) {', ') {', 'an unmasked SMI entry stays when a driver enables the line'),
+    ('APICIO_SOURCE', '    if ((existing & APIC_MASKED) || ApicIsSmiEntry(existing)) {',
+     '    if ((existing & APIC_MASKED) || (existing & APIC_DELIVERY_MODE(APIC_MODE_SMI))) {',
+     'one bit of the delivery mode makes an SMI entry for the install'),
+    ('LINES_SOURCE', '    if (ApicIsSmiEntry(existing)) {', '    if (existing & APIC_DELIVERY_MODE(APIC_MODE_SMI)) {',
+     'one bit of the delivery mode hides an installed pin with another vector'),
+    ('LINES_SOURCE', '    if (ApicIsSmiEntry(existing)) {', '    if (ApicIsSmiEntry(existing) && !(existing & APIC_MASKED)) {',
+     'a masked SMI entry is replaced without a warning'),
+    ('LINES_SOURCE', '    if (ApicIsSmiEntry(existing)) {', '    if (0) {', 'an unmasked SMI entry is a fatal error'),
+    ('LINES_SOURCE', '    if (ApicIsSmiEntry(existing)) {', '    if (existing & APIC_MASKED) {', 'every enable logs a warning'),
     ('APICHELPERS_SOURCE', '        ApicClearIoEntryRemoteIrr(ioApic->Registers, Gsi - ioApic->GsiBase);\n', '',
      'the EOI of an old I/O APIC leaves the remote IRR'),
 ]
@@ -141,10 +163,8 @@ def flags():
               '-Wno-unused-function', '-Wno-unused-but-set-variable', '-Wno-unused-variable',
               '-fuse-ld=lld', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
               '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
+    result += x86_modules.include_flags('cpu', 'interrupts', 'interrupt-lock', 'apic', 'pic')
     for include in ('kernel/include',
-                    'kernel/arch/x86/interrupts/lock/include',
-                    'kernel/arch/x86/interrupts/apic/include',
-                    'kernel/arch/x86/interrupts/pic/include',
                     'boot/include', 'librt/libc/include', 'librt/libos/include',
                     'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include'):
         result += ['-I', str(ROOT / include)]

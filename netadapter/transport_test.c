@@ -155,7 +155,7 @@ static void TestFailedSendsAreLoggedOnce(void)
 
     SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_DRAIN_ID, 1, true);
     SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 4, true);
-    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_GET_LINK_ID, 2, true);
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID, 2, true);
     assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 0);
     // The line is about the send that failed first.
     assert(NetAdapterTestLogContains("NET-ADAPTER: device 1 port 0: sending request 14 failed: -1, "
@@ -172,6 +172,33 @@ static void TestFailedSendsAreLoggedOnce(void)
     SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_ACKNOWLEDGE_ID, 1, false);
     assert(NetAdapterTestLogCount("WARN") == 1 && NetAdapterTestLogCount("DEBUG") == 1);
     assert(NetAdapterTestLogContains("sending works again after 2 failed sends"));
+    Free();
+}
+
+// OPEN hands the values of the request to the driver, with each pool in its place.
+static void TestOpenCarriesTheRequest(void)
+{
+    gracht_buffer_t            message = { .data = g_messageMemory, .index = GRACHT_MESSAGE_HEADER_SIZE };
+    struct ctt_netadapter_pool pool;
+
+    Reset();
+    g_request.Device = 7;
+    g_request.Port = 3;
+    g_request.Value = CTT_NETADAPTER_FEATURE_RX_CHECKSUM;
+    g_request.Mtu = 1400;
+    g_request.TxPool.slot_count = 32;
+    g_request.RxPool.slot_count = 128;
+    SendRequests(&g_entry, SERVICE_CTT_NETADAPTER_OPEN_ID, 1, false);
+    assert(g_requestsSent == 1 && g_entry.AwaitReply);
+    message.limit = sizeof(g_messageMemory);
+    assert(deserialize_uint32(&message) == 7 && deserialize_uint32(&message) == 3);
+    assert(deserialize_uint64(&message) == CTT_NETADAPTER_FEATURE_RX_CHECKSUM);
+    assert(deserialize_uint32(&message) == 1400);
+    assert(deserialize_uint32(&message) == (CTT_NETADAPTER_RX_FILTER_UNICAST | CTT_NETADAPTER_RX_FILTER_BROADCAST));
+    deserialize_ctt_netadapter_pool(&message, &pool);
+    assert(pool.slot_count == 32);
+    deserialize_ctt_netadapter_pool(&message, &pool);
+    assert(pool.slot_count == 128);
     Free();
 }
 
@@ -266,10 +293,11 @@ int main(void)
 {
     TestRequestBudget();
     TestFailedSendsAreLoggedOnce();
+    TestOpenCarriesTheRequest();
     TestPortsFailApart();
     TestOneMessageAtATime();
     TestReplyFollowsItsMessage();
     TestFailedReads();
-    puts("adapter registry transport: PASS (request budget, failed sends, one message at a time, replies, failed reads)");
+    puts("adapter registry transport: PASS (request budget, failed sends, open, one message at a time, replies, failed reads)");
     return 0;
 }

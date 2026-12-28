@@ -52,6 +52,7 @@
 #include "devices.h"
 #include "key_names.h"
 #include "modifiers.h"
+#include "options.h"
 #include "summary.h"
 
 #define __DEVICED      5U
@@ -66,9 +67,16 @@
 #define __MAX_DEVICES 48U
 #define __MAX_QUEUE   256U
 
-// The program waits this long before it starts, and listens this long.
+// The program waits this long before it starts, and listens this long. The second build of the
+// test has options (inputtest_test.py) and only runs the cases for a screen.
 #define __START_MS 10000U
+#ifdef INPUTTEST_ARGUMENTS
+#define __END_MS   130000U
+#define __LEVEL    OSSYSLOGLEVEL_DEBUG
+#else
 #define __END_MS   70000U
+#define __LEVEL    OSSYSLOGLEVEL_TRACE
+#endif
 
 #define CHECK(condition) __Check((condition), #condition, __LINE__)
 
@@ -169,7 +177,8 @@ OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
 {
     va_list arguments;
 
-    (void)level;
+    // Only a fault has another level.
+    CHECK(level == __LEVEL || level >= OSSYSLOGLEVEL_WARNING);
     CHECK(!g_model.IsLocked && g_model.LineCount < __MAX_LINES);
     va_start(arguments, format);
     CHECK(vsnprintf(g_model.Lines[g_model.LineCount++], __LINE_BYTES, format, arguments) < (int)__LINE_BYTES);
@@ -956,6 +965,51 @@ __TestSummary(void)
           0);
 }
 
+static void
+__TestOptions(void)
+{
+    static const char*  bad[] = { "0", "3601", "screen", "60 ", "60  screen", "60 screens", "-5", " 60", "60s",
+                                  "99999999999999999999" };
+    struct InputOptions options;
+    uint32_t            i;
+
+    CHECK(InputOptionsRead("", &options) && options.Seconds == 60U && options.Output == InputOutputSerial);
+    CHECK(InputOptionsRead("5", &options) && options.Seconds == 5U && options.Output == InputOutputSerial);
+    CHECK(InputOptionsRead("3600 screen", &options) && options.Seconds == 3600U &&
+          options.Output == InputOutputScreen);
+    for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        CHECK(!InputOptionsRead(bad[i], &options));
+        CHECK(options.Seconds == 60U && options.Output == InputOutputSerial);
+    }
+}
+
+#ifdef INPUTTEST_ARGUMENTS
+// On a screen the moves of two seconds share a line for each device. Keys and buttons do not.
+static void
+__TestScreen(void)
+{
+    __AddKeyboardAndMouse();
+    __AddDevice(__LATE, __DRIVER_USB, SERVICE_CTT_INPUT_ID, 1U << CTT_INPUT_TYPE_MOUSE, true);
+    RUN({ 15000, ActionPointer, __MOUSE, 2, -3, 0 },
+        { 15010, ActionPointer, __MOUSE, 5, -4, 0 },
+        { 15020, ActionPointer, __LATE, -1, 0, 1 },
+        { 15030, ActionKey, __MOUSE, VK_LBUTTON, 0, 0 },
+        { 15040, ActionKey, __KEYBOARD, VK_A, 0, 0 },
+        { 60000, ActionPointer, __MOUSE, 7, 7, 0 },
+        { 129990, ActionPointer, __MOUSE, 9, 0, 0 });
+
+    CHECK(__Count("is logged for 120 seconds") == 1U && g_model.NowMs == __END_MS);
+    CHECK(__Count("pointer flags") == 0 && __Count("pointer events, moved") == 4U);
+    CHECK(__Count("device 22: 2 pointer events, moved x 7, y -7, z 0") == 1U);
+    CHECK(__Count("device 30: 1 pointer events, moved x -1, y 0, z 1") == 1U);
+    CHECK(__Count("device 22: 1 pointer events, moved x 7, y 7, z 0") == 1U);
+    // The last moves are not lost.
+    CHECK(__Count("device 22: 1 pointer events, moved x 9, y 0, z 0") == 1U);
+    CHECK(__Count("button left pressed") == 1U && __Count("key VK_A (0x11) pressed") == 1U);
+    CHECK(__Count("summary: 1 key events, 5 pointer events") == 1U);
+}
+#endif
+
 int
 main(void)
 {
@@ -963,6 +1017,10 @@ main(void)
         const char* Name;
         void        (*Run)(void);
     } cases[] = {
+#ifdef INPUTTEST_ARGUMENTS
+        { "screen", __TestScreen }
+#else
+        { "options", __TestOptions },
         { "key-names", __TestKeyNames },
         { "modifiers", __TestModifiers },
         { "device-list", __TestDeviceList },
@@ -985,6 +1043,7 @@ main(void)
         { "stat-retry", __TestStatRetry },
         { "sleep", __TestSleep },
         { "driver-ends", __TestDriverEnds }
+#endif
     };
     uint32_t count = sizeof(cases) / sizeof(cases[0]);
     uint32_t i;

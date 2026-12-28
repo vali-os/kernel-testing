@@ -319,7 +319,7 @@ struct HvsProbePixelValveRegisters {
     uint32_t HorzB;
     uint32_t VertA;
     uint32_t VertB;
-    uint32_t InterruptEnable;
+    uint32_t ArchIrqStateEnable;
     uint32_t Status;
     uint32_t ActivePixels;
 };

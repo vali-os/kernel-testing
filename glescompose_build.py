@@ -21,15 +21,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import sys
 
 import glesreadback_build
 import gleswindow_build
+from vioarr import contract
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM_DIR = ROOT / 'testing/target/glescompose'
-GENERATOR = ROOT / 'librt/libgracht/generator/parser.py'
 DEFAULT_VIOARR = ROOT.parent / 'vioarr'
 
 SOURCES = tuple(PROGRAM_DIR / name for name in (
@@ -38,7 +37,7 @@ SOURCES = tuple(PROGRAM_DIR / name for name in (
 # The canvas and what it includes from its checkout, relative to it.
 CANVAS_SOURCE = 'core/engine/vioarr_canvas.c'
 CANVAS_FILES = (CANVAS_SOURCE, 'core/engine/vioarr_canvas.h', 'core/engine/vioarr_gl.h',
-                'core/engine/vioarr_utils.h', 'protocols/vioarr.gr')
+                'core/engine/vioarr_utils.h', contract.CONTRACT, contract.TYPES)
 
 # vioarr_utils.h has functions that the canvas does not use.
 CANVAS_FLAGS = ('-DVIOARR_GL_ES', '-Wno-unused-function')
@@ -72,8 +71,12 @@ class Canvas:
     def generate_protocol(self, directory):
         """Generates the header with the pixel formats (wm_memory_pool_service.h)."""
         directory.mkdir(parents=True, exist_ok=True)
-        subprocess.run([sys.executable, '-B', str(GENERATOR), '--service', str(self.root / 'protocols/vioarr.gr'),
-                        '--out', str(directory), '--lang-c', '--server'], check=True, cwd=directory, timeout=1200)
+        contract.generate(self.root, directory)
+
+        # The code for the types of Vali compares numbers of different signs, and the program is built with
+        # all warnings as errors. So the compiler treats the header as one of the system.
+        header = directory / 'wm_memory_pool_service.h'
+        header.write_text('#pragma GCC system_header\n' + header.read_text())
 
 
 def program(canvas, protocol_dir):

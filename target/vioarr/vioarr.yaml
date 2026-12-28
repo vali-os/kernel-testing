@@ -3,8 +3,8 @@
 # testing/vioarr_software_boot.py carry it. processd starts every service in the
 # initial ramdisk during boot, which is how the server gets started.
 service:
-  # The API path the service registers. No client can connect in this stage, but
-  # every service needs a path of its own.
+  # The API path the service registers. Clients connect to the window manager
+  # through it.
   path: /service/vioarr
 
   # EGL opens a control session on the display contract for the server's window.

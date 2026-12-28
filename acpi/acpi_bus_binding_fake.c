@@ -23,9 +23,12 @@
  * Linked by acpi_bus_test.py (testing/acpi/acpi_bus_b3.py).
  */
 
+#include <bus/acpi/bus.h>
 #include <core/publication.h>
 #include <assert.h>
 #include <stdio.h>
+
+void TestPciEnableAtPublication(void);
 
 oserr_t
 DmPublicationAllowBinding(
@@ -46,6 +49,9 @@ DmPublicationPrepareDma(
 {
     // The routes are registered after the group is finished.
     assert(group != NULL && DmPublicationIsFinished(group));
+    // The waits are decided. The driver of a PCI function may enable a controller now.
+    TestPciEnableAtPublication();
+    assert(!AcpiBusBindingIsEnabled());
     group->State = DmPublicationDmaReady;
     printf("prepare-dma\n");
     fflush(stdout);

@@ -34,33 +34,33 @@ DAIF_ACCESSES = (
     (r'__asm__ volatile\("msr daifclr, %0" :: "i"\((\w+)\) : "memory"\);', r'__ClearDaif(\1);'),
 )
 
-RESTORE = ('    if (state & ARM64_DAIF_IRQ_MASK) {\n        return InterruptDisable();\n    }\n'
-           '    return InterruptEnable();\n')
+RESTORE = ('    if (state & ARM64_DAIF_IRQ_MASK) {\n        return ArchIrqStateDisable();\n    }\n'
+           '    return ArchIrqStateEnable();\n')
 
 # Each mutation breaks one rule and must make the test fail:
 # (file, text, replacement, reason).
 MUTATIONS = [
-    (ARM64, RESTORE, '    irqstate_t previous = InterruptSaveState();\n\n'
+    (ARM64, RESTORE, '    irqstate_t previous = ArchIrqStateSave();\n\n'
      '    __asm__ volatile("msr daif, %0" :: "r"((uint64_t)state) : "memory");\n    return previous;\n',
      'AArch64: the restore changes the masks of the other exceptions'),
     (ARM64, '    if (state & ARM64_DAIF_IRQ_MASK) {', '    if (!(state & ARM64_DAIF_IRQ_MASK)) {',
      'AArch64: the restore reads the bit the wrong way round'),
     (ARM64, '    if (state & ARM64_DAIF_IRQ_MASK) {', '    if (state) {',
      'AArch64: the restore takes another mask for the IRQ mask'),
-    (ARM64, '    return (InterruptSaveState() & ARM64_DAIF_IRQ_MASK) != 0;', '    return InterruptSaveState() != 0;',
+    (ARM64, '    return (ArchIrqStateSave() & ARM64_DAIF_IRQ_MASK) != 0;', '    return ArchIrqStateSave() != 0;',
      'AArch64: another mask counts as disabled interrupts'),
-    (ARM64, '    return (InterruptSaveState() & ARM64_DAIF_IRQ_MASK) != 0;',
-     '    return (InterruptSaveState() & ARM64_DAIF_IRQ_MASK) == 0;', 'AArch64: disabled is reported as enabled'),
+    (ARM64, '    return (ArchIrqStateSave() & ARM64_DAIF_IRQ_MASK) != 0;',
+     '    return (ArchIrqStateSave() & ARM64_DAIF_IRQ_MASK) == 0;', 'AArch64: disabled is reported as enabled'),
     (X86, '    if (State != 0) {', '    if (State == 0) {', 'x86: the restore reads the state the wrong way round'),
-    (X86, '    return !InterruptSaveState();', '    return InterruptSaveState();', 'x86: disabled is reported as enabled'),
-    (X86, '    irqState = InterruptSaveState();\n    __cli();', '    __cli();\n    irqState = InterruptSaveState();',
+    (X86, '    return !ArchIrqStateSave();', '    return ArchIrqStateSave();', 'x86: disabled is reported as enabled'),
+    (X86, '    irqState = ArchIrqStateSave();\n    __cli();', '    __cli();\n    irqState = ArchIrqStateSave();',
      'x86: the disable answers the state after it'),
 ]
 
 
 def arm64_functions(text):
     """The five functions, with the model in place of DAIF."""
-    match = re.search(r'^irqstate_t\nInterruptSaveState\(.*?^InterruptIsDisabled\(.*?^\}\n', text, re.M | re.S)
+    match = re.search(r'^irqstate_t\nInterruptSaveState\(.*?^ArchIrqStateIsDisabled\(.*?^\}\n', text, re.M | re.S)
     assert match, 'the interrupt state functions are not found'
     code = match[0]
     for access, call in DAIF_ACCESSES:
@@ -121,12 +121,12 @@ def shared_sources():
 
 # Code that reads a saved state, which state_readers must find.
 READER_MUTATIONS = (
-    ('kernel/sync/spinlock.c', '    InterruptRestoreState(irqState);\n}\n',
-     '    if (irqState) {\n        InterruptEnable();\n    }\n}\n', 'a saved state is tested'),
-    ('kernel/sync/spinlock.c', '    InterruptRestoreState(irqState);\n}\n',
+    ('kernel/sync/spinlock.c', '    ArchIrqStateRestore(irqState);\n}\n',
+     '    if (irqState) {\n        ArchIrqStateEnable();\n    }\n}\n', 'a saved state is tested'),
+    ('kernel/sync/spinlock.c', '    ArchIrqStateRestore(irqState);\n}\n',
      '    assert(spinlock->IrqState == 1);\n}\n', 'a saved state is compared'),
     ('kernel/sync/spinlock.c', '    irqState = spinlock->IrqState;\n',
-     '    irqState = !InterruptSaveState();\n', 'the current state is read from a saved one'),
+     '    irqState = !ArchIrqStateSave();\n', 'the current state is read from a saved one'),
 )
 
 

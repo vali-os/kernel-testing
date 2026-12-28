@@ -20,18 +20,18 @@ static MemorySpace_t g_space;
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 void* kmalloc(size_t size) { return g_failAllocation ? NULL : malloc(size); }
 void kfree(void* p) { free(p); }
-irqstate_t InterruptDisable(void) { int old = g_irqEnabled; g_irqEnabled = 0; return old; }
-irqstate_t InterruptRestoreState(irqstate_t state) { int old = g_irqEnabled; g_irqEnabled = state; return old; }
+irqstate_t ArchIrqStateDisable(void) { int old = g_irqEnabled; g_irqEnabled = 0; return old; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { int old = g_irqEnabled; g_irqEnabled = state; return old; }
 void SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void SpinlockAcquireIrq(Spinlock_t* lock) {
-    int old = InterruptDisable();
+    int old = ArchIrqStateDisable();
     while (atomic_exchange(&lock->Current, 1)) { Sleep(0); }
     lock->IrqState = old;
 }
 void SpinlockReleaseIrq(Spinlock_t* lock) {
     int old = lock->IrqState;
     atomic_store(&lock->Current, 0);
-    InterruptRestoreState(old);
+    ArchIrqStateRestore(old);
 }
 uuid_t ArchGetProcessorCoreId(void) { return 0; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }

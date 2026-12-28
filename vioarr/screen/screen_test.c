@@ -454,20 +454,37 @@ vioarr_renderer_scale(vioarr_renderer_t* renderer)
     return renderer->Scale;
 }
 
+// The state lock of the server. Everything here runs on one thread.
+static int g_stateLocked;
+
+void
+vioarr_state_lock(void)
+{
+    CHECK(!g_stateLocked);
+    g_stateLocked = 1;
+}
+
+void
+vioarr_state_unlock(void)
+{
+    CHECK(g_stateLocked);
+    g_stateLocked = 0;
+}
+
 uint32_t
 vioarr_objects_create_server_object(void* object, enum wm_object_type type)
 {
     __Note("register");
+    CHECK(g_stateLocked);
     CHECK(type == WM_OBJECT_TYPE_SCREEN && vioarr_screen_renderer(object) != NULL);
     return g_objectFails ? 0 : SCREEN_ID;
 }
 
-int
-vioarr_objects_remove_object(int client, uint32_t id)
+void
+vioarr_objects_remove_server_object(uint32_t id)
 {
     __Note("unregister");
-    CHECK(client == -1 && id == SCREEN_ID);
-    return 0;
+    CHECK(g_stateLocked && id == SCREEN_ID);
 }
 
 gracht_server_t*

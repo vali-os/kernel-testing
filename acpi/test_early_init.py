@@ -9,6 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
+import x86_modules
 with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
     flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
              '-fasm-blocks', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
@@ -25,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
     for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
         flags += ['-isystem', str(ROOT / directory)]
     for name, hook, extra in [('shared', None, []),
-                              ('x86', 'kernel/arch/x86/components/acpi.c', []),
+                              ('x86', x86_modules.source('firmware-acpi', 'acpi.c'), []),
                               ('arm64', arm64_modules.source('board-generic', 'board.c'), ['-D__OSCONFIG_ACPI_SUPPORT'])]:
         binary = Path(temporary) / name
         command = flags + extra + ['-DTEST_' + name.upper() + '_HOOK',
@@ -33,7 +34,9 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
                                    str(ROOT / 'kernel/firmware/acpi/init.c')]
         if hook:
             command.append(str(ROOT / hook))
-        if name == 'arm64':
+        if name == 'x86':
+            command += x86_modules.include_flags('interrupt-lock', 'apic', 'interrupts')
+        elif name == 'arm64':
             command += ['-U__amd64__', '-D__aarch64__', '-I' + str(ROOT / 'librt/libfdt/include')]
             command += arm64_modules.include_flags('cpu', 'platform', 'firmware-iort', 'firmware-acpi')
             command += arm64_modules.sources('firmware-acpi', 'read.c', 'tables.c', 'madt.c', 'gtdt.c', 'fadt.c', absolute=True)

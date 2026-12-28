@@ -15,13 +15,15 @@ one of them changes while it runs.
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
+import contract
+
 ROOT = Path(__file__).resolve().parents[2]
 TEST = Path(__file__).resolve().parent / "renderer_test.c"
-GENERATOR = ROOT / "librt/libgracht/generator/parser.py"
 
 CANVAS = "vioarr_canvas.c"
 GL = "vioarr_gl.h"
@@ -36,7 +38,8 @@ KINDS = (DESKTOP, GLES)
 WRAPPED = ("glGenTextures", "glDeleteTextures", "glGenBuffers", "glDeleteBuffers",
            "glGenVertexArrays", "glDeleteVertexArrays", "glCreateShader", "glDeleteShader",
            "glCreateProgram", "glDeleteProgram", "glShaderSource", "glGetProgramiv",
-           "glGetShaderInfoLog", "glGetProgramInfoLog", "glGetUniformLocation")
+           "glGetShaderInfoLog", "glGetProgramInfoLog", "glGetUniformLocation",
+           "glGetIntegerv")
 
 FLAGS = ["-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
@@ -89,6 +92,10 @@ MUTATIONS = (
      "    if (__set_channel_order(format)) {\n        vioarr_texture_destroy(canvas, texture);\n",
      "    if (__set_channel_order(format)) {\n", "unknown-format"),
     # textures and uploads
+    ("no largest texture", CANVAS, "    if (canvas->largest_texture <= 0) {", "    if (canvas->largest_texture < 0) {",
+     "no-largest-texture"),
+    ("another size as the largest texture", CANVAS, "    return canvas->largest_texture;", "    return canvas->largest_texture - 1;",
+     "texture-size-refused"),
     ("width of a texture not checked", CANVAS, "if (width <= 0 || height <= 0)", "if (height <= 0)",
      "texture-size-refused"),
     ("height of a texture not checked", CANVAS, "if (width <= 0 || height <= 0)", "if (width <= 0)",
@@ -228,7 +235,8 @@ def build(kind, engine, canvas, generated, output):
     """Builds the test for one GL kind. The headers next to the canvas file are used first."""
     _, define, library = kind
     compiler = os.environ.get("CC", "clang")
-    flags = [compiler] + FLAGS + [define, "-I", canvas.parent, "-I", engine, "-I", generated,
+    flags = [compiler] + FLAGS + [define, "-I", canvas.parent, "-I", engine, "-isystem", generated,
+                                  "-isystem", generated / "host",
                                   "-I", ROOT / "librt/libgracht/include"]
     canvas_object = output / "canvas.o"
     binary = output / "renderer_test"
@@ -295,8 +303,8 @@ def main():
         directory = Path(name)
         generated = directory / "generated"
         generated.mkdir()
-        run([sys.executable, "-B", GENERATOR, "--service", args.vioarr.resolve() / "protocols/vioarr.gr",
-             "--out", generated, "--lang-c", "--server"], cwd=directory)
+        contract.generate(args.vioarr.resolve(), generated)
+        shutil.copytree(args.vioarr.resolve() / "core/host", generated / "host")
 
         for kind in KINDS:
             result = execute(build(kind, engine, engine / CANVAS, generated, directory))

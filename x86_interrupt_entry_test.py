@@ -22,16 +22,18 @@ import re
 import subprocess
 import tempfile
 
+import x86_modules
+
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = 'kernel/arch/x86/interrupts/entry.c'
 DISPATCH = 'kernel/interrupts/core/dispatch.c'
 CPU = 'kernel/components/cpu.c'
-X64_IRQ = 'kernel/arch/x86/x64/_irq.s'
-X32_IRQ = 'kernel/arch/x86/x32/_irq.s'
+X64_IRQ = x86_modules.source('exceptions', 'irq-x64.s')
+X32_IRQ = x86_modules.source('exceptions', 'irq-x32.s')
 SOURCES = {ENTRY: 'ENTRY_SOURCE', DISPATCH: 'DISPATCH_SOURCE', CPU: 'CPU_SOURCE'}
 SHARED = ('kernel/components', 'kernel/interrupts')
 
-RAISE = '    ApicSetTaskPriority((uint32_t)tableIndex);\n'
+RAISE = '    ApicSetTaskPriority(tableIndex);\n'
 READ = '    entryPriority = ApicGetTaskPriority();\n'
 KEEP = ('    if (!InterruptGetActiveStatus()) {\n'
         '        CpuCoreSetPriority(core, (int)entryPriority);\n'
@@ -57,10 +59,9 @@ MUTATIONS = [
     (ENTRY, [(OUTER_EXIT, NESTED_EXIT)], 'the outer exit ignores the selected thread'),
     (ENTRY, [(LOWER, '')], 'the TPR is not lowered'),
     (ENTRY, [(LOWER, ''), (HANDLE, LOWER + HANDLE)], 'the TPR is lowered before the handlers'),
-    (DISPATCH, [('    ArchInterruptAcknowledge(interruptSource, tableIndex);\n', ''),
+    (DISPATCH, [('    ArchInterruptAcknowledge(tableIndex);\n', ''),
                 ('    CpuCoreEnterInterrupt(context);\n',
-                 '    CpuCoreEnterInterrupt(context);\n    ArchInterruptAcknowledge(INTERRUPT_NONE, tableIndex);\n'),
-                ('    int interruptSource;\n\n', '    int interruptSource;\n\n    (void)interruptSource;\n')],
+                 '    CpuCoreEnterInterrupt(context);\n    ArchInterruptAcknowledge(tableIndex);\n')],
      'the EOI comes before the handlers'),
     (CPU, [('        InterruptSetActiveStatus(0);\n    }\n    return InterruptContext;', '    }\n    return InterruptContext;')],
      'the outer exit leaves the core marked as active'),
@@ -75,9 +76,10 @@ def flags():
               '-D__time64_t=int64_t', '-D__amd64__', '-Wno-macro-redefined', '-fuse-ld=lld', '-ffunction-sections',
               '-fdata-sections', '-Wl,--gc-sections', '-fsanitize=undefined', '-fno-sanitize-recover=all', '-g',
               '-I', str(ROOT / 'kernel/components'), '-I', str(ROOT / 'kernel/interrupts/core')]
+    result += x86_modules.include_flags('cpu', 'interrupts', 'interrupt-lock', 'apic')
     for include in ('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
-                    'kernel/interrupts/chain/include', 'kernel/interrupts/core/include',
-                    'kernel/arch/x86/interrupts/apic/include', 'boot/include', 'librt/libc/include',
+                    'kernel/interrupts/bus_handler/include', 'kernel/interrupts/core/include',
+                    'boot/include', 'librt/libc/include',
                     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include'):
         result += ['-I', str(ROOT / include)]

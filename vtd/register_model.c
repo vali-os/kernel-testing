@@ -27,8 +27,9 @@
  * - The queue address is only written while the queue is off, and the queue
  *   is turned on with tail 0.
  * - The root table address is only written while translation is off, and the
- *   root pointer command needs the queue on and an empty root table as the
- *   unit sees it.
+ *   root pointer command needs the queue on and a root table as the unit sees it
+ *   that is empty, apart from the entries of the functions that the test expects
+ *   to be passed through (VTDModelPassThrough_t).
  * - Translation goes on only with the fault interrupt masked, interrupt
  *   remapping off, the root pointer set, and global context cache and IOTLB
  *   invalidations done since then.
@@ -108,6 +109,7 @@ VTDModel_t g_vtdModel;
 #define __ROOT_RESERVED    0xFFEULL
 #define __CONTEXT_FPD      0x2ULL
 #define __CONTEXT_TYPE     0xCULL
+#define __CONTEXT_PASS     0x8ULL
 #define __CONTEXT_RESERVED 0xFF0ULL
 #define __CONTEXT_HIGH_RSV 0xFFFFFFFFFF000080ULL
 #define __PAGE_R           0x1ULL
@@ -458,6 +460,68 @@ VTDTestRead64(uintptr_t base, unsigned int offset)
     return VTDModelGet64(offset);
 }
 
+// The largest address width value the unit lists: bits 1 to 3 of SAGAW stand for
+// 3, 4 and 5 levels, and the width value is the number of the bit.
+static uint64_t
+__LargestWidth(void)
+{
+    uint64_t tables = (VTDModelGet64(__CAP) >> 8) & 0x1FU;
+
+    return (tables & 8U) != 0 ? 3U : ((tables & 4U) != 0 ? 2U : 1U);
+}
+
+static bool
+__IsPassedThrough(uint16_t requesterID)
+{
+    for (uint32_t i = 0; i < g_vtdModel.PassThrough.Count; i++) {
+        if (g_vtdModel.PassThrough.RequesterIDs[i] == requesterID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Checks the tables that the unit gets at its start, as the unit sees them. The
+// functions that the test expects have the one entry a pass through may have:
+// present, type 2 and no address in word 0, the largest table depth and domain
+// ID 1 in word 1. Everything else is zero.
+static void
+__CheckFirstTables(void)
+{
+    static const uint8_t empty[4096];
+    uint8_t              root[4096];
+    uint64_t             rootEntry[2];
+    uint64_t             entry[2];
+
+    memcpy(root, VTDTestTableView(VTDModelGet64(__RTADDR), sizeof(root)), sizeof(root));
+    if (g_vtdModel.PassThrough.Count == 0) {
+        assert(memcmp(root, empty, sizeof(root)) == 0);
+        return;
+    }
+
+    for (uint32_t bus = 0; bus < 256U; bus++) {
+        bool listed = false;
+
+        for (uint32_t function = 0; function < 256U; function++) {
+            listed = listed || __IsPassedThrough((uint16_t)(bus << 8 | function));
+        }
+        memcpy(rootEntry, &root[bus * 16U], sizeof(rootEntry));
+        assert(rootEntry[1] == 0 && (rootEntry[0] & 0xFFFU) == (listed ? 1U : 0U));
+        if (!listed) {
+            assert(rootEntry[0] == 0);
+            continue;
+        }
+
+        for (uint32_t function = 0; function < 256U; function++) {
+            bool passed = __IsPassedThrough((uint16_t)(bus << 8 | function));
+
+            memcpy(entry, VTDTestTableView((rootEntry[0] & ~0xFFFULL) + function * 16U, 16), sizeof(entry));
+            assert(entry[0] == (passed ? 0x9U : 0U));
+            assert(entry[1] == (passed ? (__LargestWidth() | 0x100U) : 0U));
+        }
+    }
+}
+
 // Checks the command against the rules of the order in the file header and
 // returns the status value it leads to.
 static uint32_t
@@ -466,7 +530,6 @@ __GlobalCommand(uint32_t value)
     uint32_t status = __Get32(__GSTS);
     uint32_t oneShot = value & __ONESHOT;
     uint32_t changed = (value ^ status) & ~__ONESHOT;
-    uint8_t  root[4096];
 
     // Bits 22:0 are reserved. A new command waits for the last one.
     assert((value & 0x007FFFFFU) == 0);
@@ -475,10 +538,7 @@ __GlobalCommand(uint32_t value)
         // Only the root pointer command is used, and it changes nothing else.
         assert(oneShot == __SRTP && changed == 0);
         assert(g_vtdModel.RootAddressWritten && (status & __QIE) != 0 && (status & __TE) == 0);
-        memcpy(root, VTDTestTableView(VTDModelGet64(__RTADDR), sizeof(root)), sizeof(root));
-        for (size_t i = 0; i < sizeof(root); i++) {
-            assert(root[i] == 0);
-        }
+        __CheckFirstTables();
         g_vtdModel.RootAddressWritten = false;
         g_vtdModel.Caches.ContextSinceRoot = false;
         g_vtdModel.Caches.IOTLBSinceRoot = false;
@@ -527,6 +587,16 @@ __QueueTail(uint32_t value)
     g_vtdModel.Queue.Tail = tail;
 }
 
+// Counts a register write and keeps the first ones.
+static void
+__LogWrite(unsigned int offset, uint64_t value)
+{
+    if (g_vtdModel.Writes < VTD_MODEL_WRITE_ENTRIES) {
+        g_vtdModel.WriteLog[g_vtdModel.Writes] = (VTDModelWriteEntry_t) { .Offset = offset, .Value = value };
+    }
+    g_vtdModel.Writes++;
+}
+
 void
 VTDTestWrite32(uintptr_t base, unsigned int offset, uint32_t value)
 {
@@ -534,7 +604,7 @@ VTDTestWrite32(uintptr_t base, unsigned int offset, uint32_t value)
 
     assert(base == (uintptr_t)&g_vtdModel && offset < VTD_MODEL_REGISTER_LENGTH && offset % 4 == 0);
     VTDTestAssertUnitLocked(base);
-    g_vtdModel.Writes++;
+    __LogWrite(offset, value);
     if (offset != __IQT) {
         g_vtdModel.BarrierAfterAccess = false;
     }
@@ -579,7 +649,7 @@ VTDTestWrite64(uintptr_t base, unsigned int offset, uint64_t value)
     assert(base == (uintptr_t)&g_vtdModel);
     VTDTestAssertUnitLocked(base);
     assert(!g_vtdModel.CommandPending);
-    g_vtdModel.Writes++;
+    __LogWrite(offset, value);
     g_vtdModel.BarrierAfterAccess = false;
     switch (offset) {
     case __RTADDR:
@@ -607,8 +677,11 @@ VTDTestWrite64(uintptr_t base, unsigned int offset, uint64_t value)
 // or the fault reason QEMU gives (vtd_dev_to_context_entry): root entry not
 // present, reserved bits in the root entry, context entry not present,
 // reserved bits in the context entry, or a table depth the unit does not
-// walk. The backend never turns fault processing off and only uses
-// translation type 0, so anything else stops the test.
+// walk. The backend never turns fault processing off and only uses the
+// translation types 0 and 2 (pass through), so anything else stops the test. A
+// pass through entry must be one that the unit supports, with the largest table
+// depth and no table address. While the test expects such entries, domain ID 1
+// belongs to them alone.
 static uint32_t
 __ReadContext(uint16_t requesterID, uint64_t words[2])
 {
@@ -643,7 +716,14 @@ __ReadContext(uint16_t requesterID, uint64_t words[2])
         return VTD_MODEL_CONTEXT_INVALID;
     }
 
-    assert((words[0] & (__CONTEXT_FPD | __CONTEXT_TYPE)) == 0);
+    assert((words[0] & __CONTEXT_FPD) == 0);
+    if ((words[0] & __CONTEXT_TYPE) == __CONTEXT_PASS) {
+        assert((VTDModelGet64(__ECAP) & 0x40U) != 0 && (words[0] & ~0xFFFULL) == 0 && width == __LargestWidth());
+        assert(((words[1] >> 8) & 0xFFFFU) == 1U);
+    } else {
+        assert((words[0] & __CONTEXT_TYPE) == 0);
+        assert(g_vtdModel.PassThrough.Count == 0 || ((words[1] >> 8) & 0xFFFFU) != 1U);
+    }
     assert(((words[1] >> 8) & 0xFFFFU) != 0 && ((words[1] >> 8) & 0xFFFFU) < __DomainCount());
     return VTD_MODEL_TRANSLATED;
 }
@@ -772,6 +852,22 @@ __WalkPageTable(uint16_t requesterID, const uint64_t words[2], uint64_t deviceAd
     return VTD_MODEL_TRANSLATED;
 }
 
+// The answer of a pass through entry. The page is kept in the IOTLB under the
+// domain ID of the entry.
+static uint32_t
+__PassThrough(uint16_t requesterID, const uint64_t words[2], uint64_t deviceAddress, uint64_t* physicalOut)
+{
+    VTDModelTranslation_t translation = {
+        .Present = true, .Read = true, .Write = true,
+        .RequesterID = requesterID, .DomainID = (uint16_t)(words[1] >> 8),
+        .Page = deviceAddress & ~0xFFFULL, .Physical = deviceAddress & ~0xFFFULL
+    };
+
+    __StoreTranslation(&translation);
+    *physicalOut = deviceAddress;
+    return VTD_MODEL_TRANSLATED;
+}
+
 // The answer of VTDModelTranslate with translation on, before the fault is
 // recorded.
 static uint32_t
@@ -816,6 +912,9 @@ __Translate(
         }
         __StoreContext(requesterID, (uint16_t)(words[1] >> 8), VTD_MODEL_TRANSLATED, words);
     }
+    if ((words[0] & __CONTEXT_TYPE) == __CONTEXT_PASS) {
+        return __PassThrough(requesterID, words, deviceAddress, physicalOut);
+    }
     return __WalkPageTable(requesterID, words, deviceAddress, access, physicalOut);
 }
 
@@ -841,12 +940,35 @@ VTDModelTranslate(
     return reason;
 }
 
+// Sends one read of the probe and notes the answer when it differs from the last.
+static void
+__RunProbe(void)
+{
+    VTDModelProbe_t* probe = &g_vtdModel.Probe;
+    size_t           length = strlen(probe->Answers);
+    uint64_t         physical;
+    char             answer = 'r';
+
+    if (!probe->Running || (__Get32(__GSTS) & __TE) == 0) {
+        return;
+    }
+
+    if (VTDModelTranslate(probe->RequesterID, probe->Address, VTDModelRead, &physical) == VTD_MODEL_TRANSLATED) {
+        answer = physical == probe->Address ? 'u' : 't';
+    }
+    if (length == 0 || probe->Answers[length - 1U] != answer) {
+        assert(length + 1U < sizeof(probe->Answers));
+        probe->Answers[length] = answer;
+    }
+}
+
 void
 VTDModelWatch(void)
 {
     uint64_t words[2];
     uint32_t reason;
 
+    __RunProbe();
     if (!g_vtdModel.Watch || (__Get32(__GSTS) & __TE) == 0) {
         return;
     }

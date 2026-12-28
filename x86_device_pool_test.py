@@ -23,13 +23,14 @@ ARCHITECTURES = {
 def run(mutation_check):
     with tempfile.TemporaryDirectory(prefix="vali-x86-pool-") as temporary:
         out = Path(temporary)
-        source = ROOT / "kernel/arch/x86/components/memory.c"
+        source = ROOT / "kernel/arch/x86/memory/memory.c"
         flags = [os.environ.get("CC", "clang"), "-std=c11", "-DVALI",
                  "-DKERNELAPI=", "-DKERNELABI=",
                  "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
                  "-fasm-blocks", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-no-pie"]
-        for path in ("testing/include", "kernel/include", "librt/libos/include",
+        for path in ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include",
+                     "kernel/arch/x86/memory/include", "librt/libos/include",
                      "librt/libddk/include", "boot/include", "librt/libds/include"):
             flags += ["-I", str(ROOT / path)]
         environment = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}

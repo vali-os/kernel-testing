@@ -196,6 +196,8 @@ PRODUCTION_MUTATIONS = (
     ("views ignore the buffer's policy", "kernel/memory/shm/backing.c",
      (("    if (buffer->CpuCache == SHMCpuCacheUncached) {\n        return true;",
        "    if (false) {\n        return true;"),)),
+    ("pages of a failed creation given back by the mapping and by the buffer", "kernel/memory/space/map.c",
+     (("            memset(&options->Pages[0], 0, (size_t)pageCount * sizeof(paddr_t));\n", ""),)),
     ("clone left cacheable", "kernel/memory/space/map.c",
      (("        cloneFlags = (memoryFlags & ~__MEMORY_TYPE_FLAGS) | sourceTypeFlags;",
        "        cloneFlags = memoryFlags;"),)),

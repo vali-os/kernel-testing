@@ -12,8 +12,9 @@ recorded on 2026-12-26 from the kernel sources before the I/O APICs got records 
 their own (ioapic.c), with the same model (apic_boot_model.inc). It shows that the
 change moved no hardware access. A change that has to alter the accesses replaces
 the log with the output of apic_boot_test.c, after a review of the difference. That
-was done once, for the ID of the boot CPU, the EOIs sent before the I/O APICs are
-mapped and the lines that get a penalty.
+was done twice: for the ID of the boot CPU, the EOIs sent before the I/O APICs are
+mapped and the lines that get a penalty, and for the entries of the firmware. An SMI
+entry no longer blocks its line, and the pin of the 8259 is masked and cleared.
 
 The runner also checks that one function reads the ID register of the local APIC.
 """
@@ -22,6 +23,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+import x86_modules
 
 ROOT = Path(__file__).resolve().parents[1]
 APIC = 'kernel/arch/x86/interrupts/apic/'
@@ -34,7 +37,7 @@ BOOT_SOURCES = {
 }
 # The helper that gives the table index of a line. A mutant of this header is found
 # before the original.
-LINE_HEADER = ROOT / 'kernel/include/arch/x86/interrupts.h'
+LINE_HEADER = ROOT / x86_modules.source('interrupt-lock', 'interrupt_lines.h')
 ACCESS_LOG = ROOT / 'testing/apic_boot_access.txt'
 
 # Each mutation breaks one rule of the I/O APIC setup and must make the boot test
@@ -69,7 +72,7 @@ BOOT_MUTATIONS = [
      'the ID of the boot CPU is not shifted'),
     ('APIC_HELPERS_SOURCE', '    if (!ApicIsX2Apic()) {', '    if (1) {', 'an x2APIC ID is shifted'),
     ('APIC_HELPERS_SOURCE', '        value = (value >> 24) & 0xFF;\n', '', 'an xAPIC ID is not shifted'),
-    ('APIC_INIT_SOURCE', '                ApicSendEoi(APIC_NO_GSI, 0);\n', '                ApicSendEoi(0, 0);\n',
+    ('APIC_INIT_SOURCE', '                ApicSendEoi(APIC_NO_GSI);\n', '                ApicSendEoi(0);\n',
      'an EOI looks for an I/O APIC before one is mapped'),
     ('APIC_INIT_SOURCE', '__PenalizeLine(ioApic, ioApic->GsiBase + i);', '__PenalizeLine(ioApic, i);',
      'the pin of the 8259 gets the penalty'),
@@ -79,8 +82,27 @@ BOOT_MUTATIONS = [
      'the penalty of a line without a table index goes to a software interrupt'),
     ('APIC_INIT_SOURCE', '        WARNING("__PenalizeLine: line %d of I/O APIC %u has no table index, its penalty is skipped",\n                line, ioApic->Id);\n',
      '', 'a skipped penalty is not logged'),
-    ('APIC_INIT_SOURCE', '            if (i < 16) {', '            if (j < 16) {', 'a line above 15 is taken for an ISA line'),
-    ('APIC_INIT_SOURCE', '            if (i < 16) {', '            if (0) {', 'an ISA line with an SMI gets no penalty'),
+    ('APIC_INIT_SOURCE', '        if (ApicIsSmiEntry(Entry)) {\n', '        if (Entry & APIC_DELIVERY_MODE(APIC_MODE_SMI)) {\n',
+     'one bit of the delivery mode makes an SMI entry'),
+    ('APIC_INIT_SOURCE', '        if (ApicIsSmiEntry(Entry)) {\n            continue;\n', '        if (0) {\n            continue;\n',
+     'an SMI entry is masked and cleared'),
+    ('APIC_INIT_SOURCE', '        if (ApicIsSmiEntry(Entry)) {\n', '        if (ApicIsSmiEntry(Entry) && !(Entry & APIC_MASKED)) {\n',
+     'a masked SMI entry is cleared'),
+    ('APIC_INIT_SOURCE', '        if (ApicIsSmiEntry(Entry)) {\n', '        if (ApicIsSmiEntry(Entry) && (Entry & APIC_MASKED)) {\n',
+     'an unmasked SMI entry is cleared'),
+    ('APIC_INIT_SOURCE', '        if (ApicIsSmiEntry(Entry)) {\n',
+     '        if (ApicIsSmiEntry(Entry)) {\n            __PenalizeLine(ioApic, i);\n', 'the line of an SMI entry is blocked'),
+    ('APIC_INIT_SOURCE', '        if ((Entry & (APIC_MASKED | APIC_EXTINT_ROUTE)) == APIC_EXTINT_ROUTE) {',
+     '        if ((Entry & APIC_EXTINT_ROUTE) == APIC_EXTINT_ROUTE) {', 'the line of a masked ExtINT entry is blocked'),
+    ('APIC_INIT_SOURCE', '        if ((Entry & (APIC_MASKED | APIC_EXTINT_ROUTE)) == APIC_EXTINT_ROUTE) {', '        if (0) {',
+     'the line of the 8259 is not blocked'),
+    ('APIC_INIT_SOURCE', '        __LogFirmwareEntry(ioApic, j, Entry, legacyPin);\n', '', 'the entries of the firmware are not logged'),
+    ('APIC_INIT_SOURCE', '    if ((entry & APIC_MASKED) && (entry', '    if ((entry', 'an unmasked entry is not logged'),
+    ('APIC_INIT_SOURCE', ' && (entry & APIC_DELIVERY_MODE_MASK) == APIC_DELIVERY_MODE(APIC_MODE_FIXED)) {', ') {',
+     'a masked entry with another delivery mode is not logged'),
+    ('APIC_INIT_SOURCE', '            legacyPin = i;\n', '', 'the log does not name the pin of the 8259'),
+    ('APIC_INIT_SOURCE', 'ioApic->Id, pin, ioApic->GsiBase + pin, (unsigned', 'ioApic->Id, pin, pin, (unsigned',
+     'the log names the pin as the GSI'),
     ('APIC_INIT_SOURCE', '    if (oserr != OS_EOK) {\n        ERROR("__PenalizeLine', '    if (0) {\n        ERROR("__PenalizeLine',
      'a failed penalty is not logged'),
     ('APIC_HELPERS_SOURCE', 'ApicClearIoEntryRemoteIrr(ioApic->Registers, Gsi - ioApic->GsiBase);',
@@ -166,13 +188,13 @@ def check_id_readers(mutation_check):
         raise SystemExit(f'the APIC ID register is read in {id_readers(Path.read_text)}')
     if not mutation_check:
         return
-    cpu = ROOT / 'kernel/arch/x86/components/cpu.c'
-    original = cpu.read_text()
+    api = ROOT / x86_modules.source('interrupts', 'api.c')
+    original = api.read_text()
     assert original.count('ApicGetLocalId()') == 1
     mutant = original.replace('ApicGetLocalId()', 'ApicReadLocal(APIC_PROCESSOR_ID)')
-    if len(id_readers(lambda source: mutant if source == cpu else source.read_text())) == 1:
-        raise SystemExit('mutation not caught: cpu.c reads the ID register itself')
-    print('Rejected mutation: cpu.c reads the ID register itself')
+    if len(id_readers(lambda source: mutant if source == api else source.read_text())) == 1:
+        raise SystemExit('mutation not caught: api.c reads the ID register itself')
+    print('Rejected mutation: api.c reads the ID register itself')
 
 
 def check_boot(flags, directory, mutation_check):
@@ -198,7 +220,7 @@ def check_boot(flags, directory, mutation_check):
 def check_line_mutations(flags, directory):
     sources = {macro: ROOT / path for macro, path in BOOT_SOURCES.items()}
     include = Path(directory) / 'line-header'
-    mutant = include / 'arch/x86/interrupts.h'
+    mutant = include / 'x86/interrupt_lines.h'
     mutant.parent.mkdir(parents=True)
     original = LINE_HEADER.read_text()
     for before, after, reason in LINE_MUTATIONS:
@@ -219,13 +241,10 @@ def main():
              "-DKERNELABI=", "-DSERVICEAPI=", "-DSERVICEABI=", "-D__time64_t=int64_t",
              "-DNDEBUG", "-Wno-macro-redefined", "-ffunction-sections", "-fdata-sections",
              "-Wl,--gc-sections", "-fsanitize=undefined", "-fno-sanitize-recover=all"]
+    flags += x86_modules.include_flags('cpu', 'firmware-mp', 'interrupts', 'interrupt-lock', 'apic', 'pic', private=('apic',))
     for include in ("kernel/include",
-                    "kernel/arch/x86/interrupts/apic/include",
-                    "kernel/arch/x86/interrupts/apic",
-                    "kernel/arch/x86/interrupts/lock/include",
-                    "kernel/arch/x86/interrupts/pic/include",
                     "kernel/interrupts/core/include", "kernel/interrupts/controller/include",
-                    "kernel/interrupts/resources/include", "kernel/interrupts/chain/include",
+                    "kernel/interrupts/resources/include", "kernel/interrupts/bus_handler/include",
                     "boot/include", "librt/libc/include",
                     "librt/libos/include", "librt/libddk/include", "librt/libds/include",
                     "librt/libgracht/include", "librt/libacpi/source/include"):

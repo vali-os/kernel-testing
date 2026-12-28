@@ -9,7 +9,7 @@
 // The real x86 classifier under another name. The fake classifier below
 // passes its calls on to it while g_realClassifier is set.
 #define ArchFirmwareClassifyMemory __X86ClassifyMemory
-#include "../kernel/arch/x86/components/memory-map.c"
+#include "../kernel/arch/x86/memory/memory-map.c"
 #undef ArchFirmwareClassifyMemory
 #endif
 #include <stdarg.h>

@@ -61,16 +61,16 @@ static int __TestSleep(const struct timespec* duration, struct timespec* remaini
 #define MODEL_FIRMWARE_SIZE 0xFFFFFU   // the _CRS length firmware gives
 #define MODEL_PHYSICAL      0xA400000U
 
-// xHCI layout of the model. CAPLENGTH 0x30, extended capabilities at 0x480
-// (HCCPARAMS1.xECP 0x120), runtime registers at 0x600, doorbells at 0x1000.
+// xHCI layout of the model. CAPLENGTH 0x30, extended capabilities at 0x840
+// (HCCPARAMS1.xECP 0x210), runtime registers at 0xA00, doorbells at 0x1000.
 #define MODEL_OPERATIONAL   0x30U
 #define MODEL_USBCMD        (MODEL_OPERATIONAL + 0x00)
 #define MODEL_USBSTS        (MODEL_OPERATIONAL + 0x04)
 #define MODEL_PORTS         (MODEL_OPERATIONAL + 0x400)
 #define MODEL_PORT_COUNT    4U
-#define MODEL_EXTCAPS       0x480U
+#define MODEL_EXTCAPS       0x840U   // behind the registers of 64 root ports
 #define MODEL_LEGACY        (MODEL_EXTCAPS + 0x10)
-#define MODEL_RUNTIME       0x600U
+#define MODEL_RUNTIME       0xA00U
 #define MODEL_INTERRUPTER   (MODEL_RUNTIME + 0x20)
 #define MODEL_DOORBELLS     0x1000U
 #define MODEL_DWC3_GLOBALS  0xC100U
@@ -165,6 +165,9 @@ __NoteAccess(void)
     }
 }
 
+// The root ports the driver may use, 4 unless a test changes it.
+static uint32_t g_portCount = MODEL_PORT_COUNT;
+
 // The xHCI registers the driver may write: the operational registers, the
 // root ports, the extended capabilities, interrupter 0 and the doorbells.
 static int
@@ -172,7 +175,7 @@ __XhciWritable(
     _In_ size_t offset)
 {
     return (offset >= MODEL_OPERATIONAL && offset < MODEL_OPERATIONAL + 0x40) ||
-           (offset >= MODEL_PORTS && offset < MODEL_PORTS + MODEL_PORT_COUNT * 0x10) ||
+           (offset >= MODEL_PORTS && offset < MODEL_PORTS + g_portCount * 0x10) ||
            (offset >= MODEL_EXTCAPS && offset < MODEL_EXTCAPS + 0x20) ||
            (offset >= MODEL_INTERRUPTER && offset < MODEL_INTERRUPTER + 0x20) ||
            (offset >= MODEL_DOORBELLS && offset < MODEL_DOORBELLS + 65 * 4);
@@ -557,7 +560,7 @@ __ModelReset(void)
     g_mmio[0x00 / 4] = 0x01200030U;              // HCIVERSION 1.20, CAPLENGTH 0x30
     g_mmio[0x04 / 4] = 0x04000340U;              // 64 slots, 3 interrupters, 4 ports
     g_mmio[0x08 / 4] = 0;                        // no scratchpads
-    g_mmio[0x10 / 4] = 0x0120FFC5U;              // AC64, CSZ, xECP at 0x480
+    g_mmio[0x10 / 4] = 0x0210FFC5U;              // AC64, CSZ, xECP at 0x840
     g_mmio[0x14 / 4] = MODEL_DOORBELLS;          // DBOFF
     g_mmio[0x18 / 4] = MODEL_RUNTIME;            // RTSOFF
     g_mmio[MODEL_USBCMD / 4] = XHCI_OP_USBCMD_RUN | XHCI_OP_USBCMD_INTERRUPTER;
@@ -837,9 +840,40 @@ __TestRp1(void)
     puts("xHCI on RP1: DWC3 profile, 0x8000 window and restore unchanged");
 }
 
+// The driver uses every root port up to USB_MAX_PORTS. Only a controller with more
+// is limited, with one warning.
+static void
+__TestRootPorts(void)
+{
+    static const uint32_t counts[] = { 26, USB_MAX_PORTS, USB_MAX_PORTS + 1, 255 };
+    static const char     ids[] = "PNP0D10";
+
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        AcpiDevice_t*     device;
+        XhciController_t* controller;
+        char              warning[100];
+        bool              limited = counts[i] > USB_MAX_PORTS;
+
+        __ModelReset();
+        g_mmio[0x04 / 4] = (counts[i] << 24) | 0x340U;
+        g_portCount = limited ? USB_MAX_PORTS : counts[i];
+        device = __AcpiDevice(ids, sizeof(ids), "\\_SB_.XHC0");
+        controller = (XhciController_t*)HCIControllerCreate(&device->Base);
+        CHECK(controller != NULL && controller->Base.PortCount == (limited ? USB_MAX_PORTS : counts[i]));
+        CHECK(__CountLevel(OSSYSLOGLEVEL_WARNING) == (limited ? 1 : 0) && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+        snprintf(warning, sizeof(warning), "XHCI: limiting exposed root ports from %u to %u", counts[i], USB_MAX_PORTS);
+        CHECK((__FindLine(warning) >= 0) == limited);
+        CHECK(HCIControllerDestroy(&controller->Base) == OS_EOK);
+        free(device);
+    }
+    g_portCount = MODEL_PORT_COUNT;
+    puts("xHCI root ports: 26 ports are all used, more than USB_MAX_PORTS are limited with a warning");
+}
+
 int
 main(void)
 {
+    __TestRootPorts();
     __TestQualcomm();
     __TestGeneric();
     __TestQualcommAsCid();

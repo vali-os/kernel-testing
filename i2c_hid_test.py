@@ -1,4 +1,4 @@
-"""Check the HID over I2C transport (modules/input/hid-i2c) against a model of one HID over I2C device behind the generated ctt_i2c client and server, with the HID core linked: the start, a key press to the button event, reports with and without IDs, two reports behind one edge, bad lengths, short reads, a device that never stops reporting, refused devices and a stop during a read."""
+"""Check the HID over I2C transport (modules/input/hid-i2c) against a model of one HID over I2C device behind the generated ctt_i2c client and server, with the HID core linked: the start, a key press to the button event, reports with and without IDs, two reports behind one edge, bad lengths, short reads, a device that never stops reporting, refused devices, a stop during a read, and a level line that is held until the driver has read."""
 import argparse
 import os
 from pathlib import Path
@@ -21,8 +21,8 @@ CORE_SOURCES = ("hid.c", "report_parser.c", "report_handler.c")
 # Each mutation must make an assertion in i2c_hid_test.c fail.
 MUTATIONS = (
     ("one report per interrupt", "protocol.c",
-     "    for (reads = 0; reads < I2C_HID_READS_PER_INTERRUPT; reads++) {",
-     "    for (reads = 0; reads < 1; reads++) {"),
+     "    uint32_t          readLimit = isLevel ? 1U : I2C_HID_READS_PER_INTERRUPT;",
+     "    uint32_t          readLimit = 1U;"),
     ("another read limit", "i2c-hid.h",
      "#define I2C_HID_READS_PER_INTERRUPT 64U", "#define I2C_HID_READS_PER_INTERRUPT 65U"),
     ("length 0 does not end the round", "protocol.c",
@@ -38,7 +38,7 @@ MUTATIONS = (
     ("every input stop logged", "device.c",
      "    device->Faults.InputStopLog = I2C_HID_FAULT_LOGGED;", "    (void)0;"),
     ("a failed read ends the round", "protocol.c",
-     "            if (failedInARow >= I2C_HID_FAILED_READS_IN_A_ROW) {",
+     "            if (failedInARow >= failedLimit) {",
      "            if (1) {"),
     ("lost buffer taken for failed reads", "protocol.c",
      "            if (status == OS_EBUSY) {\n                return I2C_HID_READ_BUFFER_LOST;",
@@ -79,12 +79,11 @@ MUTATIONS = (
      "    if (status != OS_EOK && state == I2C_HID_POWER_ON && result->Call == I2C_HID_CALL_ANSWERED &&",
      "    if (0 &&"),
     ("no first round at start", "device.c",
-     "    device->Worker = I2C_HID_WORKER_RUNNING;\n    device->Pending++;\n",
-     "    device->Worker = I2C_HID_WORKER_RUNNING;\n"),
-    ("level line accepted", "device.c",
-     "    if (line.Trigger == I2C_HID_LINE_LEVEL) {", "    if (0) {"),
+     "    if (device->Interrupt.Trigger == I2C_HID_LINE_EDGE) {\n        device->Pending++;",
+     "    if (0) {\n        device->Pending++;"),
     ("unrouted pin takes another line", "device.c",
-     "    } else if (interrupts != 0) {", "    } else if (1) {"),
+     "    if (interrupts != 0) {\n        device->InterruptIndex = 0;",
+     "    if (1) {\n        device->InterruptIndex = 0;"),
     ("no SET_POWER(SLEEP) at stop", "device.c",
      "    if (device->Setup == I2C_HID_SETUP_POWERED) {\n        status = I2CHidSetPower(device, I2C_HID_POWER_SLEEP",
      "    if (0) {\n        status = I2CHidSetPower(device, I2C_HID_POWER_SLEEP"),
@@ -100,7 +99,82 @@ MUTATIONS = (
     ("fast handler does not count", "interrupt.c",
      "    atomic_fetch_add(&shared->Interrupts, 1);\n", ""),
     ("interrupt before the RESET answers it", "protocol.c",
-     "    I2CHidDeviceClearInterrupts(device);\n", "    (void)0;\n"),
+     "    if (I2CHidDeviceClearInterrupts(device) && device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {",
+     "    if (0) {"),
+    # The level line (M6 of docs/x86-i2c-touchpad-design.md).
+    ("a pin is preferred to an Interrupt descriptor", "device.c",
+     "    if (interrupts != 0) {\n        device->InterruptIndex = 0;",
+     "    if (interrupts != 0 && routedIndex == DEVICE_CONNECTION_NO_INTERRUPT) {\n"
+     "        device->InterruptIndex = 0;"),
+    ("a level line handled as an edge line", "device.c",
+     "    device->Interrupt.Trigger = line.Trigger;", "    device->Interrupt.Trigger = I2C_HID_LINE_EDGE;"),
+    ("a level line that is no one-shot line", "interrupt.c",
+     "        interrupt->Source.Flags = INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE;",
+     "        interrupt->Source.Flags = INTERRUPT_EXCLUSIVE;"),
+    ("a level line that others can share", "interrupt.c",
+     "        interrupt->Source.Flags = INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE;",
+     "        interrupt->Source.Flags = INTERRUPT_ONESHOT;"),
+    ("a shared level line accepted", "device.c",
+     "    if (line.Sharing == I2C_HID_LINE_SHAREABLE) {",
+     "    if (line.Sharing == I2C_HID_LINE_SHAREABLE && line.Trigger == I2C_HID_LINE_EDGE) {"),
+    ("an edge line as a one-shot line", "interrupt.c",
+     "    if (interrupt->Trigger == I2C_HID_LINE_LEVEL) {\n        interrupt->Source.Flags",
+     "    if (1) {\n        interrupt->Source.Flags"),
+    ("a level line read until it is empty", "protocol.c",
+     "    uint32_t          readLimit = isLevel ? 1U : I2C_HID_READS_PER_INTERRUPT;",
+     "    uint32_t          readLimit = I2C_HID_READS_PER_INTERRUPT;"),
+    ("a failed read on a level line is not counted", "protocol.c",
+     "    uint32_t          failedLimit = isLevel ? 1U : I2C_HID_FAILED_READS_IN_A_ROW;",
+     "    uint32_t          failedLimit = I2C_HID_FAILED_READS_IN_A_ROW;"),
+    ("a read on a level line without an interrupt at start", "device.c",
+     "    if (device->Interrupt.Trigger == I2C_HID_LINE_EDGE) {\n        device->Pending++;",
+     "    if (1) {\n        device->Pending++;"),
+    ("a read on a level line without an interrupt after the reset", "protocol.c",
+     "    if (device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {\n        *end = I2C_HID_RESET_TIMED_OUT;",
+     "    if (0) {\n        *end = I2C_HID_RESET_TIMED_OUT;"),
+    ("done not said by the worker", "device.c",
+     "        I2CHidDeviceFinishInterrupt(device, end);\n", ""),
+    ("done not said during the reset wait", "protocol.c",
+     "        I2CHidDeviceFinishInterrupt(device, readEnd);\n        switch (readEnd) {",
+     "        switch (readEnd) {"),
+    ("done not said before the RESET", "protocol.c",
+     "        I2CHidDeviceFinishInterrupt(device, readEnd);\n    }\n", "    }\n"),
+    ("done not said after a failed read", "device.c",
+     "device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE || end == I2C_HID_READ_BUFFER_LOST ||",
+     "device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE || end == I2C_HID_READ_BUFFER_LOST || "
+     "end == I2C_HID_READ_FAILED ||"),
+    ("done said after the read buffer was lost", "device.c",
+     "device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE || end == I2C_HID_READ_BUFFER_LOST ||",
+     "device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE ||"),
+    ("done said while the device stops", "device.c",
+     "        (device->RunState != I2C_HID_STARTING && device->RunState != I2C_HID_RUNNING)) {\n"
+     "        usched_mtx_unlock(&g_lock);\n        return;",
+     "        0) {\n        usched_mtx_unlock(&g_lock);\n        return;"),
+    ("done said before the read", "device.c",
+     "        end = I2CHidReadReports(device, I2C_HID_REPORTS_DELIVER);",
+     "        I2CHidDeviceFinishInterrupt(device, I2C_HID_READ_ONE);\n"
+     "        end = I2CHidReadReports(device, I2C_HID_REPORTS_DELIVER);"),
+    ("the hold is ended after the kernel was told", "device.c",
+     "    status = I2CHidInterruptDone(&device->Interrupt);",
+     "    status = I2CHidInterruptDone(&device->Interrupt);\n    device->Interrupt.Hold = I2C_HID_HOLD_NONE;"),
+    ("the hold is never ended", "device.c",
+     "    device->Interrupt.Hold = I2C_HID_HOLD_NONE;\n", ""),
+    ("an interrupt ended without a hold", "device.c",
+     "    if (device->Interrupt.Hold != I2C_HID_HOLD_ACTIVE ||",
+     "    if (device->Interrupt.Trigger != I2C_HID_LINE_LEVEL ||"),
+    ("a retry round on a level line", "device.c",
+     "        if (device->Interrupt.Trigger == I2C_HID_LINE_LEVEL) {\n            return __WAIT_INTERRUPT;\n        }\n",
+     ""),
+    ("the hold is not noted", "interrupt.c",
+     "        interrupt->Hold = I2C_HID_HOLD_ACTIVE;", "        (void)0;"),
+    ("no pause after a failed read", "device.c",
+     "    if (end == I2C_HID_READ_FAILED && usched_job_sleep_us(I2C_HID_RETRY_PAUSE_US) != 0) {",
+     "    if (0) {"),
+    ("a report does not end a row of failed reads", "device.c",
+     "        case I2C_HID_READ_ONE:\n            *rounds = 0;", "            *rounds = 0;"),
+    ("a done that failed is not noticed", "device.c",
+     "    status = I2CHidInterruptDone(&device->Interrupt);\n    if (status != OS_EOK) {",
+     "    status = I2CHidInterruptDone(&device->Interrupt);\n    if (0) {"),
     # The _DSM evaluation (stage S6b of the deviced work that reversed I7).
     ("the _DSM answer is not range checked", "device.c",
      "    if (status != OS_EOK || value > UINT16_MAX) {", "    if (status != OS_EOK) {"),
@@ -122,6 +196,19 @@ MUTATIONS = (
      "    if (status == OS_EOK) {\n        status = __ReadReportDescriptor(device);",
      "    if (status == OS_EOK) {\n        status = __ReadDescriptorRegister(device);\n    }\n"
      "    if (status == OS_EOK) {\n        status = __ReadReportDescriptor(device);"),
+)
+
+
+# Each one breaks the fast handler in a way that only its object code shows. The
+# object code check must refuse it for every architecture. The first text goes in
+# front of the handler, the second to its end.
+HANDLER_MUTATIONS = (
+    ("the fast handler writes a global",
+     "extern volatile unsigned int g_mutant;\n", "    g_mutant++;\n"),
+    ("the fast handler calls a function of another file",
+     "extern void Mutant(void);\n", "    Mutant();\n"),
+    ("the fast handler calls a function of its own file",
+     "__attribute__((noinline)) static void Mutant(void) { __asm__ volatile(\"\"); }\n", "    Mutant();\n"),
 )
 
 
@@ -187,11 +274,12 @@ def check_manifest():
     print("Manifest lists PNP0C50 and ACPI0C50 with interrupt-control", flush=True)
 
 
-def cross_compile(output, generated):
+def cross_compile(output, generated, mutation_check):
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
+    mutants = handler_mutants(output) if mutation_check else []
     includes = ["-isystem", str(generated)]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
@@ -205,30 +293,60 @@ def cross_compile(output, generated):
         for source in TARGET_SOURCES:
             subprocess.run(target_flags + includes + ["-c", str(DRIVER / source),
                            "-o", str(output / "target.o")], check=True)
-        check_fast_handler(target_flags + includes, output, arch)
+        check_fast_handler(target_flags + includes, DRIVER / "interrupt.c", output, arch)
         print("I2C HID production compilation:", arch, "passed", flush=True)
+        for name, source in mutants:
+            reason = fast_handler_fault(target_flags + includes, source, output, arch)
+            assert reason is not None, "Mutation passed the object code check on " + arch + ": " + name
+            print("I2C HID mutation rejected:", name, "on", arch, "(" + reason + ")", flush=True)
 
 
-def check_fast_handler(flags, output, arch):
+def handler_mutants(output):
+    # Each mutant gets the driver's layout, as interrupt.c includes its header.
+    original = (DRIVER / "interrupt.c").read_text()
+    start = "DDK_IRQ_HANDLER\n"
+    end = "    return IRQSTATUS_HANDLED;\n"
+    assert original.count(start) == 1 and original.count(end) == 1
+    mutants = []
+    for index, (name, before, inside) in enumerate(HANDLER_MUTATIONS):
+        directory = output / ("handler" + str(index))
+        shutil.copytree(DRIVER, directory)
+        (directory / "interrupt.c").write_text(original.replace(start, before + start).replace(end, inside + end))
+        mutants.append((name, directory / "interrupt.c"))
+    return mutants
+
+
+def fast_handler_fault(flags, source, output, arch):
     # The kernel maps one page from the fast handler's entry and nothing of
     # the module. The handler must call nothing but its function table, and
-    # must reach no global: no relocation inside it and no direct call.
+    # must reach no global. Returns what breaks that, or None:
+    # - A relocation inside the handler. The Vali compiler writes COFF objects
+    #   for every architecture (IMAGE_REL_*). ELF objects have R_*.
+    # - A call or a jump to another function of the file. It has a relocation in a
+    #   COFF object, but an assembler may leave that out in an ELF object. The
+    #   disassembly names the function of every target.
     objdump = shutil.which("llvm-objdump")
-    if objdump is None:
-        print("llvm-objdump not found, fast handler check skipped", flush=True)
-        return
+    assert objdump is not None, "llvm-objdump is needed to check the fast handler"
     obj = output / "interrupt.o"
-    subprocess.run(flags + ["-ffunction-sections", "-c", str(DRIVER / "interrupt.c"), "-o", str(obj)], check=True)
+    subprocess.run(flags + ["-c", str(source), "-o", str(obj)], check=True)
     # COFF (i386) names C symbols with a leading underscore.
     symbol = "_I2CHidFastInterrupt" if arch == "i386" else "I2CHidFastInterrupt"
     listing = subprocess.run([objdump, "-d", "-r", "--disassemble-symbols=" + symbol, str(obj)],
                              check=True, capture_output=True, text=True).stdout
     body = listing.split("<" + symbol + ">:")[1]
     assert body.strip(), listing
-    assert "R_" not in body, "the fast handler has a relocation on " + arch + ":\n" + body
-    for line in body.splitlines():
-        assert not re.search(r"\s(bl|call|calll|callq)\s+[0-9a-f]+ <", line), \
-            "the fast handler calls a function directly on " + arch + ":\n" + body
+    relocation = re.search(r"^\s+[0-9a-f]+:\s+((?:IMAGE_REL_|R_)\S+\s+\S+)", body, re.MULTILINE)
+    if relocation:
+        return "relocation " + " ".join(relocation.group(1).split())
+    for target in re.findall(r"<([^>+]+)(?:\+0x[0-9a-f]+)?>", body):
+        if target != symbol:
+            return "direct branch to " + target
+    return None
+
+
+def check_fast_handler(flags, source, output, arch):
+    reason = fast_handler_fault(flags, source, output, arch)
+    assert reason is None, "the fast handler reaches outside itself on " + arch + ": " + str(reason)
 
 
 def core_flags():
@@ -285,7 +403,7 @@ def main():
         print(completed.stdout.decode(), end="", flush=True)
         if completed.returncode != 0:
             raise AssertionError("I2C HID test failed: " + completed.stderr.decode())
-        cross_compile(output, generated)
+        cross_compile(output, generated, args.mutation_check)
         if not args.mutation_check:
             return
 

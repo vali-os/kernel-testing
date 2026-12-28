@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate tools/check_arch_layout.py and Arm64Module.cmake against synthetic trees."""
+"""Validate tools/check_arch_layout.py, Arm64Module.cmake, and X86Module.cmake against synthetic trees."""
 
 import argparse
 from pathlib import Path
@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CHECKER = ROOT / "tools/check_arch_layout.py"
 ARM64_MODULE_CMAKE = ROOT / "kernel/arch/aarch64/Arm64Module.cmake"
+X86_MODULE_CMAKE = ROOT / "kernel/arch/x86/X86Module.cmake"
 
 
 def write_file(path: Path, content: str) -> None:
@@ -20,18 +21,19 @@ def write_file(path: Path, content: str) -> None:
 
 
 def build_clean_tree(tree_root: Path) -> None:
-    """Create a valid synthetic kernel/arch/aarch64 tree and CMake harness."""
+    """Create valid synthetic kernel/arch/aarch64 and kernel/arch/x86 trees and CMake harness."""
     write_file(
         tree_root / "CMakeLists.txt",
-        f"""cmake_minimum_required(VERSION 3.20)
-project(arm64_layout_test LANGUAGES C)
+        """cmake_minimum_required(VERSION 3.20)
+project(arch_layout_test LANGUAGES C)
 macro(add_kernel_library)
-    set(_srcs "${{ARGN}}")
+    set(_srcs "${ARGN}")
     list(POP_FRONT _srcs)
     list(POP_FRONT _srcs)
-    add_library(${{ARGV0}} STATIC ${{_srcs}})
+    add_library(${ARGV0} STATIC ${_srcs})
 endmacro()
 add_subdirectory(kernel/arch/aarch64)
+add_subdirectory(kernel/arch/x86)
 """,
     )
 
@@ -161,24 +163,84 @@ add_subdirectory(its)
         '#include "internal.h"\nint table_stub(void) { return 0; }\n',
     )
     write_file(
-        tree_root / "kernel/arch/x86/interrupts/lock/lock.c",
+        tree_root / "kernel/include/arch/x86/arch.h",
+        "#pragma once\n",
+    )
+    x86 = tree_root / "kernel/arch/x86"
+    write_file(
+        x86 / "CMakeLists.txt",
+        f"""include("{X86_MODULE_CMAKE.as_posix()}")
+add_subdirectory(cpu)
+add_subdirectory(interrupts)
+cmake_language(DEFER CALL _x86_check_module_rules)
+""",
+    )
+    write_file(
+        x86 / "cpu/CMakeLists.txt",
+        "add_x86_module(vali-x86-cpu LAYER 1 SOURCES cpu.c)\n",
+    )
+    write_file(x86 / "cpu/include/x86/cpu.h", "#pragma once\n")
+    write_file(
+        x86 / "cpu/cpu.c",
+        "#include <x86/cpu.h>\nint x86_cpu_stub(void) { return 0; }\n",
+    )
+    write_file(
+        x86 / "interrupts/CMakeLists.txt",
+        """add_subdirectory(lock)
+add_subdirectory(apic)
+add_subdirectory(pic)
+add_x86_module(vali-x86-interrupts LAYER 6
+    SOURCES api.c
+    DEPENDS vali-x86-cpu vali-x86-interrupt-lock vali-x86-apic vali-x86-pic)
+""",
+    )
+    write_file(x86 / "interrupts/include/x86/interrupts.h", "#pragma once\n")
+    write_file(
+        x86 / "interrupts/api.c",
+        "#include <x86/interrupts.h>\nint x86_api_stub(void) { return 0; }\n",
+    )
+    write_file(
+        x86 / "interrupts/lock/CMakeLists.txt",
+        """add_x86_module(vali-x86-interrupt-lock LAYER 6 SHARED
+    SOURCES lock.c)
+""",
+    )
+    write_file(x86 / "interrupts/lock/include/x86/interrupt_lock.h", "#pragma once\n")
+    write_file(
+        x86 / "interrupts/lock/lock.c",
         "#include <x86/interrupt_lock.h>\nint lock_stub(void) { return 0; }\n",
     )
     write_file(
-        tree_root / "kernel/arch/x86/interrupts/pic/pic.c",
+        x86 / "interrupts/pic/CMakeLists.txt",
+        """add_x86_module(vali-x86-pic LAYER 6
+    SOURCES pic.c
+    DEPENDS vali-x86-interrupt-lock)
+""",
+    )
+    write_file(x86 / "interrupts/pic/include/x86/pic.h", "#pragma once\n")
+    write_file(
+        x86 / "interrupts/pic/pic.c",
         "#include <x86/interrupt_lock.h>\nint pic_stub(void) { return 0; }\n",
     )
     write_file(
-        tree_root / "kernel/arch/x86/interrupts/apic/apichelpers.c",
-        "#include <arch/x86/apic.h>\nint apic_stub(void) { return 0; }\n",
+        x86 / "interrupts/apic/CMakeLists.txt",
+        """add_x86_module(vali-x86-apic LAYER 6
+    SOURCES apichelpers.c
+    DEPENDS vali-x86-cpu vali-x86-interrupt-lock)
+""",
+    )
+    write_file(x86 / "interrupts/apic/include/x86/apic.h", "#pragma once\n")
+    write_file(
+        x86 / "interrupts/apic/apichelpers.c",
+        "#include <x86/apic.h>\nint apic_stub(void) { return 0; }\n",
     )
     write_file(
         tree_root / "kernel/interrupts/resources/resources.c",
         "#include <interrupts_resources/resources.h>\nint res_stub(void) { return 0; }\n",
     )
     write_file(
-        tree_root / "kernel/interrupts/chain/chain.c",
-        "#include <interrupts_chain/chain.h>\nint chain_stub(void) { return 0; }\n",
+        tree_root / "kernel/interrupts/bus_handler/bus_handler.c",
+        "#include <interrupts_bus_handler/bus_handler.h>\nint bus_handler_stub(void) { return 0; }\n",
     )
 
 
@@ -376,10 +438,93 @@ def mutate_controller_includes_resources(tree_root: Path) -> None:
     )
 
 
-def mutate_chain_includes_interrupts(tree_root: Path) -> None:
+def mutate_bus_handler_includes_interrupts(tree_root: Path) -> None:
     write_file(
-        tree_root / "kernel/interrupts/chain/chain.c",
-        "#include <interrupts/interrupts.h>\nint chain_stub(void) { return 0; }\n",
+        tree_root / "kernel/interrupts/bus_handler/bus_handler.c",
+        "#include <interrupts/interrupts.h>\nint bus_handler_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_leaked_kernel_header(tree_root: Path) -> None:
+    write_file(tree_root / "kernel/include/arch/x86/cpu.h", "#pragma once\n")
+
+
+def mutate_x86_quoted_include_dotdot(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/api.c",
+        '#include "../cpu/local.h"\nint x86_api_stub(void) { return 0; }\n',
+    )
+
+
+def mutate_x86_missing_cmakelists(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/orphan/orphan.c",
+        "int x86_orphan(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_cmake_source_outside(tree_root: Path) -> None:
+    write_file(tree_root / "kernel/arch/x86/cpu/sub/bad.c", "int x86_bad(void) { return 0; }\n")
+    write_file(
+        tree_root / "kernel/arch/x86/cpu/CMakeLists.txt",
+        "add_x86_module(vali-x86-cpu LAYER 1 SOURCES cpu.c sub/bad.c)\n",
+    )
+
+
+def mutate_x86_duplicate_public_header(tree_root: Path) -> None:
+    write_file(tree_root / "kernel/arch/x86/cpu/include/x86/dup.h", "#pragma once\n")
+    write_file(tree_root / "kernel/arch/x86/interrupts/include/x86/dup.h", "#pragma once\n")
+
+
+def mutate_x86_nested_public_header(tree_root: Path) -> None:
+    write_file(tree_root / "kernel/arch/x86/cpu/include/x86/nested/bad.h", "#pragma once\n")
+
+
+def mutate_x86_higher_layer_dep(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/cpu/CMakeLists.txt",
+        "add_x86_module(vali-x86-cpu LAYER 1 SOURCES cpu.c DEPENDS vali-x86-interrupts)\n",
+    )
+
+
+def mutate_x86_child_to_parent_dep(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/apic/CMakeLists.txt",
+        """add_x86_module(vali-x86-apic LAYER 6
+    SOURCES apichelpers.c
+    DEPENDS vali-x86-cpu vali-x86-interrupts)
+""",
+    )
+
+
+def mutate_x86_non_shared_sibling_dep(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/pic/CMakeLists.txt",
+        """add_x86_module(vali-x86-pic LAYER 6
+    SOURCES pic.c
+    DEPENDS vali-x86-interrupt-lock vali-x86-apic)
+""",
+    )
+
+
+def mutate_x86_pic_includes_x86_apic(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/pic/pic.c",
+        "#include <x86/apic.h>\nint pic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_apic_includes_x86_pic(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/apic/apichelpers.c",
+        "#include <x86/pic.h>\nint apic_stub(void) { return 0; }\n",
+    )
+
+
+def mutate_x86_lock_includes_x86_interrupts(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/arch/x86/interrupts/lock/lock.c",
+        "#include <x86/interrupts.h>\nint lock_stub(void) { return 0; }\n",
     )
 
 
@@ -405,7 +550,19 @@ MUTATIONS = [
     ("x86-apic-includes-pic-driver", mutate_x86_apic_includes_pic_driver, False),
     ("resources-includes-core", mutate_resources_includes_core, False),
     ("controller-includes-resources", mutate_controller_includes_resources, False),
-    ("chain-includes-interrupts", mutate_chain_includes_interrupts, False),
+    ("bus-handler-includes-interrupts", mutate_bus_handler_includes_interrupts, False),
+    ("x86-leaked-kernel-header", mutate_x86_leaked_kernel_header, False),
+    ("x86-quoted-include-dotdot", mutate_x86_quoted_include_dotdot, False),
+    ("x86-missing-cmakelists", mutate_x86_missing_cmakelists, False),
+    ("x86-cmake-source-outside", mutate_x86_cmake_source_outside, False),
+    ("x86-duplicate-public-header", mutate_x86_duplicate_public_header, False),
+    ("x86-nested-public-header", mutate_x86_nested_public_header, False),
+    ("x86-higher-layer-dependency", mutate_x86_higher_layer_dep, True),
+    ("x86-child-depends-on-parent", mutate_x86_child_to_parent_dep, True),
+    ("x86-non-shared-sibling-dependency", mutate_x86_non_shared_sibling_dep, True),
+    ("x86-pic-includes-x86-apic", mutate_x86_pic_includes_x86_apic, False),
+    ("x86-apic-includes-x86-pic", mutate_x86_apic_includes_x86_pic, False),
+    ("x86-lock-includes-x86-interrupts", mutate_x86_lock_includes_x86_interrupts, False),
 ]
 
 

@@ -17,13 +17,15 @@
  *
  * The commit of a reserved page when it is first touched (DebugPageFault).
  *
- * The real page fault handler runs here with a fake memory space. The faults
- * are at addresses inside three real pages of this program, which are filled
- * with a pattern, so the test can see what was zeroed. It checks:
+ * The real page fault handler runs here with a fake memory space. The faults are
+ * at addresses inside three real pages of this program, which are filled with a
+ * pattern. The handler must never write there, as another thread of the program
+ * may use the page already. It checks:
  *   - the page is committed by its first address, wherever the fault was,
- *   - a page of a MEMORY_CLEAN mapping is zeroed, and nothing next to it,
- *   - a page that is read-only, that was not asked to be clean, or that another
- *     thread committed first is not zeroed,
+ *   - the frame of a MEMORY_CLEAN mapping is zeroed first and committed after that,
+ *     also when the mapping is read-only,
+ *   - the frame goes back when another thread was first, or when something fails,
+ *   - a page that was not asked to be clean is not zeroed,
  *   - a trap page is reported and left alone, as its handler commits it.
  */
 
@@ -36,14 +38,11 @@
 #include <stdio.h>
 #include <string.h>
 
-// The build renames memset, so the test sees the range before it is written.
-#undef memset
-void* memset(void*, int, size_t);
-
 #define PAGE       4096UL
 #define PAGE_COUNT 3
 #define PATTERN    0xa5
 #define SHM_TAG    12
+#define FRAME      0x7ff3000UL // The frame that the allocator hands out.
 #define FAULT_PAGE 1 // The page in the middle. The other two must stay as they are.
 
 static uint8_t              g_memory[PAGE_COUNT * PAGE] __attribute__((aligned(4096)));
@@ -56,7 +55,14 @@ static vaddr_t              g_commitAddress;
 static int                  g_commits;
 static int                  g_shmCommits;
 static vaddr_t              g_shmAddress;
-static int                  g_zeroed;
+static oserr_t              g_allocateStatus;
+static oserr_t              g_zeroStatus;
+static unsigned int         g_zeroFlags;
+static uintptr_t            g_committedFrame;
+
+// The steps in the order in which they were done, one letter each: A allocate, Z zero,
+// C commit and F free.
+static char                 g_steps[8];
 
 static uintptr_t
 __FaultPage(void)
@@ -64,19 +70,48 @@ __FaultPage(void)
     return (uintptr_t)&g_memory[FAULT_PAGE * PAGE];
 }
 
-// Stands in for memset in debug.c. The page must be mapped before it is
-// written, so this must come after the commit.
-void*
-TestMemset(
-    _In_ void*  destination,
-    _In_ int    value,
-    _In_ size_t length)
+static void
+__Step(
+    _In_ char step)
 {
-    assert(g_commits == 1 && g_commitStatus == OS_EOK);
-    assert((uintptr_t)destination == __FaultPage());
-    assert(value == 0 && length == PAGE);
-    g_zeroed++;
-    return memset(destination, value, length);
+    size_t count = strlen(g_steps);
+
+    assert(count < sizeof(g_steps) - 1);
+    g_steps[count] = step;
+}
+
+oserr_t
+AllocatePhysicalMemory(
+    _In_  size_t     pageMask,
+    _In_  int        pageCount,
+    _Out_ uintptr_t* pages)
+{
+    assert(pageMask == 0 && pageCount == 1);
+    __Step('A');
+    if (g_allocateStatus == OS_EOK) {
+        *pages = FRAME;
+    }
+    return g_allocateStatus;
+}
+
+void
+FreePhysicalMemory(
+    _In_ int              pageCount,
+    _In_ const uintptr_t* pages)
+{
+    assert(pageCount == 1 && *pages == FRAME);
+    __Step('F');
+}
+
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    assert(frame == FRAME);
+    g_zeroFlags = flags;
+    __Step('Z');
+    return g_zeroStatus;
 }
 
 MemorySpace_t*
@@ -115,7 +150,11 @@ MemorySpaceCommit(
     _In_ unsigned int   placementFlags)
 {
     assert(memorySpace == &g_space && physicalAddressValues != NULL);
-    assert(size == PAGE && pageMask == 0 && placementFlags == 0);
+    assert(size == PAGE && pageMask == 0);
+    // A frame of the caller is only used with this flag. Without it the commit takes one.
+    assert(placementFlags == 0 || placementFlags == MAPPING_PHYSICAL_FIXED);
+    g_committedFrame = placementFlags == MAPPING_PHYSICAL_FIXED ? *physicalAddressValues : 0;
+    __Step('C');
     g_commitAddress = address;
     g_commits++;
     return g_commitStatus;
@@ -151,7 +190,11 @@ __Reset(
     g_commits = 0;
     g_shmCommits = 0;
     g_shmAddress = 0;
-    g_zeroed = 0;
+    g_allocateStatus = OS_EOK;
+    g_zeroStatus = OS_EOK;
+    g_zeroFlags = 0;
+    g_committedFrame = 0;
+    memset(g_steps, 0, sizeof(g_steps));
 }
 
 static enum OSPageFaultCode
@@ -164,34 +207,43 @@ __Fault(
     return DebugPageFault(&context, __FaultPage() + offset);
 }
 
-// Expects one commit of the page, and zeroes in that page only if it was clean.
+// Expects these steps for the page. The handler never writes through the address of the
+// program.
 static void
-__ExpectPage(
-    _In_ int zeroed)
+__ExpectSteps(
+    _In_ const char* steps)
 {
-    assert(g_commits == 1 && g_commitAddress == __FaultPage());
-    assert(g_shmCommits == 0 && g_zeroed == zeroed);
+    bool commits = strchr(steps, 'C') != NULL;
+
+    assert(strcmp(g_steps, steps) == 0);
+    assert(g_commits == (commits ? 1 : 0) && g_shmCommits == 0);
+    assert(g_commitAddress == (commits ? __FaultPage() : 0));
     for (size_t i = 0; i < sizeof(g_memory); i++) {
-        assert(g_memory[i] == (zeroed && i / PAGE == FAULT_PAGE ? 0 : PATTERN));
+        assert(g_memory[i] == PATTERN);
     }
 }
 
 static void
 __TestCleanPage(void)
 {
-    static const size_t offsets[] = { 0, 1, 8, PAGE / 2 + 3, PAGE - 1 };
+    static const size_t       offsets[] = { 0, 1, 8, PAGE / 2 + 3, PAGE - 1 };
+    static const unsigned int attributes[] = {
+        MAPPING_USERSPACE | MAPPING_CLEAN,
+        MAPPING_USERSPACE | MAPPING_CLEAN | MAPPING_STACK,
+        MAPPING_USERSPACE | MAPPING_CLEAN | MAPPING_READONLY,
+        MAPPING_USERSPACE | MAPPING_CLEAN | MAPPING_NOCACHE
+    };
 
-    for (size_t i = 0; i < SIZEOF_ARRAY(offsets); i++) {
-        __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
-        assert(__Fault(offsets[i]) == OSPAGEFAULT_RESULT_MAPPED);
-        __ExpectPage(1);
+    for (size_t i = 0; i < SIZEOF_ARRAY(attributes); i++) {
+        for (size_t j = 0; j < SIZEOF_ARRAY(offsets); j++) {
+            __Reset(attributes[i]);
+            assert(__Fault(offsets[j]) == OSPAGEFAULT_RESULT_MAPPED);
+            __ExpectSteps("AZC");
+            assert(g_committedFrame == FRAME);
+            assert((g_zeroFlags & MAPPING_NOCACHE) == (attributes[i] & MAPPING_NOCACHE));
+        }
     }
-
-    // The same for a stack.
-    __Reset(MAPPING_USERSPACE | MAPPING_CLEAN | MAPPING_STACK);
-    assert(__Fault(100) == OSPAGEFAULT_RESULT_MAPPED);
-    __ExpectPage(1);
-    puts("page fault: a clean page is committed and zeroed from its first byte");
+    puts("page fault: a clean page is zeroed first and committed by its first byte after that");
 }
 
 static void
@@ -200,21 +252,21 @@ __TestOtherPages(void)
     static const unsigned int attributes[] = {
         MAPPING_USERSPACE,
         MAPPING_USERSPACE | MAPPING_READONLY,
-        MAPPING_USERSPACE | MAPPING_READONLY | MAPPING_CLEAN
     };
 
     for (size_t i = 0; i < SIZEOF_ARRAY(attributes); i++) {
         __Reset(attributes[i]);
         assert(__Fault(20) == OSPAGEFAULT_RESULT_MAPPED);
-        __ExpectPage(0);
+        __ExpectSteps("C");
+        assert(g_committedFrame == 0);
     }
 
     // Kernel memory has no allocation record.
     __Reset(MAPPING_CLEAN);
     g_queryStatus = OS_ENOENT;
     assert(__Fault(20) == OSPAGEFAULT_RESULT_MAPPED);
-    __ExpectPage(0);
-    puts("page fault: read-only pages and pages without the clean flag are not zeroed");
+    __ExpectSteps("C");
+    puts("page fault: pages without the clean flag are not zeroed");
 }
 
 static void
@@ -224,13 +276,28 @@ __TestCommitResults(void)
     __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
     g_commitStatus = OS_EEXISTS;
     assert(__Fault(20) == OSPAGEFAULT_RESULT_MAPPED);
-    __ExpectPage(0);
+    __ExpectSteps("AZCF");
+    __Reset(MAPPING_USERSPACE);
+    g_commitStatus = OS_EEXISTS;
+    assert(__Fault(20) == OSPAGEFAULT_RESULT_MAPPED);
+    __ExpectSteps("C");
+
+    // The page was freed in the meantime.
+    __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
+    g_commitStatus = OS_ENOENT;
+    assert(__Fault(20) == OSPAGEFAULT_RESULT_FAULT);
+    __ExpectSteps("AZCF");
 
     __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
-    g_commitStatus = OS_EOOM;
+    g_zeroStatus = OS_EINVALPARAMS;
     assert(__Fault(20) == OSPAGEFAULT_RESULT_FAULT);
-    __ExpectPage(0);
-    puts("page fault: a page that was not committed here is not zeroed");
+    __ExpectSteps("AZF");
+
+    __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
+    g_allocateStatus = OS_EOOM;
+    assert(__Fault(20) == OSPAGEFAULT_RESULT_FAULT);
+    __ExpectSteps("A");
+    puts("page fault: a frame that is not used goes back");
 }
 
 static void
@@ -248,7 +315,7 @@ __TestNoCommit(void)
     __Reset(MAPPING_USERSPACE | MAPPING_CLEAN);
     g_descriptor.SHMTag = SHM_TAG;
     assert(__Fault(20) == OSPAGEFAULT_RESULT_MAPPED);
-    assert(g_commits == 0 && g_zeroed == 0);
+    assert(g_commits == 0 && g_steps[0] == 0);
     assert(g_shmCommits == 1 && g_shmAddress == __FaultPage() + 20);
     puts("page fault: freed pages, guard pages and shared memory go their own way");
 }
@@ -269,7 +336,7 @@ __TestTrapPage(void)
             __Reset(attributes[i]);
             g_descriptor.SHMTag = shared ? SHM_TAG : UUID_INVALID;
             assert(__Fault(100) == OSPAGEFAULT_RESULT_TRAP);
-            assert(g_commits == 0 && g_shmCommits == 0 && g_zeroed == 0);
+            assert(g_commits == 0 && g_shmCommits == 0 && g_steps[0] == 0);
         }
     }
 

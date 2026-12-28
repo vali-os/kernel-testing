@@ -35,6 +35,14 @@ names it, and needs --smp 1. --kvm runs QEMU with KVM and the CPU of the host, a
 times of QEMU's software CPU say little about a real one. The results then depend on this
 machine, so --kvm is off by default and no other runner uses it.
 
+The first line of the program says which vector registers it checks: xmm for 16 bytes of
+each, or ymm for all 32 when the kernel has turned AVX on. --registers names the ones that
+the run must report. A run with a CPU that has AVX must not pass with half of the registers,
+so --cpu and --kvm need the option. Without them QEMU's default CPU has no AVX, and the
+program must report xmm. The models qemu64 (no XSAVE) and Denverton (XSAVE without AVX) also
+give xmm, and SandyBridge and Haswell give ymm. results.json has the line of the kernel that
+names the instruction it saves with (save_method).
+
 The runner builds its own system image from an AMD64 build directory after make
 install_prepare: the normal GPT model with xstate added to the initial ramdisk as
 a service. It changes nothing in the build directory.
@@ -76,7 +84,13 @@ DEFAULT_PARTS = ('signal', 'control', 'busy', 'file', 'threads')
 # The threads of the part threads (__THREAD_COUNT).
 PATTERN_THREADS = 16
 
+# The vector registers that the program can report, and the ones of QEMU's default CPU.
+REGISTERS = ('xmm', 'ymm')
+DEFAULT_REGISTERS = 'xmm'
+
 FATAL_MARKERS = thread_end_boot.FATAL_MARKERS
+FIRST_LINE = re.compile(r'xstate: arguments "[^"\n]*" registers (\w+)')
+SAVE_LINE = re.compile(r'X86ExtendedStateInitialize: saving with ([^\r\n]*)')
 PASS_LINE = re.compile(r'xstate: PASS (\w+) signals=(\d+)')
 LATE_COUNT = re.compile(r'xstate: PASS (\w+) signals=\d+ repeats=\d+ late=(\d+)')
 THREAD_LINE = re.compile(r'xstate: thread (\d+) core (\d+) rounds=\d+ switched=\d+')
@@ -108,12 +122,14 @@ def cores_without_thread(threads_on_core, smp):
     return [core for core in range(smp) if str(core) not in threads_on_core]
 
 
-def check(text, parts, smp):
-    """The checks of a serial log of a run with these parts and this number of cores, and
-    the lines that prove them."""
+def check(text, parts, smp, registers):
+    """The checks of a serial log of a run with these parts, this number of cores and these
+    vector registers, and the lines that prove them."""
     last = LAST_PASS.search(text)
     passes = [(name, int(count)) for name, count in PASS_LINE.findall(text)]
     evidence = {
+        'registers': FIRST_LINE.findall(text),
+        'save_method': SAVE_LINE.findall(text),
         'passes': passes,
         'late_handlers': {name: int(count) for name, count in LATE_COUNT.findall(text)},
         'threads_on_core': count_threads(text),
@@ -125,6 +141,7 @@ def check(text, parts, smp):
     }
     checks = {
         'program_started': 'xstate: arguments' in text,
+        'wanted_registers_checked': evidence['registers'] == [registers],
         'every_part_passed': [name for name, _ in passes] == list(parts),
         'every_signal_taken': all(PARTS.get(name) == count for name, count in passes),
         'every_thread_reported': 'threads' not in parts
@@ -145,6 +162,14 @@ def use_kvm(command):
     command = list(command)
     command[command.index('-accel') + 1] = 'kvm'
     return command + ['-cpu', 'host']
+
+
+def wanted_registers(registers, cpu, kvm):
+    """The vector registers that the program must report. None when --registers is missing
+    and the CPU is not the default one."""
+    if registers is None and cpu is None and not kvm:
+        return DEFAULT_REGISTERS
+    return registers
 
 
 def build_system_image(build, work, logs, output, arguments, mkcdk):
@@ -197,12 +222,22 @@ def main():
                         help='Repeat a round in which the handler ran after the system call had returned')
     parser.add_argument('--kvm', action='store_true',
                         help='Run QEMU with KVM and the CPU of the host. For the part cost')
+    parser.add_argument('--cpu', metavar='MODEL',
+                        help='The CPU model of QEMU, such as qemu64, Denverton or Haswell. Needs --registers')
+    parser.add_argument('--registers', choices=REGISTERS,
+                        help='The vector registers that the program must report: ymm when the CPU has AVX, '
+                             f'xmm otherwise (default without --cpu and --kvm: {DEFAULT_REGISTERS})')
     parser.add_argument('--keep-images', action='store_true', help='Keep the system image after the run')
     args = parser.parse_args()
     if 'cost' in args.parts and args.smp != 1:
         parser.error('the part cost needs --smp 1, as both of its threads must run on one core')
     if 'threads' in args.parts and args.smp >= PATTERN_THREADS:
         parser.error(f'the part threads needs more threads than cores, so --smp {PATTERN_THREADS - 1} at most')
+    if args.cpu is not None and args.kvm:
+        parser.error('--kvm uses the CPU of the host, so leave --cpu out')
+    registers = wanted_registers(args.registers, args.cpu, args.kvm)
+    if registers is None:
+        parser.error('--cpu and --kvm need --registers, as the CPU decides which registers the program checks')
     signal.signal(signal.SIGTERM, power_boot.exit_on_sigterm)
 
     build = args.build.resolve()
@@ -225,6 +260,8 @@ def main():
         command = thread_end_boot.qemu_command(args.qemu, 'amd64', out, system, args.firmware, args.smp)
         if args.kvm:
             command = use_kvm(command)
+        if args.cpu is not None:
+            command += ['-cpu', args.cpu]
         (out / 'command.json').write_text(json.dumps(command, indent=2))
 
         with (out / 'qemu.log').open('w') as log:
@@ -242,14 +279,16 @@ def main():
         if not args.keep_images:
             system.unlink(missing_ok=True)
 
-    checks, evidence = check(text, args.parts, args.smp)
+    checks, evidence = check(text, args.parts, args.smp, registers)
     checks['qemu_did_not_exit'] = not seen['qemu_exited_by_itself']
     checks['finished_in_time'] = not seen['timed_out']
-    result = {'smp': args.smp, 'kvm': args.kvm, 'late_handler_allowed': args.allow_late_handler,
+    result = {'smp': args.smp, 'kvm': args.kvm, 'cpu': args.cpu, 'registers': registers,
+              'late_handler_allowed': args.allow_late_handler,
               'program_arguments': arguments,
               'mkcdk': mkcdk, 'seen': seen, 'evidence': evidence, 'checks': checks, 'pass': all(checks.values())}
     (out / 'results.json').write_text(json.dumps(result, indent=2))
-    print(json.dumps({'smp': args.smp, 'kvm': args.kvm, 'seen': seen, 'checks': checks, 'evidence': evidence},
+    print(json.dumps({'smp': args.smp, 'kvm': args.kvm, 'cpu': args.cpu, 'registers': registers,
+                      'seen': seen, 'checks': checks, 'evidence': evidence},
                      indent=2), flush=True)
     if not result['pass']:
         raise SystemExit('extended register boot test failed; inspect ' + str(out))

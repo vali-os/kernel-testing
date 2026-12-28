@@ -4,13 +4,15 @@ ping_boot.py builds the TCP segments it sends to the guest, parses the frames
 the guest sends back and checks each reset. This script feeds those functions
 frames built by hand: a reset as netd writes it must pass, and a reset with one
 field wrong must fail. It also checks the QEMU command that each network device
-gives, and the cable pull and the USB replug (usb_replug.py) against stand-ins for
-the guest and for QEMU's monitor. Run from anywhere.
+gives, the checks of --iommu against made-up logs, and the cable pull and the USB
+replug (usb_replug.py) against stand-ins for the guest and for QEMU's monitor. Run
+from anywhere.
 """
 import argparse
 from pathlib import Path
 import struct
 import sys
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dhcp_server  # noqa: E402  The parts that the USB replug asks the link with.
@@ -179,6 +181,94 @@ def test_nic_option():
           "--nic usb-net adds an xHCI controller and the USB adapter")
     for module in ("virtio-net", "e1000e", "usb-cdc", "xhci", "usbd"):
         check(f"{module}.dll: Crashed" in ping_boot.FAILURES, f"a crash of {module} fails the run")
+
+
+def test_iommu_command():
+    """--iommu adds the unit in front of every device and changes the two VirtIO devices and the machine."""
+
+    class NoLink:
+        host_port = 1
+        guest_port = 2
+
+    for iommu, (arch, machine, unit) in ping_boot.IOMMUS.items():
+        args = argparse.Namespace(nic="virtio", arch=arch, qemu=Path("qemu"), firmware=Path("code.fd"),
+                                  disk=Path("disk.img"))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            before = ping_boot.qemu_command(args, out, NoLink())
+            command = ping_boot.put_behind_iommu(iommu, list(before), out)
+            events = (out / "events.txt").read_text().split()
+        first = before.index("-device")
+        expected = before[:first] + ["-device", unit] + before[first:]
+        expected[expected.index("-machine") + 1] = machine
+        expected = [{"virtio-blk-pci,drive=storage,bootindex=1":
+                         "virtio-blk-pci,drive=storage,bootindex=1,disable-legacy=on,iommu_platform=on",
+                     "virtio-net-pci,netdev=net0,disable-legacy=on,mac=52:54:00:12:34:56":
+                         "virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=on,iommu_platform=on"}
+                    .get(argument, argument) for argument in expected]
+        check(command[:-2] == expected, f"--iommu {iommu}: {command}")
+        check(command[-2] == "-trace" and command[-1].startswith("events="), f"--iommu {iommu}: the trace")
+        check("pci_cfg_write" in events, f"--iommu {iommu}: the trace names the network card")
+
+
+# What a guest logs with its disk (requester 0x10) and its network card (0x18) behind an IOMMU, and QEMU's trace.
+IOMMU_LOG = """\
+__LogUnit: VT-d unit at fed90000, segment 0, is waiting to be started as IOMMU unit 0
+__StartWaitingUnits: IOMMU unit 0 started
+__RunWorker: the IOMMU fault worker polls the started units
+__LogCreatedDomain: domain 1 of manager 9 on IOMMU unit 0A: device addresses 0x100000-0xffffffffffff, limit \
+0xffffffffffff, requesters 1, devices 1, windows 4
+__LogCreatedDomain: domain 1 requester 0:0010 has hardware ID 0x10
+__LogCreatedDomain: domain 1 serves device 4
+__LogCreatedDomain: domain 2 of manager 9 on IOMMU unit 0A: device addresses 0x100000-0xffffffffffff, limit \
+0xffffffffffff, requesters 1, devices 1, windows 4
+__LogCreatedDomain: domain 2 requester 0:0018 has hardware ID 0x18
+__LogCreatedDomain: domain 2 serves device 5
+"""
+IOMMU_TRACES = {"intel": """\
+pci_cfg_write virtio-blk-pci 00:02.0 @0x4 <- 0x6
+pci_cfg_write virtio-net-pci 00:03.0 @0x4 <- 0x6
+vtd_inv_desc_cc_devices context invalidate devices sid 0x10 fmask 0x0
+vtd_inv_desc_cc_devices context invalidate devices sid 0x18 fmask 0x0
+vtd_dmar_translate dev 00:02.00 iova 0x101000 -> gpa 0x7c001000 mask 0xfff
+vtd_dmar_translate dev 00:03.00 iova 0x102000 -> gpa 0x7c002000 mask 0xfff
+""", "smmuv3": """\
+pci_cfg_write virtio-blk-pci 00:02.0 @0x4 <- 0x6
+pci_cfg_write virtio-net-pci 00:03.0 @0x4 <- 0x6
+smmuv3_cmdq_cfgi_ste streamid= 0x10
+smmuv3_cmdq_cfgi_ste streamid= 0x18
+smmuv3_translate_success region sid=0x10 iova=0x101000 translated=0x7c001000 perm=0x3 stage=2
+smmuv3_translate_success region sid=0x18 iova=0x102000 translated=0x7c002000 perm=0x3 stage=2
+"""}
+
+
+def test_iommu_check():
+    """check_iommu accepts a card that uses its domain, and names each thing that goes wrong."""
+    card_domain = IOMMU_LOG[IOMMU_LOG.index("__LogCreatedDomain: domain 2 of"):]
+    with tempfile.TemporaryDirectory() as directory:
+        qemu_log = Path(directory) / "qemu.log"
+        for iommu, trace in IOMMU_TRACES.items():
+            lines = trace.splitlines(keepends=True)
+            cases = [("a good run", IOMMU_LOG, trace, "", None),
+                     ("no unit", IOMMU_LOG.replace("unit 0 started", "unit 0 failed"), trace, "", "unit"),
+                     ("no domain", IOMMU_LOG.replace(card_domain, ""), "".join(lines[:3] + lines[4:5]), "",
+                      "is in 0 DMA domains"),
+                     ("no DMA", IOMMU_LOG, "".join(lines[:-1]), "", "no translated DMA of the network card"),
+                     ("untranslated DMA", IOMMU_LOG, trace.replace("0x7c002000", "0x102000"), "",
+                      "equal to the translated address"),
+                     ("no card", IOMMU_LOG, trace.replace("virtio-net-pci", "e1000e"), "",
+                      "no configuration write to the network card"),
+                     ("a fault", IOMMU_LOG + "DMAManagerReportFault: refused\n", trace, "", "fault line")]
+            if iommu == "intel":
+                cases.append(("a QEMU error", IOMMU_LOG, trace, "qemu: vtd_iova_to_sspte: detected\n", "QEMU: "))
+            for name, text, events, errors, message in cases:
+                qemu_log.write_text(errors)
+                result = ping_boot.check_iommu(iommu, text, events, qemu_log)
+                if message is None:
+                    check(result == {"card": "0x18", "domains": [2], "translations": 1, "wrong": []},
+                          f"--iommu {iommu}, {name}: {result}")
+                else:
+                    check(any(message in wrong for wrong in result["wrong"]), f"--iommu {iommu}, {name}: {result}")
 
 
 class FakeGuest:
@@ -398,6 +488,8 @@ def main():
     test_bad_resets()
     test_other_frames()
     test_nic_option()
+    test_iommu_command()
+    test_iommu_check()
     test_cable_pull()
     test_usb_replug()
     if FAILURES:

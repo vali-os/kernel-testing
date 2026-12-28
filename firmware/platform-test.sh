@@ -374,6 +374,33 @@ for name, filename, before, after in (
     ("lost-msi-only-disabled", "services/deviced/bus/pci/device.c",
      "            request.Operation = PciInterruptRelease;\n            status = PciMsiControl(access, &device->Msi, &request);",
      "            status = OS_EOK;"),
+    # The ACPI node of a function (__TestPciAcpiNode in device_provider_test.c).
+    ("node-stop-not-asked", "services/deviced/bus/pci/device.c",
+     "        status = PciAcpiNodeStop(device);", "        status = OS_EOK;"),
+    ("node-stop-refusal-ignored", "services/deviced/bus/pci/device.c",
+     "        status = PciAcpiNodeStop(device);\n        if (status != OS_EOK) {",
+     "        status = PciAcpiNodeStop(device);\n        if (0) {"),
+    ("node-prepared-after-failure", "services/deviced/bus/pci/device.c",
+     "    if (status != OS_EOK) {\n        return status;\n    }\n\n    if (stage != DeviceStop) {\n        PciAcpiNodePrepare(device);\n    }\n    return OS_EOK;",
+     "    if (stage != DeviceStop) {\n        PciAcpiNodePrepare(device);\n    }\n    return status;"),
+    ("node-prepared-by-stop", "services/deviced/bus/pci/device.c",
+     "    if (stage != DeviceStop) {\n        PciAcpiNodePrepare(device);", "    if (1) {\n        PciAcpiNodePrepare(device);"),
+    ("node-disable-refused", "services/deviced/bus/pci/device.c",
+     "        case OSIOCTLREQUEST_CONTROLLER_DISABLE:\n", ""),
+    ("node-evaluate-refused", "services/deviced/bus/pci/device.c",
+     "            return PciAcpiNodeEvaluate(device, buffer, length);", "            return OS_ENOTSUPPORTED;"),
+    ("node-evaluate-with-lock", "services/deviced/bus/pci/device.c",
+     "            return PciAcpiNodeEvaluate(device, buffer, length);",
+     "            PciCriticalSectionEnter();\n            status = PciAcpiNodeEvaluate(device, buffer, length);\n"
+     "            PciCriticalSectionLeave();\n            return status;"),
+    ("node-kept-after-lost-driver", "services/deviced/bus/pci/device.c",
+     "    PciAcpiNodeDriverLost(device);\n", ""),
+    ("node-lost-after-bus-control", "services/deviced/bus/pci/device.c",
+     "    PciAcpiNodeDriverLost(device);\n\n    PciCriticalSectionEnter();\n    msiReserved = device->Msi.Stage != PciMsiUnused;\n"
+     "    msixReserved = device->Msix != NULL;\n    status = __PciSetBusControl(device, &stopped);",
+     "    PciCriticalSectionEnter();\n    msiReserved = device->Msi.Stage != PciMsiUnused;\n"
+     "    msixReserved = device->Msix != NULL;\n    status = __PciSetBusControl(device, &stopped);\n"
+     "    PciCriticalSectionLeave();\n    PciAcpiNodeDriverLost(device);\n    PciCriticalSectionEnter();"),
     # One recovery group per PCI function: the DMA host of a route in
     # __PciDescribeDma and the stop in __PciStopDma (__TestPciStopDma and
     # __TestPciProvider in device_provider_test.c).
@@ -449,6 +476,9 @@ PYTHON
                     lost-not-in-table lost-bus-control-kept lost-bus-control-after-release lost-outside-lock \
                     lost-stops-after-bus-control lost-msix-kept lost-msix-not-disabled lost-msix-other-allocation \
                     lost-msi-kept lost-msi-other-allocation lost-msi-only-disabled \
+                    node-stop-not-asked node-stop-refusal-ignored node-prepared-after-failure node-prepared-by-stop \
+                    node-disable-refused node-evaluate-refused node-evaluate-with-lock node-kept-after-lost-driver \
+                    node-lost-after-bus-control \
                     publish-every-error-permanent publish-no-error-permanent publish-lost-dma-silent \
                     publish-lost-dma-asked-again publish-lost-dma-not-bound \
                     host-id-root host-id-unset-accepted stop-not-in-table stop-bus-master-kept \
@@ -456,7 +486,7 @@ PYTHON
                     stop-root-accepted stop-bridge-accepted stop-handler-function-accepted; do
         macro=DMA_DEVICE_SOURCE
         case "$mutation" in
-            allow-header|translated-*|requester-*|path-*|controller-*|lost-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
+            allow-header|translated-*|requester-*|path-*|controller-*|lost-*|node-*|host-id-*|stop-*) macro=PCI_DEVICE_SOURCE ;;
             publish-*) macro=PUBLICATION_SOURCE ;;
             skip-dma-enable|reject-bus-requests|remove-active-request|dma-lock-every-request| \
             start-without-dma-lock|unlocked-driver-check-dropped|unlocked-request-reads-events| \

@@ -12,6 +12,8 @@
 static unsigned callbacks;
 static uint64_t lastCookie;
 static oserr_t lastStatus;
+// The pools of the adapter that was created last, as its driver got them. TX comes first.
+static struct ctt_netadapter_pool lastPools[2];
 
 static void Transmitted(void* context, uint64_t cookie, oserr_t status)
 {
@@ -34,22 +36,14 @@ static NetAdapterSession_t* CreatePolicy(uint32_t retained, uint32_t copies, uin
     adapter->Mtu = 1500;
     adapter->Window.BatchSize = 4;
     adapter->Info = (struct ctt_netadapter_info){
-        .min_version = 3, .max_version = 3, .max_frame_size = 1514, .max_batch_size = 4,
-        .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
+        .max_frame_size = 1514, .max_batch_size = 4,
         .buffer_alignment = 64, .required_headroom = 17, .required_tailroom = 7,
-        .max_pools = 2, .max_pool_bytes = 131072, .max_registered_bytes = 262144,
-        .max_slots_per_pool = 16, .max_queue_pairs = 1, .max_segments = 1,
-        .max_outstanding_tx = 8, .max_outstanding_rx = 8,
+        .max_pool_bytes = 131072, .max_slots_per_pool = 16,
         .max_unacked_completions = 16, .min_rx_slots = minimum
     };
     assert(NetAdapterSetupBuffers(adapter) == OS_EOK);
-    for (int i = 0; i < 2; ++i) {
-        enum ctt_netadapter_direction direction = i ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX;
-        uint64_t id;
-        struct ctt_netadapter_pool pool;
-        assert(NetBuffersBeginRegistration(adapter->Buffers, direction, &id, &pool) == OS_EOK);
-        assert(NetBuffersRegistered(adapter->Buffers, &adapter->Session, direction, i + 1) == OS_EOK);
-    }
+    assert(NetBuffersOffer(adapter->Buffers, &lastPools[0], &lastPools[1]) == OS_EOK);
+    assert(NetBuffersOpened(adapter->Buffers, &adapter->Session) == OS_EOK);
     adapter->State = NET_ADAPTER_RUNNING;
     adapter->Link.status = CTT_NETADAPTER_LINK_STATUS_UP;
     callbacks = 0;
@@ -94,15 +88,10 @@ static void TestPublication(void)
     assert(NetAdapterTxCancel(adapter, &stale) == OS_ENOENT);
     assert(NetAdapterTxSubmit(adapter, &stale, 64, 7) == OS_ENOENT);
     assert(NetAdapterBuildBatch(adapter, false, &batch) == OS_EOK && batch.Count == 1);
-    assert(queued->State == ADAPTER_LEASE_PREPARED);
-    NetAdapterCancelQueued(adapter);
     assert(queued->State == ADAPTER_LEASE_PREPARED && !callbacks);
 
     // The driver's descriptor names the exact bytes the caller constructed.
-    uint64_t registration;
-    struct ctt_netadapter_pool pool;
-    assert(NetBuffersBeginRegistration(adapter->Buffers, CTT_NETADAPTER_DIRECTION_TX,
-                                       &registration, &pool) == OS_EOK);
+    struct ctt_netadapter_pool pool = lastPools[0];
     const struct ctt_netadapter_packet* wire = &batch.Packets[0];
     unsigned char* mapped = NetTestTokenData(pool.buffer.token.export_id);
     mapped += pool.buffer.relative_offset + (uint64_t)wire->id.slot_id * pool.slot_size + wire->data_offset;
@@ -119,19 +108,12 @@ static void TestPublication(void)
     assert(NetAdapterDestroy(&adapter) == OS_EOK);
 }
 
-static void TestCancellationAndRuns(void)
+static void TestCancellationAndCloseRequest(void)
 {
     NetAdapterSession_t* adapter = Create();
     NetAdapterTxPacket_t packet;
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     NetAdapterTxPacket_t stale = packet;
-    NetAdapterStop(adapter);
-    NetAdapterCancelQueued(adapter);
-    assert(!callbacks && NetAdapterTxSubmit(adapter, &packet, 64, 1) == OS_ENOTCONNECTED);
-    adapter->State = NET_ADAPTER_STOPPED;
-    assert(NetAdapterStart(adapter) == OS_EOK);
-    adapter->State = NET_ADAPTER_RUNNING;
-    assert(NetAdapterTxSubmit(adapter, &packet, 64, 1) == OS_ENOTCONNECTED);
     assert(NetAdapterTxCancel(adapter, &packet) == OS_EOK);
     assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
     assert(NetAdapterTxCancel(adapter, &stale) == OS_ENOENT);
@@ -145,10 +127,15 @@ static void TestCancellationAndRuns(void)
     unsigned char copied[64];
     memset(copied, 0x33, sizeof(copied));
     assert(NetTestSessionSend(adapter, copied, sizeof(copied), 9) == OS_EOK);
-    NetAdapterStop(adapter);
-    NetAdapterCancelQueued(adapter);
-    assert(callbacks == 1 && lastCookie == 9 && lastStatus == OS_ECANCELLED);
+    // A close that was asked for refuses the packet that is being built. The queued
+    // frame gets its result once the driver has answered.
+    assert(NetAdapterTxAcquire(adapter, &packet) == OS_EOK);
+    NetAdapterClose(adapter);
+    assert(!callbacks && NetAdapterTxSubmit(adapter, &packet, 64, 1) == OS_ENOTCONNECTED);
+    assert(NetAdapterTxAcquire(adapter, &stale) == OS_ENOTCONNECTED && !stale.Data);
     Close(adapter);
+    assert(callbacks == 1 && lastCookie == 9 && lastStatus == OS_ECANCELLED);
+    assert(NetAdapterTxCancel(adapter, &packet) == OS_EOK && callbacks == 1);
     assert(NetAdapterDestroy(&adapter) == OS_EOK && !g_netShm.Live);
 }
 
@@ -217,6 +204,7 @@ struct RxFixture {
     bool Decline;
     uint64_t Sequence;
     struct ctt_netadapter_packet Posted[16];
+    struct ctt_netadapter_pool Pool;
 };
 
 static bool AcceptRx(void* context, const NetAdapterRxPacket_t* packet)
@@ -245,6 +233,7 @@ static void StartRx(struct RxFixture* f)
 {
     memset(f, 0, sizeof(*f));
     f->Adapter = Create();
+    f->Pool = lastPools[1];
     NetAdapterCallbacks_t ops = {.ReceivePacket = AcceptRx, .Context = f};
     NetAdapterSetCallbacks(f->Adapter, &ops);
     Repost(f);
@@ -255,18 +244,14 @@ static void ReceiveOne(struct RxFixture* f, unsigned char value, bool early)
 {
     assert(f->PostedCount);
     struct ctt_netadapter_packet wire = f->Posted[--f->PostedCount];
-    uint64_t registration;
-    struct ctt_netadapter_pool pool;
-    assert(NetBuffersBeginRegistration(f->Adapter->Buffers, CTT_NETADAPTER_DIRECTION_RX,
-                                       &registration, &pool) == OS_EOK);
-    unsigned char* data = NetTestTokenData(pool.buffer.token.export_id);
-    data += pool.buffer.relative_offset + (uint64_t)wire.id.slot_id * pool.slot_size + wire.data_offset;
+    unsigned char* data = NetTestTokenData(f->Pool.buffer.token.export_id);
+    data += f->Pool.buffer.relative_offset + (uint64_t)wire.id.slot_id * f->Pool.slot_size + wire.data_offset;
     memset(data, value, 64);
     struct ctt_netadapter_admission admission = {.id = wire.id, .status = OS_EOK};
     NetBufferLease_t lease;
     bool ready;
     if (!early) {
-        assert(NetBuffersAdmission(f->Adapter->Buffers, &f->Adapter->Session,
+        assert(NetBuffersAdmission(f->Adapter->Buffers, &f->Adapter->Session, CTT_NETADAPTER_DIRECTION_RX,
                                    &admission, &lease, &ready) == OS_EOK && !ready);
     }
     struct ctt_netadapter_completion completion = {
@@ -279,7 +264,7 @@ static void ReceiveOne(struct RxFixture* f, unsigned char value, bool early)
     if (early) {
         assert(f->Offers == offers); // No retention until admission also resolves.
         assert(f->Adapter->Queues[NET_ADAPTER_RX].Leases[wire.id.slot_id].State == ADAPTER_LEASE_PREPARED);
-        assert(NetBuffersAdmission(f->Adapter->Buffers, &f->Adapter->Session,
+        assert(NetBuffersAdmission(f->Adapter->Buffers, &f->Adapter->Session, CTT_NETADAPTER_DIRECTION_RX,
                                    &admission, &lease, &ready) == OS_EOK && ready);
         assert(NetAdapterReleaseCompletedLease(f->Adapter, &lease) == OS_EOK);
     }
@@ -341,12 +326,8 @@ static void TestRxRetentionAndFallback(void)
     assert(f.Accepted == 8 && f.Held[7].Private.Backing == NET_ADAPTER_PACKET_POOL);
     assert(NetAdapterRxRelease(f.Adapter, &stalePool) == OS_ENOENT);
 
-    NetAdapterStop(f.Adapter);
-    NetAdapterCancelQueued(f.Adapter);
-    assert(((const unsigned char*)f.Held[1].Data)[0] == 0x21);
-    f.Adapter->State = NET_ADAPTER_STOPPED;
-    assert(NetAdapterStart(f.Adapter) == OS_EOK);
     Close(f.Adapter);
+    assert(((const unsigned char*)f.Held[1].Data)[0] == 0x21);
     assert(NetAdapterDestroy(&f.Adapter) == OS_EBUSY);
     // Remove hooks while old consumer-owned packets remain valid.
     NetAdapterSetCallbacks(f.Adapter, NULL);
@@ -530,7 +511,7 @@ static void TestTxCompletionStates(void)
     struct ctt_netadapter_admission admission = {.id = batch.Packets[0].id, .status = OS_EOK};
     NetBufferLease_t lease;
     bool ready;
-    assert(NetBuffersAdmission(adapter->Buffers, &adapter->Session, &admission,
+    assert(NetBuffersAdmission(adapter->Buffers, &adapter->Session, CTT_NETADAPTER_DIRECTION_TX, &admission,
                                &lease, &ready) == OS_EOK && !ready);
     // Admission is a pool/DMA fact. Local scheduling stays PREPARED until the terminal packet result.
     assert(entry->State == ADAPTER_LEASE_PREPARED);
@@ -550,7 +531,7 @@ static void TestTxCompletionStates(void)
 int main(void)
 {
     TestPublication();
-    TestCancellationAndRuns();
+    TestCancellationAndCloseRequest();
     TestCapacityAndClose();
     TestQuarantine();
     TestForeignAdapter();
@@ -561,6 +542,6 @@ int main(void)
     TestRxPreparationRollback();
     TestTxCompletionStates();
     assert(g_netShm.DeviceCalls == 0);
-    puts("TX/RX packet tests passed: direct SHM, publication, stale leases, stop/restart, close, exhaustion, RX retention/copy fallback/credits/quarantine");
+    puts("TX/RX packet tests passed: direct SHM, publication, stale leases, close, exhaustion, RX retention/copy fallback/credits/quarantine");
     return 0;
 }

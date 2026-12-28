@@ -67,8 +67,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
             "librt/libds/include", "librt/libddk/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         sources = [str(ROOT / path) for path in (
-            "testing/dma_attachment_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/domain_faults.c",
-            "kernel/memory/dma/connection.c",
+            "testing/dma_attachment_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
             "kernel/memory/dma/space/address.c", "kernel/memory/dma/iommu/unit.c",
             "kernel/memory/dma/space/translated.c", "kernel/memory/dma/space/iova.c",
             "librt/libds/hashtable.c",

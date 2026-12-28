@@ -682,8 +682,16 @@ SMMU_ERROR_EVENTS = ('smmuv3_translate_abort', 'smmuv3_translate_bypass', 'smmuv
 #     its devices. The unit starts, but the disk gets no DMA.
 # function-group: the system disk is on the AHCI controller of the machine,
 #     which shares its domain with the other functions at 00:1f.
+# reserved-memory: a UEFI program (testing/uefi/dmar-swap) runs before the loader
+#     and swaps the DMAR table for one with a reserved memory entry, which names the
+#     iommu-testdev. The kernel maps that memory for the device, and the unit passes
+#     the device through untranslated until its domain is connected.
+# reserved-memory-caching: the same with the unit of caching-mode.
 VTD_CASES = ('translated', 'root-port', 'caching-mode', 'narrow', 'no-access-platform', 'unsupported-unit',
-             'not-named', 'function-group')
+             'not-named', 'function-group', 'reserved-memory', 'reserved-memory-caching')
+
+# The cases that swap the DMAR table.
+VTD_RESERVED_CASES = ('reserved-memory', 'reserved-memory-caching')
 
 # The requester IDs of the ICH9 functions of q35: the LPC bridge 00:1f.0, the
 # AHCI controller 00:1f.2 and the SMBus controller 00:1f.3. They are one device
@@ -692,7 +700,7 @@ Q35_FUNCTION_GROUP = (0xf8, 0xfa, 0xfb)
 
 # The properties of -device intel-iommu that a case adds.
 VTD_UNIT_PROPERTIES = {'caching-mode': ',caching-mode=on', 'narrow': ',aw-bits=39',
-                       'unsupported-unit': ',dma-translation=off'}
+                       'unsupported-unit': ',dma-translation=off', 'reserved-memory-caching': ',caching-mode=on'}
 
 # The highest device address of a unit with 4 and with 3 table levels.
 VTD_ADDRESS_LIMIT = (1 << 48) - 1
@@ -707,7 +715,7 @@ NEGATIVE_CASES = {'none': (), 'smmuv3': ('unsupported-unit', 'no-access-platform
 # register access is very large.
 VTD_TRACE_EVENTS = ['vtd_dmar_enable', 'vtd_dmar_translate', 'vtd_dmar_fault', 'vtd_frr_new', 'vtd_fault_disabled',
                     'vtd_inv_desc_cc_devices', 'vtd_inv_desc_wait_write_fail', 'vtd_reg_write_gcmd',
-                    'vtd_warn_invalid_qi_tail', 'pci_cfg_write', 'virtio_set_status']
+                    'vtd_switch_address_space', 'vtd_warn_invalid_qi_tail', 'pci_cfg_write', 'virtio_set_status']
 
 # VT-d trace events that must never appear. The first three are refused
 # accesses, the last two errors of the invalidation queue.
@@ -842,6 +850,47 @@ TESTDEV_TRANSLATED_CASES = ((1, 4, 'went through'), (2, 4, 'refused'), (3, 4, 'r
                             (4, 8, 'refused'), (5, 4, 'refused'))
 TESTDEV_DIRECT_CASES = ((1, 4, 'went through, no unit translates'), (3, 4, 'went through, no unit translates'))
 
+# Case 6 follows them in the VTD_RESERVED_CASES. It has two transfers: to the
+# reserved memory, and to the page behind it.
+TESTDEV_RESERVED_CASES = TESTDEV_TRANSLATED_CASES + ((6, 4, 'went through'), (6, 4, 'refused'))
+
+# The first and the last byte of that reserved memory. It is one page that OVMF lists
+# as ACPI NVS memory. The page held the page tables of the first firmware phase, and
+# nothing uses it after the firmware has built its own (docs/iommu-patch-5e.md). The
+# image must be built with -DVALI_IOMMU_TESTDEV_RESERVED_ADDRESS=0x800000.
+TESTDEV_RESERVED_MEMORY = (0x800000, 0x800fff)
+
+# The lines of the UEFI program that swaps the DMAR table, in order. If a step fails
+# it logs the line of DMAR_SWAP_FAILED and does not start the loader.
+DMAR_SWAP_LINE = re.compile(r'DMAR swap: (removed the table of the firmware|installed the test table|'
+                            r'starting the loader)(?:, (\d+) bytes)?')
+DMAR_SWAP_STEPS = ['removed the table of the firmware', 'installed the test table', 'starting the loader']
+DMAR_SWAP_FAILED = re.compile(r'(DMAR swap: FAILED, [^\r\n]+)[\r\n]')
+
+# The kernel's lines about reserved memory entries: how many the table has
+# (kernel/arch/x86/iommu/dmar.c), what a unit that waits for its start will map
+# (units.c in that directory), and what a DMA domain maps
+# (kernel/memory/dma/domain.c).
+DMAR_LINE = re.compile(r'DMAR: host address width \d+ bits, flags 0x[0-9a-f]+, (\d+) units, (\d+) reserved memory '
+                       r'entries, ')
+VTD_RESERVED_LINE = re.compile(r'__LogReservedMemory: VT-d unit at [0-9a-f]+, segment \d+, will map reserved memory '
+                               r'0x([0-9a-f]+) to 0x([0-9a-f]+) one to one')
+DOMAIN_FIRMWARE_LINE = re.compile(r'__MapFirmwareRange: domain (\d+) maps firmware memory 0x([0-9a-f]+) to '
+                                  r'0x([0-9a-f]+) one to one')
+
+# The kernel's lines about functions that the unit passes through untranslated: the
+# start of the unit names them (kernel/arch/x86/iommu/vtd/unit.c), and the connect of
+# a function ends it (context.c in that directory).
+VTD_PASSED_LINE = re.compile(r'__WarnFunctions: VT-d unit at [0-9a-f]+, segment \d+, passes these functions through '
+                             r'until they are connected:((?: [0-9a-f]+:[0-9a-f]+\.[0-7])+)')
+VTD_REMOVED_LINE = re.compile(r'__RemovePassThrough: VT-d unit at [0-9a-f]+ no longer passes '
+                              r'([0-9a-f]+:[0-9a-f]+\.[0-7]) through')
+
+# QEMU's line when it looks up again whether the unit translates a function. 0 means
+# that the accesses of the function go to memory untranslated.
+VTD_SWITCH_EVENT = re.compile(r'Device ([0-9a-f]+):([0-9a-f]+)\.([0-7]) switching address space '
+                              r'\(iommu enabled=([01])\)')
+
 # The device address of case 2, and the size of the buffer of cases 1, 4 and 5.
 # Case 4 starts TESTDEV_OVERRUN_INSIDE bytes before the end of that buffer.
 TESTDEV_UNMAPPED_ADDRESS = 0x8000
@@ -855,7 +904,8 @@ TESTDEV_OVERRUN_INSIDE = 4
 TESTDEV_ACCESS_SIZE = 4
 
 # The --smmu-case and --vtd-case values that --iommu-testdev can run with.
-TESTDEV_IOMMU_CASES = {'none': (None,), 'smmuv3': ('translated',), 'intel': ('translated', 'caching-mode')}
+TESTDEV_IOMMU_CASES = {'none': (None,), 'smmuv3': ('translated',),
+                       'intel': ('translated', 'caching-mode') + VTD_RESERVED_CASES}
 
 # The kernel's line for a refused access (__LogDeviceFault in
 # kernel/memory/dma/domain.c). It logs the faults 1, 2, 4, 8 and so on of a
@@ -1077,12 +1127,14 @@ def check_smmu_translations(events, domains):
             'problems': problems}
 
 
-def check_vtd_translations(events, domains):
+def check_vtd_translations(events, domains, reserved=None):
     """Check the VT-d unit's translations against the kernel's domain lines.
 
     Every translation must give an address that differs from the device
     address, come from a hardware ID that a domain names, and use a device
-    address inside that domain's range. QEMU only traces a translation while
+    address inside that domain's range. reserved is the exception, as (hardware
+    ID, first address, last address): the reserved memory of one device, whose
+    device address must equal the address. QEMU only traces a translation while
     the unit translates, so the DMA of firmware does not show. Every hardware
     ID of a domain needs a context cache invalidation of its own, which the
     kernel sends after it wrote the context entry. A refused access or a queue
@@ -1093,6 +1145,7 @@ def check_vtd_translations(events, domains):
     bad_translations = {}
     counts = {}
     translated = {}
+    reserved_count = 0
     configured = set()
     ranges = {requester['hardware_id']: (domain['first_address'], domain['last_address'])
               for domain in domains for requester in domain['requesters']}
@@ -1110,7 +1163,11 @@ def check_vtd_translations(events, domains):
             hardware_id = pci_requester_id(bus, slot, function)
             translated[hardware_id] = translated.get(hardware_id, 0) + 1
             kinds = []
-            if address == target:
+            if reserved is not None and hardware_id == reserved[0] and reserved[1] <= address <= reserved[2]:
+                reserved_count += 1
+                if address != target:
+                    kinds.append('translations of the reserved memory to another address')
+            elif address == target:
                 kinds.append('translations with the device address equal to the translated address')
             if hardware_id not in ranges:
                 kinds.append('translations for a function that no domain names')
@@ -1135,6 +1192,7 @@ def check_vtd_translations(events, domains):
     return {'event_counts': counts,
             'translations_by_function': {f'{hardware_id:#x}': count
                                          for hardware_id, count in sorted(translated.items())},
+            'reserved_translations': reserved_count,
             'context_invalidations': [f'{hardware_id:#x}' for hardware_id in sorted(configured)],
             'problems': problems}
 
@@ -1528,6 +1586,52 @@ def check_waiting_device(text):
     return problems
 
 
+# What the run with --pci-acpi-node logs: the lines of the test driver
+# testing/modules/pci-acpi-node, and those of deviced about the function 0:6.0,
+# its ACPI node and the child devices of testing/acpi/pci_node_ssdt.py.
+PCI_NODE_FOUND_LINE = 'PCI: 0:0:6.0 has the ACPI node \\_SB_.PCI0.S30_'
+PCI_NODE_WAITING_LINE = 'acpi: 2 devices wait for controllers: PCI0.S30_.TCHD PCI0.S30_.TPIN'
+PCI_NODE_TIMING_LINE = 'PCI ACPI node test: TMNG returned 440, 591, 30'
+PCI_NODE_CONTROLLER_LINE = 'acpi: \\_SB_.PCI0.S30_ works as a controller (gpio no, i2c yes)'
+PCI_NODE_RELEASED_LINE = 'acpi: \\_SB_.PCI0.S30_.TCHD has its controllers, binding its driver'
+# TPIN also names a GPIO controller, which never comes.
+PCI_NODE_STILL_LINE = 'acpi: \\_SB_.PCI0.S30_.TPIN still waits for gpio PCI0.S30_.TGPC'
+PCI_NODE_PASS_LINE = 'PCI ACPI node test: PASS, 12 checks'
+
+
+def check_pci_acpi_node(text):
+    """With --pci-acpi-node: deviced found the node of 0:6.0, the method of the node
+    returned its three integers to the driver, and the child device waited until the
+    driver enabled the controller of the node and was released once. The second child still
+    waits then, for its GPIO controller, and a debug line says so once. Every line must be
+    there once, those of deviced in this order, and the driver must report no wrong
+    result."""
+    problems = []
+    messages = [match[3] for match in USB_INPUT_LOG_LINE.finditer(text)]
+    last = -1
+    for line in (PCI_NODE_FOUND_LINE, PCI_NODE_WAITING_LINE, PCI_NODE_CONTROLLER_LINE, PCI_NODE_RELEASED_LINE,
+                 PCI_NODE_STILL_LINE):
+        if messages.count(line) != 1:
+            problems.append(f'expected "{line}" once, found it {messages.count(line)} times')
+            continue
+        if messages.index(line) < last:
+            problems.append(f'"{line}" came too early')
+        last = messages.index(line)
+    still = [match[3] for match in USB_INPUT_LOG_LINE.finditer(text)
+             if ' still waits for ' in match[3] and match[1] == 'debug']
+    if still != [PCI_NODE_STILL_LINE]:
+        problems.append(f'expected one debug line that a device still waits: {still}')
+    # The driver starts before the ACPI device bus is published, so its own lines have
+    # no fixed place among those of deviced.
+    for line in (PCI_NODE_TIMING_LINE, PCI_NODE_PASS_LINE):
+        if messages.count(line) != 1:
+            problems.append(f'expected "{line}" once, found it {messages.count(line)} times')
+    wrong = [message for message in messages if re.match(r'PCI ACPI node test: .*(answered|FAILED|failed|can\'t)', message)]
+    if wrong:
+        problems.append('the test driver reports: ' + '; '.join(wrong[:5]))
+    return problems
+
+
 # What deviced logs about ACPI on the two AMD64 machines (stage A4 of
 # docs/acpi-device-bus-design.md). Recorded from QEMU 11.1 with OVMF and the 4
 # CPUs of this runner: the event registers of the SCI (PM1a and GPE0), the
@@ -1601,6 +1705,10 @@ def press_power_button(qmp, serial, process):
     return {'logged_after_seconds': logged, 'still_running': running}
 
 
+# deviced's line for a PCI root, with the DMA answer of the kernel for it.
+ROOT_DMA_LINE = re.compile(r'acpi: PCI root \S+ segment \d+ buses \S+, \d+ windows, DMA (direct|translated) \(0\)')
+
+
 XHCI_IDENTITY_LINE = re.compile(r'XHCI \d+: xHCI \d+\.\d+, \d+ slots, \d+ ports, \d+ interrupters, '
                                 r'(?:32|64)-byte contexts')
 
@@ -1633,6 +1741,31 @@ def check_xhci_devices(text, high_speed=False):
         problems.append('the mass storage driver logged no started line for the USB disk')
     if high_speed and not re.search(r'\[usb\] \[\d+:\d+\] high-speed device [0-9a-f]{4}:[0-9a-f]{4} class 08', text):
         problems.append('the USB disk was not enumerated at high speed')
+    return problems
+
+
+XHCI_PORTS_LINE = re.compile(r'XHCI \d+: xHCI \S+ \d+ slots, (\d+) ports, ')
+
+
+def parse_usb_ports(value):
+    """The two numbers of --usb-ports. QEMU's controller has at most 15 ports of a kind."""
+    match = re.fullmatch(r'(\d+),(\d+)', value)
+    if match is None or not all(1 <= int(count) <= 15 for count in match.groups()):
+        raise argparse.ArgumentTypeError('two port counts from 1 to 15 are needed, for example 15,15')
+    return int(match.group(1)), int(match.group(2))
+
+
+def check_usb_ports(text, ports):
+    """With --usb-ports: a controller reports every root port, and the driver uses all of
+    them. The keyboard and the mouse prove the ports above 16, as QEMU's USB 2 ports
+    come after its USB 3 ports (check_xhci_devices, exercise_usb_input)."""
+    problems = []
+    counts = [int(count) for count in XHCI_PORTS_LINE.findall(text)]
+    if sum(ports) not in counts:
+        problems.append(f'no xHCI controller reports {sum(ports)} ports, but {counts}')
+    limited = re.search(r'XHCI: limiting exposed root ports from \d+ to \d+', text)
+    if limited is not None:
+        problems.append(f'the driver does not use every root port: {limited.group(0)}')
     return problems
 
 
@@ -1791,16 +1924,23 @@ def find_dma_refusal(iommu, case, text):
     return 'Virtio DMA context creation failed: 8' in text and kernel_refused
 
 
-def parse_testdev_cases(text, translated):
+def parse_testdev_cases(text, translated, reserved=None):
     """Read the lines of the iommu-testdev driver.
 
-    translated tells whether an IOMMU translates the DMA of the device. Returns
-    the cases by number and a list of problems: a missing, repeated or wrong
-    line, cases out of order, or addresses that do not fit the case.
+    translated tells whether an IOMMU translates the DMA of the device. reserved
+    is the reserved memory of the device, as (first byte, last byte), when the
+    driver must also run case 6. Returns the transfers in order and a list of
+    problems: a missing, repeated or wrong line, cases out of order, or addresses
+    that do not fit the case.
     """
     expected = TESTDEV_TRANSLATED_CASES if translated else TESTDEV_DIRECT_CASES
+    if reserved is not None:
+        expected = TESTDEV_RESERVED_CASES
+    # Case 6 counts as one case and has two transfers.
+    count = len({number for number, _, _ in expected})
     lines = [line for line in text.splitlines() if TESTDEV_PREFIX in line]
-    cases = [{'case': int(match[1]), 'length': int(match[2]), 'address': int(match[3], 16), 'outcome': match[4]}
+    cases = [{'case': int(match[1]), 'length': int(match[2]), 'address': int(match[3], 16), 'outcome': match[4],
+              'result': int(match[5], 16)}
              for match in map(TESTDEV_CASE_LINE.search, lines) if match is not None]
     passed = [int(match[1]) for match in map(TESTDEV_PASS_LINE.search, lines) if match is not None]
     skipped = [line for line in lines if TESTDEV_SKIPPED_LINE.search(line)]
@@ -1812,30 +1952,39 @@ def parse_testdev_cases(text, translated):
     seen = tuple((entry['case'], entry['length'], entry['outcome']) for entry in cases)
     if seen != expected:
         problems.append(f'the test driver ran the cases {seen}, not {expected}')
-    if passed != [len(expected)] or not TESTDEV_PASS_LINE.search(lines[-1]):
-        problems.append(f'the test driver does not end with one PASS line for {len(expected)} cases: {passed}')
+    if passed != [count] or not TESTDEV_PASS_LINE.search(lines[-1]):
+        problems.append(f'the test driver does not end with one PASS line for {count} cases: {passed}')
     if len(skipped) != (0 if translated else 1):
         problems.append(f'{len(skipped)} lines about skipped cases')
 
-    by_number = {entry['case']: entry for entry in cases}
     if translated and seen == expected:
-        buffer = by_number[1]['address']
-        addresses = {2: TESTDEV_UNMAPPED_ADDRESS, 4: buffer + TESTDEV_BUFFER_SIZE - TESTDEV_OVERRUN_INSIDE,
-                     5: buffer}
-        for number, address in addresses.items():
-            if by_number[number]['address'] != address:
-                problems.append(f"case {number} used the address {by_number[number]['address']:#x}, not {address:#x}")
-    return by_number, problems
+        # The transfers are the expected ones, so their positions are known.
+        buffer = cases[0]['address']
+        addresses = [(cases[1], TESTDEV_UNMAPPED_ADDRESS),
+                     (cases[3], buffer + TESTDEV_BUFFER_SIZE - TESTDEV_OVERRUN_INSIDE),
+                     (cases[4], buffer)]
+        if reserved is not None:
+            addresses += [(cases[5], reserved[0]), (cases[6], reserved[1] + 1)]
+        for entry, address in addresses:
+            if entry['address'] != address:
+                problems.append(f"case {entry['case']} used the address {entry['address']:#x}, not {address:#x}")
+        # Only in case 6 does the device know the physical address. Result 0 means
+        # that it found its bytes there.
+        if reserved is not None and cases[5]['result'] != 0:
+            problems.append(f"the device did not find its bytes in the reserved memory: {cases[5]['result']:#x}")
+    return cases, problems
 
 
 def refused_testdev_accesses(cases):
-    """The accesses that the unit must refuse in cases 2 to 5, as (kind, device
-    address). Case 4 is refused from the first byte behind the buffer of case 1."""
-    behind = cases[1]['address'] + TESTDEV_BUFFER_SIZE
-    ranges = [('no mapping', cases[2]['address'], cases[2]['length']),
-              ('permission', cases[3]['address'], cases[3]['length']),
-              ('no mapping', behind, cases[4]['length'] - TESTDEV_OVERRUN_INSIDE),
-              ('no mapping', cases[5]['address'], cases[5]['length'])]
+    """The accesses that the unit must refuse in cases 2 to 6, as (kind, device
+    address). cases are the transfers in order. Case 4 is refused from the first
+    byte behind the buffer of case 1, and of case 6 only the second transfer is."""
+    behind = cases[0]['address'] + TESTDEV_BUFFER_SIZE
+    ranges = [('no mapping', cases[1]['address'], cases[1]['length']),
+              ('permission', cases[2]['address'], cases[2]['length']),
+              ('no mapping', behind, cases[3]['length'] - TESTDEV_OVERRUN_INSIDE),
+              ('no mapping', cases[4]['address'], cases[4]['length'])]
+    ranges += [('no mapping', entry['address'], entry['length']) for entry in cases[6:]]
     return [(kind, address) for kind, start, length in ranges
             for address in range(start, start + length, TESTDEV_ACCESS_SIZE)]
 
@@ -1937,26 +2086,26 @@ def check_testdev_transfers(events, cases):
         if match is None:
             return [f'unreadable transfer: {arguments}']
         transfers.append((int(match[1], 16), int(match[2])))
-    logged = [(entry['address'], entry['length']) for entry in cases.values()]
+    logged = [(entry['address'], entry['length']) for entry in cases]
     if transfers != logged:
         return [f'the device ran the transfers {transfers}, and the driver logged {logged}']
     return []
 
 
-def check_testdev(iommu, text, events, domains, fault_lines, unit_errors):
+def check_testdev(iommu, text, events, domains, fault_lines, unit_errors, reserved=None):
     """Check a run with QEMU's iommu-testdev (--iommu-testdev).
 
     With an IOMMU the unit must refuse exactly the accesses of cases 2 to 5, and
-    the kernel must report them. fault_lines are the lines from the fault paths of
-    the serial log and unit_errors the lines of QEMU's error output about the
-    unit. Returns what was checked, and these two lists and the trace events
-    without the entries of the test device. The checks of the case run on them,
-    so they still fail on any other fault.
+    the kernel must report them. reserved is the reserved memory of the device, as
+    (first byte, last byte), when the driver must also run case 6. fault_lines are
+    the lines from the fault paths of the serial log and unit_errors the lines of
+    QEMU's error output about the unit. Returns what was checked, and these two
+    lists and the trace events without the entries of the test device. The checks
+    of the case run on them, so they still fail on any other fault.
     """
     requester = find_requester(events, 'iommu-testdev')
-    cases, problems = parse_testdev_cases(text, iommu != 'none')
-    checked = {'requester': None if requester is None else f'{requester:#x}', 'cases': list(cases.values()),
-               'problems': problems}
+    cases, problems = parse_testdev_cases(text, iommu != 'none', reserved)
+    checked = {'requester': None if requester is None else f'{requester:#x}', 'cases': cases, 'problems': problems}
     if requester is None:
         problems.append('the trace has no configuration write to the test device')
     problems += check_testdev_transfers(events, cases)
@@ -2094,7 +2243,13 @@ def evaluate_smmu_case(case, text, trace, qmp, output, result, testdev=False):
 def check_vtd_unit_left_alone(text, domains, events, result):
     """Check that the kernel left the VT-d unit of unsupported-unit as firmware
     set it up: the log names the rule, the PCI segment keeps direct DMA, and the
-    trace has no command and no translation of the unit."""
+    trace has no command and no translation of the unit.
+
+    QEMU itself logs a vtd_switch_address_space event for each PCI function when it
+    sets up the machine. Such an event is not counted when it says that the unit is
+    off (enabled=0). One that says that the unit translates, or that can't be read,
+    is counted like every other event of the unit.
+    """
     problems = []
     for pattern, missing in ((VTD_UNIT_NO_TABLES, 'no line that the unit cannot walk page tables'),
                              (VTD_UNIT_LEFT_ALONE, 'no line that the unit is left as firmware set it up'),
@@ -2110,7 +2265,11 @@ def check_vtd_unit_left_alone(text, domains, events, result):
     if result['translated_policy'] or not result['direct_policy']:
         problems.append('deviced did not describe the root as direct')
     counts = {}
-    for event, _ in events:
+    for event, arguments in events:
+        if event == 'vtd_switch_address_space':
+            match = VTD_SWITCH_EVENT.match(arguments)
+            if match is not None and match[4] == '0':
+                continue
         if event.startswith('vtd_'):
             counts[event] = counts.get(event, 0) + 1
     if counts:
@@ -2131,6 +2290,98 @@ def check_vtd_unit_started(text):
     if IOMMU_FAULT_WORKER not in text:
         problems.append('no fault worker line')
     return {'waiting': waiting, 'started': started, 'problems': problems}
+
+
+def check_reserved_memory(text, domains, translations, requester, reserved):
+    """Check the lines about the reserved memory of the test device.
+
+    The UEFI program must have swapped the DMAR table, and the kernel must have
+    read one reserved memory entry from it. The unit must report that it maps
+    exactly that memory, and only the domain of the test device may do so. requester
+    is the hardware ID of the device, reserved the first and the last byte of the
+    memory, and translations the counts from check_vtd_translations.
+    """
+    steps = [match.groups() for match in DMAR_SWAP_LINE.finditer(text)]
+    entries = [tuple(map(int, match.groups())) for match in DMAR_LINE.finditer(text)]
+    announced = [tuple(int(value, 16) for value in match.groups()) for match in VTD_RESERVED_LINE.finditer(text)]
+    mapped = [(int(match[1]), int(match[2], 16), int(match[3], 16)) for match in DOMAIN_FIRMWARE_LINE.finditer(text)]
+    expected = [(domain['domain'], *reserved) for domain in domains
+                if any(entry['hardware_id'] == requester for entry in domain['requesters'])]
+    problems = []
+    if [step for step, _ in steps] != DMAR_SWAP_STEPS:
+        problems.append(f'the UEFI program did not swap the DMAR table: {steps}')
+    if entries != [(1, 1)]:
+        problems.append(f'the kernel decoded tables with (units, reserved memory entries) {entries}, not one with '
+                        f'(1, 1)')
+    memory = f'{reserved[0]:#x} to {reserved[1]:#x}'
+    if announced != [reserved]:
+        ranges = [f'{first:#x} to {last:#x}' for first, last in announced]
+        problems.append(f'the kernel said that it will map the reserved memory {ranges}, not only {memory}')
+    if len(expected) != 1 or mapped != expected:
+        ranges = [f'domain {domain}: {first:#x} to {last:#x}' for domain, first, last in mapped]
+        problems.append(f'the domains map the firmware memory {ranges}, not only {memory} in the domain of the '
+                        f'test device')
+    if not translations['reserved_translations']:
+        problems.append('no translation of the reserved memory')
+    return {'swap_steps': steps, 'announced': announced, 'mapped': mapped, 'problems': problems}
+
+
+def parse_function_name(name):
+    """The requester ID of a function that the kernel names as bus:device.function."""
+    return pci_requester_id(*(int(part, 16) for part in re.split('[:.]', name)))
+
+
+def check_vtd_pass_through(text, events, passed):
+    """Check which functions the unit passed through untranslated, and for how long.
+
+    passed holds the hardware IDs of the functions that must be passed through. The
+    kernel must name them in one line at the start of the unit, and nothing without
+    any. It must say once for each that this ended, after its domain had mapped the
+    reserved memory.
+
+    QEMU looks up a function again when the unit goes on and at each context cache
+    invalidation for the function. A function that is passed through must be
+    untranslated from the first look on, and translated from the first of its two
+    invalidations on: the kernel sends one for the old entry and one for the new
+    entry. Every other function must be translated at every look.
+    """
+    lines = text.splitlines()
+    named = [[parse_function_name(name) for name in match[1].split()] for match in VTD_PASSED_LINE.finditer(text)]
+    removed = [(index, parse_function_name(match[1])) for index, line in enumerate(lines)
+               if (match := VTD_REMOVED_LINE.search(line))]
+    mapped = [index for index, line in enumerate(lines) if DOMAIN_FIRMWARE_LINE.search(line)]
+    looks = {}
+    problems = []
+    if named != ([passed] if passed else []):
+        problems.append(f'the unit passes the functions {named} through, not {passed}')
+    if [function for _, function in removed] != passed:
+        problems.append(f'the pass through ended for {removed}, not once for each of {passed}')
+    if removed and (not mapped or removed[0][0] < mapped[0]):
+        problems.append('the pass through ended before the domain mapped the reserved memory')
+
+    started_at = next((index for index, (event, _) in enumerate(events) if event == 'vtd_dmar_enable'), None)
+    if started_at is None:
+        return {'problems': problems + ['the trace does not show the start of the unit']}
+    for event, arguments in events[started_at:]:
+        if event == 'vtd_inv_desc_cc_devices':
+            match = re.search(r'sid 0x([0-9a-f]+) ', arguments)
+            looks.setdefault(int(match[1], 16), []).append('invalidated')
+        elif event == 'vtd_switch_address_space':
+            match = VTD_SWITCH_EVENT.match(arguments)
+            if match is None:
+                problems.append(f'unreadable switch of a function: {arguments}')
+                continue
+            function = pci_requester_id(*(int(value, 16) for value in match.groups()[:3]))
+            looks.setdefault(function, []).append('translated' if match[4] == '1' else 'untranslated')
+    for function in passed:
+        expected = ['untranslated', 'invalidated', 'translated', 'invalidated', 'translated']
+        if looks.get(function) != expected:
+            problems.append(f'the trace shows {looks.get(function)} for {function:#x}, not {expected}')
+    for function, seen in looks.items():
+        if function not in passed and 'untranslated' in seen:
+            problems.append(f'the unit did not translate the function {function:#x}')
+    return {'passed': [f'{function:#x}' for function in passed],
+            'looks': {f'{function:#x}': seen for function, seen in sorted(looks.items())}, 'problems': problems}
 
 
 def check_refused_disk_idle(events):
@@ -2174,10 +2425,11 @@ def evaluate_vtd_case(case, text, trace, qmp, output, result, testdev=False):
     checked = {'case': case, 'fault_lines': fault_lines, 'unit_errors': unit_errors,
                'disk_requester': None if disk is None else f'{disk:#x}', 'domains': domains,
                'functions_refused_by_isolation': PCI_ISOLATION_REFUSED.findall(text)}
+    reserved = TESTDEV_RESERVED_MEMORY if case in VTD_RESERVED_CASES else None
     if testdev:
         # The checks below only see what is not from the test device.
         checked['testdev'], fault_lines, events, unit_errors = check_testdev(
-            'intel', text, events, domains, fault_lines, unit_errors)
+            'intel', text, events, domains, fault_lines, unit_errors, reserved)
         problems += checked['testdev']['problems']
         checked['fault_lines'] = fault_lines
         checked['unit_errors'] = unit_errors
@@ -2202,10 +2454,20 @@ def evaluate_vtd_case(case, text, trace, qmp, output, result, testdev=False):
     for domain in domains:
         if domain['limit'] != limit or domain['last_address'] != limit:
             problems.append(f"domain {domain['domain']} does not end at the limit {limit:#x}")
-    translations = check_vtd_translations(events, domains)
+    testdev_id = find_requester(events, 'iommu-testdev')
+    translations = check_vtd_translations(events, domains, None if reserved is None else (testdev_id, *reserved))
     checked['translations'] = translations
     problems += translations['problems']
+    pass_through = check_vtd_pass_through(text, events, [] if reserved is None else [testdev_id])
+    checked['pass_through'] = pass_through
+    problems += pass_through['problems']
 
+    if reserved is not None:
+        memory = check_reserved_memory(text, domains, translations, testdev_id, reserved)
+        checked['reserved_memory'] = memory
+        problems += memory['problems']
+        if (output / 'acpi/DMAR-0.bin').read_bytes() != (output / 'dmar.bin').read_bytes():
+            problems.append('the kernel did not read the test table')
     if case in NEGATIVE_CASES['intel']:
         # The refused disk never gets bus mastering back, so it sends no DMA
         # through the unit. The AHCI controller of the machine may.
@@ -2291,13 +2553,20 @@ def main():
                              'a disk without ACCESS_PLATFORM. unsupported-unit gives the unit no DMA translation '
                              'and expects direct DMA. not-named lets the root bus bypass the unit and expects '
                              'that the disk gets no DMA. function-group puts the system disk on the AHCI '
-                             'controller of q35 and expects that it shares a domain with the functions next to it')
+                             'controller of q35 and expects that it shares a domain with the functions next to it. '
+                             'reserved-memory needs --iommu-testdev and mkcdk. It builds a disk from the build '
+                             'directory that holds --disk, whose UEFI test program gives the kernel a DMAR table '
+                             'with a reserved memory entry, and expects the kernel to map that memory and to pass '
+                             'the device through until its domain is connected. The build '
+                             'needs VALI_X86_IOMMU_RESERVED_MEMORY=ON and '
+                             f'VALI_IOMMU_TESTDEV_RESERVED_ADDRESS={TESTDEV_RESERVED_MEMORY[0]:#x}. '
+                             'reserved-memory-caching is the same with the unit of caching-mode')
     parser.add_argument('--iommu-testdev', action='store_true',
                         help='Add QEMU\'s iommu-testdev and expect its test driver to run every case. The image '
                              'needs VALI_IOMMU_TESTDEV_SELFTEST=ON. Behind an IOMMU (--iommu smmuv3 with '
-                             'translated, --iommu intel with translated or caching-mode) the kernel must report '
-                             'the refused accesses of the device and no others. Without --iommu the driver only '
-                             'runs the cases that stay inside its own memory')
+                             'translated, --iommu intel with translated, caching-mode or the two '
+                             'reserved-memory cases) the kernel must report the refused accesses of the device and '
+                             'no others. Without --iommu the driver only runs the cases that stay inside its own memory')
     parser.add_argument('--memory', type=int, default=4096,
                         help='Guest memory in MiB, 4096 by default')
     parser.add_argument('--timeout', type=int, default=180)
@@ -2327,6 +2596,10 @@ def main():
     parser.add_argument('--usb-high-speed', action='store_true',
                         help='With --xhci-devices: give the qemu-xhci controller no USB 3 ports, so the USB '
                              'storage device runs at high speed, as a USB 2 stick does')
+    parser.add_argument('--usb-ports', type=parse_usb_ports, metavar='P2,P3',
+                        help='With --xhci-devices: give the qemu-xhci controller P2 USB 2 ports and P3 USB 3 ports, '
+                             'at most 15 of each, and check that the driver uses all of them. 15,15 puts the USB '
+                             'keyboard on root port 16 and the mouse of --usb-input on root port 18')
     parser.add_argument('--usb-no-serial', action='store_true',
                         help='With --xhci-devices: give the USB storage device an empty serial string, as '
                              'cheap USB sticks have, so filed must name its storage without one')
@@ -2357,7 +2630,9 @@ def main():
                              'filed mounts. Afterwards pull it and plug another disk into the same port, then swap '
                              'back at once. Expect msd, deviced and usbd to let each disk go, filed to unmount it, '
                              'and the new disk to be mounted. With --usb-hub the disk is on the hub. Needs mkcdk')
-    parser.add_argument('--mkcdk', type=Path, help='mkcdk executable for --usb-disk-replug (default: from PATH)')
+    parser.add_argument('--mkcdk', type=Path,
+                        help='mkcdk executable for --usb-disk-replug and --vtd-case reserved-memory (default: from '
+                             'PATH)')
     parser.add_argument('--spare-pci-device', nargs='?', choices=['root', 'bridge', 'bridge-small', 'bridge-large', 'switch'],
                         const='root',
                         help='AMD64: add a pci-testdev at 0:6.0. No driver binds to it, so --pci-clear can take '
@@ -2381,6 +2656,13 @@ def main():
     parser.add_argument('--expect-waiting', action='store_true',
                         help='AMD64, with --acpitable testing/acpi/input_waiting_ssdt.py: the HID over I2C device '
                              'of that table is published and waits for its controllers, with one line and no warning')
+    parser.add_argument('--pci-acpi-node', action='store_true',
+                        help='AMD64 q35, with --spare-pci-device and --acpitable testing/acpi/pci_node_ssdt.py: check '
+                             'that the test driver of the spare device used the ACPI node of its function. The image '
+                             'needs VALI_PCI_ACPI_NODE_SELFTEST=ON')
+    parser.add_argument('--expect-power-method', action='store_true',
+                        help='AMD64, with --pci-clear BUS:SLOT.FUNCTION:d3 and --acpitable testing/acpi/pci_power_ssdt.py: '
+                             'deviced must switch the function on with the _PS0 of its ACPI node')
     parser.add_argument('--expect-failed-ini', type=int,
                         help='AMD64: the number of failed _INI methods deviced must count '
                              '(1 with the SSDT of failing_method_ssdt.py). Checked when given')
@@ -2400,8 +2682,13 @@ def main():
     if args.iommu == 'smmuv3' and args.smmu_case is None:
         args.smmu_case = 'translated'
     if args.iommu_testdev and (args.smmu_case or args.vtd_case) not in TESTDEV_IOMMU_CASES[args.iommu]:
-        parser.error('--iommu-testdev needs --smmu-case translated, --vtd-case translated or caching-mode, '
-                     'or no --iommu')
+        parser.error('--iommu-testdev needs --smmu-case translated, --vtd-case translated, caching-mode, '
+                     'reserved-memory or reserved-memory-caching, or no --iommu')
+    if args.vtd_case in VTD_RESERVED_CASES and not args.iommu_testdev:
+        parser.error(f'--vtd-case {args.vtd_case} requires --iommu-testdev')
+    if args.vtd_case in VTD_RESERVED_CASES and (args.xhci_devices or args.spare_pci_device or args.blank_ahci_disk
+                                                or args.disk_behind):
+        parser.error(f'--vtd-case {args.vtd_case} takes no other PCI device, as its DMAR table names each one')
     if args.iommu == 'smmuv3' and args.esp is not None:
         parser.error('--iommu=smmuv3 boots the whole disk, without --esp')
     if args.arch == 'arm64' and args.blank_ahci_disk:
@@ -2424,6 +2711,10 @@ def main():
         parser.error('--usb-high-speed requires --xhci-devices')
     if args.usb_hub and not args.xhci_devices:
         parser.error('--usb-hub requires --xhci-devices')
+    if args.usb_ports and not args.xhci_devices:
+        parser.error('--usb-ports requires --xhci-devices')
+    if args.usb_ports and args.usb_high_speed:
+        parser.error('--usb-high-speed and --usb-ports both set the ports of the controller')
     if args.usb_no_serial and not args.xhci_devices:
         parser.error('--usb-no-serial requires --xhci-devices')
     if args.usb_net and not args.xhci_devices:
@@ -2434,8 +2725,14 @@ def main():
         parser.error('--power-button, --acpitable and --expect-failed-ini require AMD64')
     if args.expect_waiting and args.acpitable is None:
         parser.error('--expect-waiting requires --acpitable with the table of testing/acpi/input_waiting_ssdt.py')
+    if args.pci_acpi_node and (args.machine != 'q35' or args.spare_pci_device != 'root' or args.acpitable is None):
+        parser.error('--pci-acpi-node requires --machine q35, --spare-pci-device and --acpitable with the table of '
+                     'testing/acpi/pci_node_ssdt.py')
     if args.arch == 'arm64' and (args.pci_clear or args.spare_pci_device):
         parser.error('--pci-clear and --spare-pci-device require AMD64')
+    if args.expect_power_method and (args.acpitable is None or
+                                     not any(spec.endswith(':d3') for spec in args.pci_clear)):
+        parser.error('--expect-power-method requires --acpitable and --pci-clear with a function in d3')
     if args.pci_expect is not None and not args.pci_clear:
         parser.error('--pci-expect requires --pci-clear')
     if args.spare_pci_device == 'switch' and args.machine != 'q35':
@@ -2466,6 +2763,15 @@ def main():
     variables = args.firmware_vars or qemu / 'share/edk2-i386-vars.fd'
     if args.arch == 'arm64' and (args.firmware is None or args.firmware_vars is None):
         parser.error('ARM64 requires --firmware and --firmware-vars')
+    if args.vtd_case in VTD_RESERVED_CASES:
+        # Only these cases need the module, and a test runs this file from another
+        # directory.
+        import dmar_swap
+        table = dmar_swap.build_test_table(*TESTDEV_RESERVED_MEMORY)
+        (out / 'dmar.bin').write_bytes(table)
+        build = disk.parent
+        disk = out / 'disk.img'
+        dmar_swap.build_disk(build, table, disk, out / 'mkcdk.log', args.mkcdk)
     files = [disk, firmware, variables]
     if esp is not None:
         files += [path for path in (esp / 'EFI/vali').iterdir() if path.is_file()]
@@ -2567,7 +2873,9 @@ def main():
     command += ['-drive', f'if=none,id=storage,format=raw,snapshot=on,file={disk.as_posix()}',
                 '-device', disk_device]
     if args.iommu_testdev:
-        command += ['-device', 'iommu-testdev']
+        # The table of the reserved memory cases names the device by its address.
+        address = ',addr=03.0' if args.vtd_case in VTD_RESERVED_CASES else ''
+        command += ['-device', 'iommu-testdev' + address]
     if args.spare_pci_device in ('bridge', 'bridge-small', 'bridge-large'):
         # A root port has one slot. Slot 0 of a pci-bridge belongs to its
         # hot-plug controller.
@@ -2610,6 +2918,8 @@ def main():
                         (',serial=' if args.usb_no_serial else '')]
         # Without USB 3 ports (p3=0) the storage device attaches at high speed.
         controller = 'qemu-xhci,id=usbxhci' + (',p3=0' if args.usb_high_speed else '')
+        if args.usb_ports:
+            controller += ',p2=%d,p3=%d' % args.usb_ports
         # With --usb-hub the keyboard and the mouse sit on ports 1 and 2 of a
         # hub on root port 1. The storage device stays on a root port.
         command += ['-device', controller]
@@ -2710,6 +3020,9 @@ def main():
                 if process.poll() is not None:
                     raise RuntimeError('QEMU exited early')
                 text = (out / 'serial.log').read_text(errors='replace')
+                swap_failed = DMAR_SWAP_FAILED.search(text)
+                if swap_failed is not None:
+                    raise RuntimeError(f'The UEFI program did not start the loader: {swap_failed[1]}')
                 if args.screendump and first_picture is None:
                     first_picture = take_first_picture(text)
                 failures = [line for line in text.splitlines() if any(marker in line for marker in
@@ -2721,8 +3034,8 @@ def main():
                                  if 'Failed to initialize Virtio block device:' in line]
                 boot_mounted = '__OnStorageReady(path=/boot)' in text
                 data_mounted = '__OnStorageReady(path=/data)' in text
-                direct_policy = 'coherent direct DMA limit=' in text
-                translated_policy = 'coherent translated DMA limit=' in text
+                direct_policy = 'direct' in ROOT_DMA_LINE.findall(text)
+                translated_policy = 'translated' in ROOT_DMA_LINE.findall(text)
                 dma_rejected = find_dma_refusal(args.iommu, iommu_case, text)
                 if failures:
                     break
@@ -2835,6 +3148,9 @@ def main():
             if args.xhci_devices:
                 result['xhci'] = {'problems': check_xhci_devices(text, args.usb_high_speed)}
                 result['pass'] &= not result['xhci']['problems']
+            if args.usb_ports:
+                result['usb_ports'] = {'problems': check_usb_ports(text, args.usb_ports)}
+                result['pass'] &= not result['usb_ports']['problems']
             if args.usb_net:
                 result['usb_net'] = {'problems': check_usb_net(text)}
                 result['pass'] &= not result['usb_net']['problems']
@@ -2846,7 +3162,8 @@ def main():
                 result['pass'] &= not result['namespace']['problems']
             if args.pci_clear:
                 result['pci_clear'] = {'registers': pci_cleared,
-                                       'problems': qemu_pci_registers.check_log(text, args.pci_clear, args.pci_expect)}
+                                       'problems': qemu_pci_registers.check_log(text, args.pci_clear, args.pci_expect,
+                                                                               args.expect_power_method)}
                 result['pass'] &= not result['pci_clear']['problems']
             if args.screendump:
                 problems, found = console_picture.check_console(first_picture, last_picture, text)
@@ -2855,6 +3172,9 @@ def main():
             if args.expect_waiting:
                 result['waiting'] = {'problems': check_waiting_device(text)}
                 result['pass'] &= not result['waiting']['problems']
+            if args.pci_acpi_node:
+                result['pci_acpi_node'] = {'problems': check_pci_acpi_node(text)}
+                result['pass'] &= not result['pci_acpi_node']['problems']
             if args.power_button:
                 result['power_button'] = power_button
                 result['pass'] &= (power_button is not None and power_button['logged_after_seconds'] is not None
@@ -2896,6 +3216,9 @@ def main():
                     process.kill()
                     process.wait()
             reader.join(timeout=5)
+            if args.vtd_case in VTD_RESERVED_CASES:
+                # The next run builds its disk again, and this one has 4 GB.
+                disk.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

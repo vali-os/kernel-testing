@@ -10,10 +10,14 @@ for the event of deviced about a class driver that ended, with a model of the jo
 usbd. All run under the address and undefined behavior sanitizers.
 With --mutation-check each change below is made to a copy of the usbd sources,
 and the test that covers it must fail for every one.
+
+topology.c is also compiled with other values of USB_MAX_PORTS. The build must stop when
+the record of a controller no longer fits in one message.
 """
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -195,6 +199,18 @@ SUBTREE_MUTATIONS = [
      '    UsbHubDisablePort(controller->DriverId, controller->Device->Id, port->Address);\n}\n\nvoid\nUsbCorePortError'),
     ('a port that cannot be disabled is forgotten', 'devices.c',
      '    *pending = (struct UsbEnumerationRecovery) {', '    (void)(struct UsbEnumerationRecovery) {'),
+    ('a port above 15 is refused', 'hubs.c',
+     '    if (!hub || portIndex >= USB_MAX_PORTS) {', '    if (!hub || portIndex >= 16) {'),
+    ('a port above the last one is used', 'hubs.c',
+     '    if (!hub || portIndex >= USB_MAX_PORTS) {\n        return NULL;\n    }\n', ''),
+    ('a device on a port above 15 is not found', 'hubs.c',
+     '    for (int i = 0; i < USB_MAX_PORTS; i++) {\n        if (hub->Ports[i] && hub->Ports[i]->Device && hub',
+     '    for (int i = 0; i < 16; i++) {\n        if (hub->Ports[i] && hub->Ports[i]->Device && hub'),
+    ('a device on a port above 15 stays with its hub', 'hubs.c',
+     '    for (int i = 0; i < USB_MAX_PORTS; i++) {\n        if (hub.Ports[i] && hub.Ports[i]->Device) {',
+     '    for (int i = 0; i < 16; i++) {\n        if (hub.Ports[i] && hub.Ports[i]->Device) {'),
+    ('a hub on a port above 15 has no port address', 'hubs.c',
+     '           for (i = 0; i < USB_MAX_PORTS; i++) {', '           for (i = 0; i < 16; i++) {'),
     ('a port that cannot be disabled is not logged', 'devices.c',
      '    WARNING("[usb] [%u:%u] the port cannot be disabled (%u), this',
      '    TRACE("[usb] [%u:%u] the port cannot be disabled (%u), this'),
@@ -219,6 +235,16 @@ EVENT_MUTATIONS = [
      '    if (sys_device_client_register(GetGrachtClient(), &g_usbDeviceEvents) != 0) {',
      '    gracht_server_register_protocol(startupOptions->Server, &sys_usb_server_protocol);\n'
      '    if (sys_device_client_register(GetGrachtClient(), &g_usbDeviceEvents) != 0) {'),
+]
+
+# What the compiler says when USB_MAX_PORTS is too large.
+PORT_LIMIT_MESSAGE = 'USBControllerDevice_t must fit in one message, USB_MAX_PORTS is too large'
+
+# Changes of the check in topology.c that let a value pass that is too large.
+PORT_LIMIT_MUTATIONS = [
+    ('the size of the controller record is not checked',
+     'sizeof(USBControllerDevice_t) <= GRACHT_DEFAULT_MESSAGE_SIZE - __CONTROLLER_ANSWER_OVERHEAD', '1'),
+    ('the overhead of the answer is not counted', ' - __CONTROLLER_ANSWER_OVERHEAD', ''),
 ]
 
 TESTS = ('usbd_enumeration_steps_test.c', 'usbd_subtree_test.c', 'usbd_driver_ended_test.c')
@@ -248,6 +274,45 @@ def mirror(directory):
         shutil.copy(ROOT / 'testing' / test, directory / 'testing')
 
 
+def compile_topology(directory, generated, ports):
+    """Compile usbd's topology.c alone with another USB_MAX_PORTS, from a changed copy of
+    the header in directory. Returns the errors of the compiler, empty when it builds."""
+    header = 'librt/libusb/include/usb/definitions.h'
+    text, count = re.subn(r'(#define USB_MAX_PORTS +)\d+', rf'\g<1>{ports}', (ROOT / header).read_text())
+    if count != 1:
+        raise RuntimeError(f'USB_MAX_PORTS found {count} times in {header}')
+    copy = directory / 'ports/usb/definitions.h'
+    copy.parent.mkdir(parents=True, exist_ok=True)
+    copy.write_text(text)
+    command = [os.environ.get('CC', 'clang')] + FLAGS + ['-fsyntax-only', '-I' + str(directory / 'ports')]
+    command += ['-I' + str(generated)] + ['-I' + str(ROOT / path) for path in INCLUDES]
+    result = subprocess.run(command + [str(directory / 'services/usbd/topology.c')], capture_output=True, text=True)
+    if result.returncode == 0:
+        return ''
+    return result.stderr or f'exit code {result.returncode}'
+
+
+def find_port_limit(directory, generated):
+    """The largest USB_MAX_PORTS that builds. A larger one must stop the build with the
+    message of the check in topology.c, and with no other error."""
+    fits, refused = 1, 256
+    errors = compile_topology(directory, generated, fits)
+    if errors:
+        raise RuntimeError('topology.c does not compile:\n' + errors)
+    if not compile_topology(directory, generated, refused):
+        raise RuntimeError(f'topology.c compiles with {refused} ports')
+    while refused - fits > 1:
+        ports = (fits + refused) // 2
+        errors = compile_topology(directory, generated, ports)
+        if not errors:
+            fits = ports
+            continue
+        if errors.count('error:') != 1 or PORT_LIMIT_MESSAGE not in errors:
+            raise RuntimeError(f'topology.c fails with {ports} ports for another reason:\n' + errors)
+        refused = ports
+    return fits
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutation-check', action='store_true')
@@ -270,6 +335,8 @@ def main():
                 print(result.stdout.decode() if result else 'timeout')
                 raise RuntimeError(f'{test} failed')
             print(result.stdout.decode(), end='', flush=True)
+        limit = find_port_limit(clean, generated)
+        print(f'usbd topology: USB_MAX_PORTS can be at most {limit}', flush=True)
         if not args.mutation_check:
             return
 
@@ -288,7 +355,20 @@ def main():
             if result is not None and result.returncode == 0:
                 raise RuntimeError('Undetected regression: ' + name)
             print('Rejected mutation: ' + name, flush=True)
-        print(f'usbd enumeration, configuration choice and removal: {len(mutations)} mutations rejected')
+        for name, old, new in PORT_LIMIT_MUTATIONS:
+            directory = temporary / 'mutant-ports'
+            shutil.rmtree(directory, ignore_errors=True)
+            mirror(directory)
+            source = directory / 'services/usbd/topology.c'
+            text = source.read_text()
+            if text.count(old) != 1:
+                raise RuntimeError(f'mutation "{name}": text found {text.count(old)} times in topology.c')
+            source.write_text(text.replace(old, new))
+            # The first value above the limit builds now, which find_port_limit would report.
+            if compile_topology(directory, generated, limit + 1):
+                raise RuntimeError('Undetected regression: ' + name)
+            print('Rejected mutation: ' + name, flush=True)
+        print(f'usbd enumeration, configuration choice and removal: {len(mutations) + len(PORT_LIMIT_MUTATIONS)} mutations rejected')
 
 
 if __name__ == '__main__':

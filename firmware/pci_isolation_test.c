@@ -88,6 +88,7 @@ OSSysLogWrite(
 #include CONFIG_SOURCE
 #include ISOLATION_SOURCE
 #include PCI_DEVICE_SOURCE
+#include "pci_acpi_node_fake.inc"
 #include "../../librt/libds/list.c"
 
 // One thread runs here, so the lists need no lock.

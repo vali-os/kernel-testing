@@ -40,6 +40,13 @@ them, so the count is normally zero. A real card keeps them in the ring.
 With --usb-replug the script then pulls the USB adapter and plugs in a new one, 18
 times. Nothing of an old adapter may be left in the guest, and each new one must
 work (see usb_replug.py). AMD64 runs on a q35 machine then.
+
+With --iommu the VirtIO network card and the disk sit behind an emulated IOMMU:
+an Intel VT-d unit on a q35 machine (--iommu intel, AMD64) or an SMMUv3 (--iommu
+smmuv3, generic AArch64). The checks above stay the same. In addition the kernel
+must start the unit and connect one DMA domain with the card in it, the card must
+do translated DMA, and the unit must report no fault. The log lines and QEMU's
+trace are read with the functions of testing/virtio_boot.py.
 """
 import argparse
 import json
@@ -122,6 +129,10 @@ NIC_DEVICES = {"virtio": "virtio-net-pci,netdev=net0,disable-legacy=on",
 # device, so it gets an xHCI controller to sit on. It is a full-speed CDC
 # adapter that the guest runs in its ECM configuration.
 NIC_PARENTS = {"usb-net": ["-device", "qemu-xhci,id=usbxhci"]}
+# The IOMMU of --iommu: the architecture it needs, the machine and the QEMU device.
+# The SMMUv3 only gets stage 2, as in testing/virtio_boot.py.
+IOMMUS = {"intel": ("amd64", "q35", "intel-iommu"),
+          "smmuv3": ("arm64", "virt,gic-version=3", "arm-smmuv3,id=smmu0,primary-bus=pcie.0,stage=2")}
 
 
 def checksum(data):
@@ -571,6 +582,72 @@ def add_nic_argument(parser):
                              "usb-net, a USB CDC adapter on an xHCI controller")
 
 
+def import_virtio_boot():
+    """Return the module testing/virtio_boot.py, which reads the lines about an IOMMU."""
+    testing = str(Path(__file__).resolve().parents[1])
+    if testing not in sys.path:
+        sys.path.append(testing)
+    import virtio_boot
+    return virtio_boot
+
+
+def put_behind_iommu(iommu, command, out):
+    """Return the QEMU command with an IOMMU and with the trace that check_iommu reads.
+
+    A VirtIO device only uses the addresses of the IOMMU with iommu_platform=on,
+    and QEMU takes that option only without the legacy interface.
+    """
+    boot = import_virtio_boot()
+    _, machine, unit = IOMMUS[iommu]
+    events = boot.VTD_TRACE_EVENTS if iommu == "intel" else boot.SMMU_TRACE_EVENTS
+    (out / "events.txt").write_text("\n".join(events) + "\n")
+    command = [f"{argument.replace(',disable-legacy=on', '')},disable-legacy=on,iommu_platform=on"
+               if argument.startswith("virtio-") else argument for argument in command]
+    command[command.index("-machine") + 1] = machine
+    # QEMU only puts a unit in front of the devices that come after it.
+    first_device = command.index("-device")
+    return (command[:first_device] + ["-device", unit] + command[first_device:] +
+            ["-trace", f"events={out / 'events.txt'},file={out / 'trace.log'}"])
+
+
+def check_iommu(iommu, text, trace, qemu_log):
+    """Check that the network card did its DMA through the IOMMU.
+
+    text is the guest log, trace the text of QEMU's trace and qemu_log the path of
+    QEMU's error output. Return a result dictionary.
+    """
+    boot = import_virtio_boot()
+    events = boot.read_trace_events(trace.splitlines())
+    domains, wrong = boot.parse_domain_lines(text)
+    if iommu == "intel":
+        wrong += boot.check_vtd_unit_started(text)["problems"]
+        translations = boot.check_vtd_translations(events, domains)
+        counts = translations["translations_by_function"]
+        fault_paths = boot.VTD_FAULT_PATHS
+        wrong += [f"QEMU: {line}" for line in boot.find_unit_errors(qemu_log)]
+    else:
+        if boot.IOMMU_UNIT_STARTED.search(text) is None:
+            wrong.append("the kernel started no IOMMU unit")
+        translations = boot.check_smmu_translations(events, domains)
+        counts = translations["translations_by_stream"]
+        fault_paths = boot.SMMU_FAULT_PATHS
+    wrong += translations["problems"]
+    wrong += [f"fault line: {line}" for line in text.splitlines() if any(path in line for path in fault_paths)]
+
+    card = boot.find_requester(events, "virtio-net-pci")
+    connected = [(domain["domain"], entry["hardware_id"]) for domain in domains for entry in domain["requesters"]
+                 if entry["segment"] == 0 and entry["requester"] == card]
+    if card is None:
+        wrong.append("the trace has no configuration write to the network card")
+    elif len(connected) != 1:
+        wrong.append(f"the network card is in {len(connected)} DMA domains, not one")
+    translated = counts.get(f"{connected[0][1]:#x}", 0) if connected else 0
+    if not translated:
+        wrong.append("no translated DMA of the network card")
+    return {"card": None if card is None else f"{card:#x}", "domains": [domain for domain, _ in connected],
+            "translations": translated, "wrong": wrong}
+
+
 def qemu_command(args, out, link):
     machine = "virt,gic-version=3" if args.arch == "arm64" else "pc"
     command = [str(args.qemu), "-machine", machine, "-accel", "tcg", "-smp", "4", "-m", "4096",
@@ -604,6 +681,9 @@ def main():
     parser.add_argument("--usb-replug", action="store_true",
                         help="Pull the USB adapter and plug in a new one after the other checks, several times. "
                              "Needs --nic usb-net")
+    parser.add_argument("--iommu", choices=list(IOMMUS),
+                        help="Put the network card and the disk behind an IOMMU: intel (VT-d on a q35 machine, needs "
+                             "--arch amd64) or smmuv3 (needs --arch arm64). Needs --nic virtio")
     parser.add_argument("--timeout", type=int, default=240,
                         help="Seconds to wait for the DHCP exchange and the first ARP reply")
     args = parser.parse_args()
@@ -611,6 +691,8 @@ def main():
         parser.error("--cable-pull needs --nic e1000e")
     if args.usb_replug and args.nic != "usb-net":
         parser.error("--usb-replug needs --nic usb-net")
+    if args.iommu is not None and (args.nic != "virtio" or args.arch != IOMMUS[args.iommu][0]):
+        parser.error(f"--iommu {args.iommu} needs --nic virtio and --arch {IOMMUS[args.iommu][0]}")
     for path in (args.disk, args.qemu, args.firmware, args.firmware_vars):
         if not path.is_file():
             parser.error(f"file not found: {path}")
@@ -632,6 +714,8 @@ def main():
     streams = {}
     if args.usb_replug:
         command = usb_replug.prepare_command(command)
+    if args.iommu is not None:
+        command = put_behind_iommu(args.iommu, command, out)
     if args.cable_pull or args.usb_replug:
         command += ["-qmp", "stdio"]
         streams = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE}
@@ -706,6 +790,10 @@ def main():
     text = serial.read_text(errors="replace")
     if args.usb_replug and "replug" in result:
         result["failures"] += usb_replug.check(text, result["replug"])
+    if args.iommu is not None:
+        result["iommu"] = check_iommu(args.iommu, text, (out / "trace.log").read_text(errors="replace"),
+                                      out / "qemu.log")
+        result["failures"] += [f"IOMMU: {wrong}" for wrong in result["iommu"]["wrong"]]
     result["failures"] += [f"guest log contains '{marker}'" for marker in FAILURES if marker in text]
     result["frames_from_guest"] = len(link.log)
     (out / "results.json").write_text(json.dumps(result, indent=2))

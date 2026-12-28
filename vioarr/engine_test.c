@@ -47,10 +47,13 @@
 
 #include "vioarr_canvas.h"
 #include "vioarr_engine.h"
+#include "vioarr_frame.h"
 #include "vioarr_manager.h"
 #include "vioarr_region.h"
 #include "vioarr_renderer.h"
 #include "vioarr_screen.h"
+#include "vioarr_state.h"
+#include "vioarr_uploads.h"
 #include "vioarr_surface.h"
 
 #define CHECK(condition) __Check((condition), #condition, __LINE__)
@@ -59,6 +62,7 @@
 #define JOB_ID            4711U
 #define SCREEN_WIDTH      640
 #define SCREEN_HEIGHT     480
+#define LARGEST_PICTURE   8192
 
 // 50 Hz, which no code can have as a constant by chance. A refresh takes 20 ms.
 #define REFRESH_MILLIHERTZ 50000U
@@ -66,6 +70,12 @@
 
 // How many failed shows in a row the engine accepts.
 #define FAILURE_LIMIT 10U
+
+// More than any case draws.
+#define MOST_DRAWS 64U
+
+// The state lock and the lock of the renderer.
+#define MOST_LOCKS 2
 
 struct vioarr_canvas {
     int Unused;
@@ -77,7 +87,17 @@ struct vioarr_screen {
 };
 
 struct vioarr_surface {
-    int Freed;
+    int       Freed;
+    int       Hidden;
+    element_t Element;
+};
+
+// What the draw job has done last for a frame. The show ends it.
+enum FrameStep {
+    FRAME_ENDED,
+    FRAME_COLLECTED,
+    FRAME_UPLOADED,
+    FRAME_RELEASED
 };
 
 typedef void (*Hook_t)(void);
@@ -98,7 +118,7 @@ static unsigned int       g_otherWaits; // how often another thread began to wai
 static __thread int       g_isDrawJob;
 static __thread int       g_holdsEngineLock;
 static __thread int       g_locksHeld;
-static __thread int       g_listHeld;
+static __thread mtx_t*    g_locks[MOST_LOCKS]; // in the order in which they were taken
 
 static pthread_t          g_job;
 static unsigned int       g_jobsQueued;
@@ -120,6 +140,10 @@ static unsigned int         g_draws;
 static unsigned int         g_shows;
 static unsigned int         g_allowedShows;
 static unsigned int         g_surfaceDraws;
+static unsigned int         g_surfaceEnds[VIOARR_SHOW_LOST + 1]; // by what the screen said
+static enum FrameStep       g_frameStep;
+static enum vioarr_show_result g_lastShow;
+static vioarr_surface_t*    g_drawOrder[MOST_DRAWS];
 static unsigned int         g_failShows;
 static int                  g_loseScreen;
 static char                 g_log[8192];
@@ -131,6 +155,7 @@ static Hook_t g_onShow;
 static Hook_t g_onPause;
 
 static Hook_t g_onDestroy;
+static Hook_t g_onSurface; // when a surface is drawn
 
 static pthread_t                 g_syncer;
 static int                       g_syncResult;
@@ -370,39 +395,33 @@ usched_job_join(uuid_t job, int* exitCode)
 }
 
 // ---------------------------------------------------------------------------------------------
-// The locks of the renderer and of the window list. engine_test.py renames mtx_lock and
+// The state lock and the lock of the renderer. engine_test.py renames mtx_lock and
 // mtx_unlock in those files.
 
 int
 tracked_lock(mtx_t* mutex)
 {
-    int status = mtx_lock(mutex);
-    g_locksHeld++;
-    return status;
+    int status;
+
+    // this would wait for itself
+    for (int i = 0; i < g_locksHeld; i++) {
+        if (g_locks[i] == mutex) {
+            __Fail("a lock is taken twice");
+        }
+    }
+    CHECK(g_locksHeld < MOST_LOCKS);
+
+    // ThreadSanitizer knows the locks of pthread and not those of C11. They are the same in glibc.
+    status = pthread_mutex_lock((pthread_mutex_t*)mutex);
+    g_locks[g_locksHeld++] = mutex;
+    return status == 0 ? thrd_success : thrd_error;
 }
 
 int
 tracked_unlock(mtx_t* mutex)
 {
     g_locksHeld--;
-    return mtx_unlock(mutex);
-}
-
-void __real_vioarr_manager_render_start(list_t** levels);
-void __real_vioarr_manager_render_end(void);
-
-void
-__wrap_vioarr_manager_render_start(list_t** levels)
-{
-    __real_vioarr_manager_render_start(levels);
-    g_listHeld++;
-}
-
-void
-__wrap_vioarr_manager_render_end(void)
-{
-    g_listHeld--;
-    __real_vioarr_manager_render_end();
+    return pthread_mutex_unlock((pthread_mutex_t*)mutex) == 0 ? thrd_success : thrd_error;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -415,6 +434,14 @@ vioarr_canvas_create(void)
     CHECK(!g_canvasAlive);
     g_canvasAlive = 1;
     return &g_canvas;
+}
+
+int
+vioarr_canvas_largest_texture(vioarr_canvas_t* canvas)
+{
+    __RequireDrawJob("vioarr_canvas_largest_texture");
+    CHECK(canvas == &g_canvas && g_canvasAlive);
+    return LARGEST_PICTURE;
 }
 
 void
@@ -453,11 +480,76 @@ vioarr_surface_free(vioarr_canvas_t* canvas, vioarr_surface_t* surface)
     surface->Freed = 1;
 }
 
-void
-vioarr_surface_render(vioarr_canvas_t* canvas, vioarr_surface_t* surface, int originX, int originY)
+/** The draw job must have the lock when it reads the surfaces, and may not have it when it draws. */
+static void
+__RequireStateLock(const char* call, int held)
 {
-    CHECK(canvas == &g_canvas && !surface->Freed && originX == 0 && originY == 0);
-    g_surfaceDraws++;
+    __RequireDrawJob(call);
+    if (g_locksHeld != held) {
+        __Fail("%s was called with %i locks, expected %i", call, g_locksHeld, held);
+    }
+}
+
+/** The steps of a frame must come in this order. Every frame has one upload here. */
+static void
+__Step(const char* call, enum FrameStep before, enum FrameStep now, int locks)
+{
+    __RequireStateLock(call, locks);
+    if (g_frameStep != before) {
+        __Fail("%s was called at step %i of a frame, expected %i", call, (int)g_frameStep, (int)before);
+    }
+    g_frameStep = now;
+}
+
+void
+vioarr_uploads_collect(vioarr_frame_t* frame)
+{
+    __Step("vioarr_uploads_collect", FRAME_ENDED, FRAME_COLLECTED, 1);
+    CHECK(frame->count == 0 && frame->upload_count == 0);
+    CHECK(vioarr_frame_add_upload(frame) != NULL);
+}
+
+void
+vioarr_surface_upload(vioarr_canvas_t* canvas, vioarr_upload_t* upload)
+{
+    __Step("vioarr_surface_upload", FRAME_COLLECTED, FRAME_UPLOADED, 0);
+    CHECK(canvas == &g_canvas && upload->surface == NULL);
+}
+
+void
+vioarr_uploads_finish(vioarr_frame_t* frame)
+{
+    __Step("vioarr_uploads_finish", FRAME_UPLOADED, FRAME_RELEASED, 1);
+    CHECK(frame->upload_count == 1);
+}
+
+void
+vioarr_surface_collect(vioarr_surface_t* surface, vioarr_frame_t* frame, int originX, int originY)
+{
+    vioarr_frame_item_t* item = vioarr_frame_add(frame);
+
+    __RequireStateLock("vioarr_surface_collect", 1);
+    CHECK(item != NULL && item->surface == NULL && !surface->Freed && originX == 0 && originY == 0);
+    item->surface = surface;
+}
+
+void
+vioarr_surface_draw(vioarr_canvas_t* canvas, vioarr_frame_item_t* item)
+{
+    __Step("vioarr_surface_draw", FRAME_RELEASED, FRAME_RELEASED, 0);
+    CHECK(canvas == &g_canvas && !item->surface->Freed);
+    CHECK(g_surfaceDraws < MOST_DRAWS);
+    g_drawOrder[g_surfaceDraws++] = item->surface;
+    __RunHook(&g_onSurface);
+}
+
+void
+vioarr_surface_end_frame(vioarr_frame_item_t* item, enum vioarr_show_result result)
+{
+    __RequireStateLock("vioarr_surface_end_frame", 1);
+    CHECK(g_frameStep == FRAME_ENDED && !item->surface->Freed);
+    CHECK(result == g_lastShow);
+    g_surfaceEnds[result]++;
 }
 
 vioarr_region_t*
@@ -467,12 +559,24 @@ vioarr_surface_region(vioarr_surface_t* surface)
     return g_screen.Region;
 }
 
-uint32_t vioarr_surface_id(vioarr_surface_t* surface) { (void)surface; return 1; }
+// the surface that was told last that it has the focus
+static vioarr_surface_t* g_focused;
+
+// what every surface answers as its level
+static int g_surfaceLevel = 1;
+
 int      vioarr_surface_client(vioarr_surface_t* surface) { (void)surface; return 1; }
-int      vioarr_surface_level(vioarr_surface_t* surface) { (void)surface; return 1; }
-int      vioarr_surface_visible(vioarr_surface_t* surface) { (void)surface; return 1; }
-void     vioarr_surface_focus(vioarr_surface_t* surface, int focus) { (void)surface; (void)focus; }
+int      vioarr_surface_level(vioarr_surface_t* surface) { (void)surface; return g_surfaceLevel; }
+int      vioarr_surface_visible(vioarr_surface_t* surface) { return !surface->Hidden; }
 void     vioarr_surface_set_level(vioarr_surface_t* surface, int level) { (void)surface; (void)level; }
+
+element_t* vioarr_surface_window_element(vioarr_surface_t* surface) { return &surface->Element; }
+
+void
+vioarr_surface_focus(vioarr_surface_t* surface, int focus)
+{
+    g_focused = focus ? surface : NULL;
+}
 
 vioarr_surface_t*
 vioarr_surface_parent(vioarr_surface_t* surface, int upperMost)
@@ -539,7 +643,7 @@ vioarr_screen_show(vioarr_screen_t* screen)
 {
     __RequireDrawJob("vioarr_screen_show");
     CHECK(screen == &g_screen && g_screenAlive);
-    if (g_holdsEngineLock || g_locksHeld != 0 || g_listHeld != 0) {
+    if (g_holdsEngineLock || g_locksHeld != 0) {
         __Fail("a lock is held during a show");
     }
     g_shows++;
@@ -547,15 +651,18 @@ vioarr_screen_show(vioarr_screen_t* screen)
     if (g_shows > g_allowedShows) {
         __Fail("frame %u was shown, only %u were expected", g_shows, g_allowedShows);
     }
+    CHECK(g_frameStep == FRAME_RELEASED);
     __RunHook(&g_onShow);
+    g_frameStep = FRAME_ENDED;
+    g_lastShow = VIOARR_SHOW_OK;
     if (g_loseScreen) {
-        return VIOARR_SHOW_LOST;
+        g_lastShow = VIOARR_SHOW_LOST;
     }
-    if (g_failShows != 0) {
+    else if (g_failShows != 0) {
         g_failShows--;
-        return VIOARR_SHOW_FAILED;
+        g_lastShow = VIOARR_SHOW_FAILED;
     }
-    return VIOARR_SHOW_OK;
+    return g_lastShow;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -735,7 +842,11 @@ __TestStartAndStop(void)
     CHECK(g_draws == 1 && g_shows == 1);
     CHECK(vioarr_engine_x_minimum() == 0 && vioarr_engine_y_minimum() == 0);
     CHECK(vioarr_engine_x_maximum() == SCREEN_WIDTH && vioarr_engine_y_maximum() == SCREEN_HEIGHT);
+    CHECK(vioarr_engine_largest_picture() == LARGEST_PICTURE);
     __StopAndCheck(VIOARR_ENGINE_STOPPED);
+
+    // a request can come after the end of the engine
+    CHECK(vioarr_engine_largest_picture() == LARGEST_PICTURE);
     CHECK(g_draws == 1);
     CHECK(__CountInLog("ended after 1 frames for 1 requests") == 1);
     CHECK(__CountInLog("not shown") == 0);
@@ -832,14 +943,20 @@ __IsSurfaceFreed(void)
     return freed;
 }
 
-/**
- * The window list never frees the element of a surface that leaves it. That is a known fault of
- * vioarr_manager_unregister_surface, and no part of this test.
- */
-const char*
-__lsan_default_suppressions(void)
+static void
+__Register(vioarr_surface_t* surface)
 {
-    return "leak:vioarr_manager_register_surface\n";
+    vioarr_state_lock();
+    vioarr_manager_register_surface(surface);
+    vioarr_state_unlock();
+}
+
+static void
+__Unregister(vioarr_surface_t* surface)
+{
+    vioarr_state_lock();
+    vioarr_manager_unregister_surface(surface);
+    vioarr_state_unlock();
 }
 
 static void
@@ -847,15 +964,155 @@ __TestSurface(void)
 {
     __Start(3);
     __WaitUntilIdle();
-    vioarr_manager_register_surface(&g_surface);
+    __Register(&g_surface);
     __RequestAndWait();
-    CHECK(g_surfaceDraws == 1);
+    CHECK(g_surfaceDraws == 1 && g_surfaceEnds[VIOARR_SHOW_OK] == 1);
 
     // the draw job frees it at the start of the frame that the call asks for
-    vioarr_manager_unregister_surface(&g_surface);
+    __Unregister(&g_surface);
     CHECK(vioarr_engine_queue_cleanup(&g_surface) == 0);
     __WaitUntilIdle();
     CHECK(g_surface.Freed && g_surfaceDraws == 1);
+    __StopAndCheck(VIOARR_ENGINE_STOPPED);
+}
+
+/** The surfaces of a frame hear what became of it. */
+static void
+__TestSurfaceInFailedShow(void)
+{
+    __Start(4);
+    __WaitUntilIdle();
+    __Register(&g_surface);
+    pthread_mutex_lock(&g_lock);
+    g_failShows = 2;
+    pthread_mutex_unlock(&g_lock);
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 3 && g_surfaceEnds[VIOARR_SHOW_FAILED] == 2 && g_surfaceEnds[VIOARR_SHOW_OK] == 1);
+    __Unregister(&g_surface);
+    __StopAndCheck(VIOARR_ENGINE_STOPPED);
+}
+
+static void
+__TestSurfaceTwice(void)
+{
+    // the second call is refused, and the list still has the surface once
+    __Start(3);
+    __WaitUntilIdle();
+    __Register(&g_surface);
+    __Register(&g_surface);
+    CHECK(__CountInLog("the surface is in the list already") == 1);
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 1);
+
+    __Unregister(&g_surface);
+    __Unregister(&g_surface);
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 1);
+    __StopAndCheck(VIOARR_ENGINE_STOPPED);
+}
+
+static void
+__TestSurfaceOfAnotherLevel(void)
+{
+    // the surface knows another level than the list. It must leave the list all the same
+    __Start(3);
+    __WaitUntilIdle();
+    __Register(&g_surface);
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 1);
+
+    g_surfaceLevel = SURFACE_LEVELS - 1;
+    __Unregister(&g_surface);
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 1);
+    __StopAndCheck(VIOARR_ENGINE_STOPPED);
+}
+
+static vioarr_surface_t g_surfaceBehind;
+
+static void*
+__LeaveThread(void* argument)
+{
+    (void)argument;
+    vioarr_state_lock();
+    vioarr_manager_unregister_surface(&g_surface);
+    CHECK(vioarr_engine_queue_cleanup(&g_surface) == 0);
+    vioarr_state_unlock();
+    return NULL;
+}
+
+static void
+__LeaveFromAnotherThread(void)
+{
+    pthread_t thread;
+
+    // a request does not wait for the frame, or this would hang
+    CHECK(pthread_create(&thread, NULL, __LeaveThread, NULL) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+}
+
+static void
+__TestSurfaceLeavesDuringDraw(void)
+{
+    __Start(3);
+    __WaitUntilIdle();
+    __Register(&g_surface);
+    __Register(&g_surfaceBehind);
+
+    // The surface leaves while it is drawn. The frame goes on with it and with the one behind it, and
+    // the next frame has only that one.
+    g_onSurface = __LeaveFromAnotherThread;
+    vioarr_engine_request_redraw();
+    __WaitUntilIdle();
+    CHECK(g_shows == 3);
+    CHECK(g_surfaceDraws == 3 && g_surfaceEnds[VIOARR_SHOW_OK] == 3);
+    CHECK(g_drawOrder[0] == &g_surface && g_drawOrder[1] == &g_surfaceBehind && g_drawOrder[2] == &g_surfaceBehind);
+    CHECK(g_surface.Freed && !g_surfaceBehind.Freed);
+    __Unregister(&g_surfaceBehind);
+    __StopAndCheck(VIOARR_ENGINE_STOPPED);
+}
+
+static void
+__TestSurfaceShownAndHidden(void)
+{
+    static vioarr_surface_t third;
+
+    __Start(4);
+    __WaitUntilIdle();
+    __Register(&g_surface);
+    __Register(&g_surfaceBehind);
+    __Register(&third);
+
+    // two windows are shown for the first time. Each gets the focus and goes to the top
+    vioarr_state_lock();
+    vioarr_manager_on_visibility_change(&g_surface);
+    vioarr_manager_on_visibility_change(&third);
+    vioarr_state_unlock();
+    __RequestAndWait();
+    CHECK(g_surfaceDraws == 3 && g_focused == &third);
+    CHECK(g_drawOrder[0] == &g_surfaceBehind && g_drawOrder[1] == &g_surface && g_drawOrder[2] == &third);
+
+    // the top window is hidden, and the highest one that is visible gets the focus
+    vioarr_state_lock();
+    third.Hidden = 1;
+    vioarr_manager_on_visibility_change(&third);
+    vioarr_state_unlock();
+    __RequestAndWait();
+    CHECK(g_focused == &g_surface);
+
+    // a window goes below the others, and up again
+    vioarr_state_lock();
+    vioarr_manager_change_level(&g_surface, 0);
+    vioarr_manager_change_level(&g_surface, SURFACE_LEVELS);
+    vioarr_state_unlock();
+    CHECK(__CountInLog("there is no level 4") == 1);
+    __RequestAndWait();
+    CHECK(g_drawOrder[6] == &g_surface);
+
+    __Unregister(&g_surface);
+    CHECK(g_focused == &g_surfaceBehind);
+    __Unregister(&g_surfaceBehind);
+    __Unregister(&third);
     __StopAndCheck(VIOARR_ENGINE_STOPPED);
 }
 
@@ -1216,6 +1473,11 @@ static const struct TestCase {
     { "request-during-draw", __TestRequestDuringDraw },
     { "request-during-show", __TestRequestDuringShow },
     { "surface", __TestSurface },
+    { "surface-in-failed-show", __TestSurfaceInFailedShow },
+    { "surface-twice", __TestSurfaceTwice },
+    { "surface-of-another-level", __TestSurfaceOfAnotherLevel },
+    { "surface-leaves-during-draw", __TestSurfaceLeavesDuringDraw },
+    { "surface-shown-and-hidden", __TestSurfaceShownAndHidden },
     { "surface-during-draw", __TestSurfaceDuringDraw },
     { "surface-after-the-end", __TestSurfaceAfterTheEnd },
     { "sync", __TestSync },

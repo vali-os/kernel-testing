@@ -164,20 +164,20 @@ SchedulerObjectGetAffinity(
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     return 0;
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     return state;
 }
 
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
     g_interruptsEnabled = 1;
     return 0;

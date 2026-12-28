@@ -15,7 +15,7 @@ static _Thread_local bool g_interruptsDisabled;
 static _Thread_local struct SHMRegionCpuSession** g_abandonOnRestore;
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_interruptsDisabled;
 
@@ -24,7 +24,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     struct SHMRegionCpuSession** abandoned = g_abandonOnRestore;

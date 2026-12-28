@@ -17,7 +17,11 @@ RUNNER = TESTING / 'xstate_boot.py'
 sys.path.insert(0, str(TESTING))
 sys.dont_write_bytecode = True
 
-START = '[trace-1-84] xstate: arguments "5 signal control"'
+START = '[trace-1-84] xstate: arguments "5 signal control" registers xmm'
+START_YMM = START.replace('xmm', 'ymm')
+# The first line of the program from before AVX.
+START_OLD = START.replace(' registers xmm', '')
+SAVE = '[debug-0-0] X86ExtendedStateInitialize: saving with XSAVE, groups x87, SSE and AVX (0x7), 832 bytes'
 PASSES = ['[trace-1-84] xstate: PASS signal signals=256 repeats=0 late=0',
           '[trace-1-84] xstate: PASS control signals=256 repeats=2 late=7']
 BUSY_PASS = '[trace-1-84] xstate: PASS busy signals=2000 repeats=0 late=0'
@@ -57,6 +61,17 @@ MUTATIONS = [
     ('a late handler is allowed without the option', "['late'] if allow_late_handler else []", "['late']"),
     ('the option does not reach the program', "['late'] if allow_late_handler else []", '[]'),
     ('a program that did not start passes', "'xstate: arguments' in text", 'True'),
+    ('the registers that the program reports do not matter', "evidence['registers'] == [registers]", 'True'),
+    ('no reported registers pass', "evidence['registers'] == [registers]", "evidence['registers'] in ([registers], [])"),
+    ('two first lines pass', "evidence['registers'] == [registers]", "registers in evidence['registers']"),
+    ('a run with ymm passes where xmm is wanted', "evidence['registers'] == [registers]",
+     "evidence['registers'][-1:] >= [registers]"),
+    ('a run with another CPU needs no --registers', 'registers is None and cpu is None and not kvm', 'registers is None and not kvm'),
+    ('a run with KVM needs no --registers', 'registers is None and cpu is None and not kvm', 'registers is None and cpu is None'),
+    ('--registers is ignored', '        return DEFAULT_REGISTERS\n    return registers\n',
+     '        return DEFAULT_REGISTERS\n    return registers and DEFAULT_REGISTERS\n'),
+    ('the default CPU must report ymm', "DEFAULT_REGISTERS = 'xmm'", "DEFAULT_REGISTERS = 'ymm'"),
+    ('the line of the kernel is not reported', "'save_method': SAVE_LINE.findall(text),", "'save_method': [],"),
     ('a missing part passes', '[name for name, _ in passes] == list(parts)', 'True'),
     ('a part with too few signals passes', 'all(PARTS.get(name) == count for name, count in passes)', 'True'),
     ('a missing last line passes', 'last is not None and int(last.group(1)) == len(parts)', 'True'),
@@ -100,8 +115,8 @@ def find_failures(runner):
         if not condition:
             failures.append(message)
 
-    def failed_checks(lines, parts=PARTS, smp=4):
-        checks, _ = runner.check('\n'.join(lines) + '\n', parts, smp)
+    def failed_checks(lines, parts=PARTS, smp=4, registers='xmm'):
+        checks, _ = runner.check('\n'.join(lines) + '\n', parts, smp, registers)
         return sorted(name for name, passed in checks.items() if not passed)
 
     def without(line):
@@ -117,7 +132,7 @@ def find_failures(runner):
            'another part than the one asked for fails')
     expect(failed_checks([START, LATE, PASSES[1], LAST_FAIL]) ==
            ['every_part_passed', 'last_line_passed', 'no_failure_line'], 'a late handler fails')
-    expect(runner.check('\n'.join(GOOD), PARTS, 4)[1]['late_handlers'] == {'signal': 0, 'control': 7},
+    expect(runner.check('\n'.join(GOOD), PARTS, 4, 'xmm')[1]['late_handlers'] == {'signal': 0, 'control': 7},
            'the late handlers are reported')
     expect(runner.program_arguments(PARTS, False) == '5 signal control', 'a late handler is not allowed by default')
     expect(runner.program_arguments(PARTS, True) == '5 late signal control', 'late comes before the parts')
@@ -132,7 +147,7 @@ def find_failures(runner):
         return failed_checks([START, *lines, THREADS_PASS, LAST_COST], ['threads'], smp)
 
     def placement(lines, smp=4):
-        evidence = runner.check('\n'.join(lines), ['threads'], smp)[1]
+        evidence = runner.check('\n'.join(lines), ['threads'], smp, 'xmm')[1]
         return evidence['threads_on_core'], evidence['cores_without_thread']
 
     def moved(cores):
@@ -155,18 +170,36 @@ def find_failures(runner):
     expect(failed_threads(together, 1) == [], 'a run with one core passes')
     expect(placement(together, 1) == ({'0': 16}, []), 'the threads of a run with one core are reported')
     expect(failed_threads(THREADS[:-1]) == ['every_thread_reported'], 'a missing thread fails')
-    expect(runner.check('\n'.join(GOOD), PARTS, 4)[1]['cores_without_thread'] == [],
+    expect(runner.check('\n'.join(GOOD), PARTS, 4, 'xmm')[1]['cores_without_thread'] == [],
            'a run without the part threads reports no core')
     expect(runner.count_threads('\n'.join(THREADS)) == {'0': 4, '1': 4, '2': 4, '3': 4}, 'the threads are counted')
     expect(failed_checks([START, *COST, LAST_COST], ['cost']) == [], 'a good log of the part cost passes')
     for line in COST[:2]:
         expect(failed_checks([START, *[entry for entry in COST if entry != line], LAST_COST], ['cost']) ==
                ['cost_reported'], f'a missing number fails: {line}')
-    expect(runner.check('\n'.join(COST), ['cost'], 1)[1]['round_trip_ns']['with'] ==
+    expect(runner.check('\n'.join(COST), ['cost'], 1, 'xmm')[1]['round_trip_ns']['with'] ==
            {'min': 4000, 'median': 4200, 'max': 95000}, 'the numbers are reported')
     expect(runner.use_kvm(['qemu', '-accel', 'tcg,thread=multi', '-smp', '1']) ==
            ['qemu', '-accel', 'kvm', '-smp', '1', '-cpu', 'host'], 'KVM uses the CPU of the host')
-    expect(failed_checks(without(START)) == ['program_started'], 'a program that did not start fails')
+    expect(failed_checks(without(START)) == ['program_started', 'wanted_registers_checked'],
+           'a program that did not start fails')
+
+    good_ymm = [SAVE, START_YMM, *PASSES, LAST]
+    expect(failed_checks(good_ymm, registers='ymm') == [], 'a good log with the YMM registers passes')
+    expect(failed_checks(GOOD, registers='ymm') == ['wanted_registers_checked'],
+           'half of the registers fail where all are wanted')
+    expect(failed_checks(good_ymm) == ['wanted_registers_checked'], 'the YMM registers fail where XMM is wanted')
+    expect(failed_checks([START_OLD, *PASSES, LAST]) == ['wanted_registers_checked'],
+           'a program that does not name its registers fails')
+    expect(failed_checks([START, *good_ymm], registers='ymm') == ['wanted_registers_checked'],
+           'a program that has started twice fails')
+    expect(runner.check('\n'.join(good_ymm), PARTS, 4, 'ymm')[1]['save_method'] ==
+           ['XSAVE, groups x87, SSE and AVX (0x7), 832 bytes'], 'the line of the kernel is reported')
+    expect(runner.wanted_registers(None, None, False) == 'xmm', 'the default CPU must report xmm')
+    expect(runner.wanted_registers(None, 'Haswell', False) is None, 'another CPU needs --registers')
+    expect(runner.wanted_registers(None, None, True) is None, 'KVM needs --registers')
+    for registers in ('xmm', 'ymm'):
+        expect(runner.wanted_registers(registers, 'Haswell', False) == registers, f'--registers {registers} is used')
     for line in PASSES:
         expect(failed_checks(without(line)) == ['every_part_passed'], f'a missing line fails: {line}')
     expect(failed_checks([START, PASSES[1], PASSES[0], LAST]) == ['every_part_passed'], 'a wrong order fails')

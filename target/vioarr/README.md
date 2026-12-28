@@ -8,7 +8,7 @@ itself, so only this entry shows that the log comes back to the screen. It is pa
 of [the Vioarr design](../../../docs/vioarr-design.md).
 
 The surfaces are made with the functions that the requests of a client reach: a pool in shared
-memory, a buffer, a surface with a level and a shadow, and a commit. No client can connect yet.
+memory that a grant token names, a buffer, a surface with a level and a shadow, and a commit.
 
 The program never goes into a normal system image. Test scripts put it into an image of their own.
 It is a system service, and `vioarr.yaml` is its manifest.

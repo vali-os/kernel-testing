@@ -43,6 +43,7 @@ MASKS = {
     "serial/usb/uhci/uhci.yaml": 0x28,
     "serial/usb/xhci/xhci.yaml": 0x28,
     "serial/i2c/qcom-geni/qcom-geni-i2c.yaml": 0x28,
+    "serial/i2c/designware/designware-i2c.yaml": 0x28,
     # The BSC driver polls and takes no interrupt.
     "serial/i2c/brcmstb/brcmstb-i2c.yaml": 0x08,
     # The I2C HID driver reaches its device through the I2C controller's
@@ -77,6 +78,7 @@ TEST_MASKS = {
     "edu/edu-msi.yaml": 0x28,
     "edu-intx/edu-intx.yaml": 0x28,
     "io-map/io-map.yaml": 0x08,
+    "pci-acpi-node/pci-acpi-node.yaml": 0x08,
     "rocker/rocker-msix.yaml": 0x28,
 }
 

@@ -62,7 +62,6 @@ struct NetTestCall {
     uint64_t                      Instance;
     uint32_t                      Length;
     uint64_t                      Cookie;
-    bool                          Start;
     bool                          HasHooks;
     NetworkAdapterRegistryHooks_t Hooks;
     NetAdapterTxPacket_t          TxPacket;
@@ -331,19 +330,19 @@ NetTestRegistrySnapshot(
 }
 
 static void
-__NetTestSetRunning(
+__NetTestDiscover(
     struct NetTestCall* call)
 {
-    call->Status = NetworkAdapterRegistrySetRunning(call->Device, call->Port, call->Start);
+    NetworkAdapterRegistryDiscover(call->Device, call->Driver);
+    call->Status = OS_EOK;
 }
 
 static inline oserr_t
-NetTestRegistrySetRunning(
-    uuid_t   device,
-    uint32_t port,
-    bool     start)
+NetTestRegistryDiscover(
+    uuid_t device,
+    uuid_t driver)
 {
-    struct NetTestCall call = { .Function = __NetTestSetRunning, .Device = device, .Port = port, .Start = start };
+    struct NetTestCall call = { .Function = __NetTestDiscover, .Device = device, .Driver = driver };
 
     return NetTestCallWorker(&call);
 }
@@ -393,18 +392,20 @@ static void
 __NetTestFindVirtual(
     struct NetTestCall* call)
 {
-    call->Status = NetworkAdapterRegistryTestFindVirtual(&call->Device);
+    call->Status = NetworkAdapterRegistryTestFindVirtual(&call->Device, &call->Driver);
 }
 
 static inline oserr_t
 NetTestRegistryTestFindVirtual(
-    uuid_t* deviceOut)
+    uuid_t* deviceOut,
+    uuid_t* driverOut)
 {
     struct NetTestCall call = { .Function = __NetTestFindVirtual };
     oserr_t            status = NetTestCallWorker(&call);
 
     if (status == OS_EOK) {
         *deviceOut = call.Device;
+        *driverOut = call.Driver;
     }
     return status;
 }

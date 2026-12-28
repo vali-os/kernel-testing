@@ -31,7 +31,7 @@ IOMMU = Path("kernel/memory/dma/iommu")
 DMA = Path("kernel/memory/dma")
 TESTS = Path("testing/vtd")
 TEST_SOURCES = ("model.c", "register_model.c", "backend_test.c", "table_test.c", "context_test.c",
-                "fault_test.c")
+                "fault_test.c", "pass_through_test.c")
 BACKEND_SOURCES = ("unit.c", "queue.c", "table.c", "context.c", "fault.c")
 MUTEX = """#ifndef __VALI_MUTEX_H__
 #define __VALI_MUTEX_H__
@@ -81,27 +81,71 @@ MUTATIONS = (
      "#define VTD_INTERRUPT_RANGE_LAST   0xFEEFFFFFULL", "#define VTD_INTERRUPT_RANGE_LAST   0xFEE00FFFULL"),
     # What firmware left running.
     ("firmware translation not seen", VTD / "unit.c",
-     "        *stateOut = VTDFirmwareTranslating;", "        *stateOut = VTDFirmwareInUse;"),
+     "        report.State = VTDFirmwareTranslating;", "        report.State = VTDFirmwareInUse;"),
+    ("firmware translation not reported", VTD / "unit.c",
+     "    *reportOut = report;\n", "    report.TranslationOn = false;\n    *reportOut = report;\n"),
     ("firmware queue not seen", VTD / "unit.c",
-     "(VTD_GLOBAL_QUEUE | VTD_GLOBAL_REMAPPING)) != 0 ||", "VTD_GLOBAL_REMAPPING) != 0 ||"),
+     "    } else if (report.QueueOn || report.RemappingOn || ", "    } else if (report.RemappingOn || "),
+    ("firmware queue not reported", VTD / "unit.c",
+     "    report.QueueOn = (globalStatus & VTD_GLOBAL_QUEUE) != 0;\n", ""),
     ("firmware interrupt remapping not seen", VTD / "unit.c",
-     "(VTD_GLOBAL_QUEUE | VTD_GLOBAL_REMAPPING)) != 0 ||", "VTD_GLOBAL_QUEUE) != 0 ||"),
+     "    } else if (report.QueueOn || report.RemappingOn || ", "    } else if (report.QueueOn || "),
+    ("firmware interrupt remapping reported as the queue", VTD / "unit.c",
+     "    report.RemappingOn = (globalStatus & VTD_GLOBAL_REMAPPING) != 0;",
+     "    report.RemappingOn = (globalStatus & VTD_GLOBAL_QUEUE) != 0;"),
+    ("firmware protected memory not seen", VTD / "unit.c",
+     "report.RemappingOn || report.ProtectedMemoryOn) {", "report.RemappingOn) {"),
     ("protected memory request not seen", VTD / "unit.c",
-     "(VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0) {", "VTD_PROTECTED_MEMORY_STATUS) != 0) {"),
+     "(VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0;", "VTD_PROTECTED_MEMORY_STATUS) != 0;"),
     ("protected memory status not seen", VTD / "unit.c",
-     "(VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0) {", "VTD_PROTECTED_MEMORY_ENABLE) != 0) {"),
+     "(VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0;", "VTD_PROTECTED_MEMORY_ENABLE) != 0;"),
     ("reserved protected memory bits counted", VTD / "unit.c",
-     "(protectedMemory & (VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0) {",
-     "protectedMemory != 0) {"),
+     "(protectedMemory & (VTD_PROTECTED_MEMORY_ENABLE | VTD_PROTECTED_MEMORY_STATUS)) != 0;",
+     "protectedMemory != 0;"),
+    # What the report says about the abilities of a unit.
+    ("status register not reported", VTD / "unit.c", "    report.GlobalStatus = globalStatus;\n", ""),
+    ("capability registers swapped in the report", VTD / "unit.c",
+     "    report.Capability = __VTDRead64(registers, VTD_CAPABILITY);\n"
+     "    report.ExtendedCapability = __VTDRead64(registers, VTD_EXTENDED_CAPABILITY);\n",
+     "    report.Capability = __VTDRead64(registers, VTD_EXTENDED_CAPABILITY);\n"
+     "    report.ExtendedCapability = __VTDRead64(registers, VTD_CAPABILITY);\n"),
+    ("capabilities of all ones described", VTD / "unit.c",
+     "    if (capability == UINT64_MAX && extendedCapability == UINT64_MAX) {", "    if (false) {"),
+    ("one capability register of all ones not described", VTD / "unit.c",
+     "    if (capability == UINT64_MAX && extendedCapability == UINT64_MAX) {",
+     "    if (capability == UINT64_MAX || extendedCapability == UINT64_MAX) {"),
+    ("queue not reported", VTD / "unit.c",
+     "    report->HasQueue = (extendedCapability & VTD_ECAP_QUEUED) != 0;\n", ""),
+    ("3 level tables not reported", VTD / "unit.c",
+     "    report->Walks3Levels = (capability & VTD_CAP_TABLE_39BIT) != 0;\n", ""),
+    ("4 level tables reported as 3 levels", VTD / "unit.c",
+     "    report->Walks4Levels = (capability & VTD_CAP_TABLE_48BIT) != 0;",
+     "    report->Walks4Levels = (capability & VTD_CAP_TABLE_39BIT) != 0;"),
+    ("write buffer flushes not reported", VTD / "unit.c",
+     "    report->NeedsBufferFlush = (capability & VTD_CAP_WRITE_BUFFER) != 0;\n", ""),
+    ("pass through bit misplaced", VTD / "registers.h",
+     "#define VTD_ECAP_PASS_THROUGH      (1ULL << 6)", "#define VTD_ECAP_PASS_THROUGH      (1ULL << 7)"),
+    ("drain abilities swapped in the report", VTD / "unit.c",
+     "    report->DrainsReads = (capability & VTD_CAP_DRAIN_READ) != 0;\n"
+     "    report->DrainsWrites = (capability & VTD_CAP_DRAIN_WRITE) != 0;\n",
+     "    report->DrainsReads = (capability & VTD_CAP_DRAIN_WRITE) != 0;\n"
+     "    report->DrainsWrites = (capability & VTD_CAP_DRAIN_READ) != 0;\n"),
+    ("report writes a register", VTD / "unit.c",
+     "    *reportOut = report;\n",
+     "    *reportOut = report;\n    __VTDWrite32(registers, VTD_FAULT_STATUS, VTD_FAULT_STATUS_CLEAR);\n"),
+    ("failed read changes the report", VTD / "unit.c",
+     "    registers = X86MapDevice(description->RegisterBase, description->RegisterLength);\n",
+     "    *reportOut = report;\n"
+     "    registers = X86MapDevice(description->RegisterBase, description->RegisterLength);\n"),
     ("protected memory register misplaced", VTD / "registers.h",
      "#define VTD_PROTECTED_MEMORY       0x064U", "#define VTD_PROTECTED_MEMORY       0x068U"),
     ("idle unit reported in use", VTD / "unit.c",
-     "        *stateOut = VTDFirmwareIdle;", "        *stateOut = VTDFirmwareInUse;"),
+     "        report.State = VTDFirmwareIdle;", "        report.State = VTDFirmwareInUse;"),
     ("status of all ones used", VTD / "unit.c",
      "if (globalStatus == UINT32_MAX) {", "if (false) {"),
     ("unmapped registers read as idle", VTD / "unit.c",
      "        ERROR(\"VTDReadFirmwareState: mapping registers at %llx failed\", description->RegisterBase);\n"
-     "        return OS_EOOM;", "        *stateOut = VTDFirmwareIdle;\n        return OS_EOK;"),
+     "        return OS_EOOM;", "        *reportOut = report;\n        return OS_EOK;"),
     ("firmware state description not checked", VTD / "unit.c",
      "    status = __CheckDescription(description);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n"
      "    registers =", "    registers ="),
@@ -156,6 +200,9 @@ MUTATIONS = (
      "    status = __AllocateControlMemory(unit);\n    if (status != OS_EOK) {\n"
      "        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n"
      "            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n\n"
+     "    // Logs why it fails. VTDUnitDestroy frees the tables then.\n"
+     "    status = VTDPassThroughWriteEntries(unit);\n"
+     "    if (status != OS_EOK) {\n        return status;\n    }\n\n"
      "    // Nothing has been written to the unit yet. If the budget cannot begin,\n"
      "    // the start fails and VTDUnitDestroy frees the memory without a register\n"
      "    // write.\n"
@@ -165,7 +212,9 @@ MUTATIONS = (
      "    if (status != OS_EOK) {\n        return status;\n    }\n\n"
      "    status = __AllocateControlMemory(unit);\n    if (status != OS_EOK) {\n"
      "        if (unit->Base.Memory.State == DMAIOMMUMemoryFailed) {\n"
-     "            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n"),
+     "            DMAIOMMUUnitBaseFail(&unit->Base, status);\n        }\n        return status;\n    }\n"
+     "    status = VTDPassThroughWriteEntries(unit);\n"
+     "    if (status != OS_EOK) {\n        return status;\n    }\n"),
     # Teardown.
     ("translation left on at teardown", VTD / "unit.c",
      "        unit->CloseProgress = VTDCloseTranslationIssued;\n        __IssueCommand(unit, VTD_GLOBAL_TRANSLATION, __VTDSwitchOff);\n",
@@ -360,18 +409,18 @@ MUTATIONS = (
     ("root entry not flushed", VTD / "context.c",
      "    VTDTableFlush(unit, (const void*)root, VTD_ROOT_ENTRY_WORDS * sizeof(uint64_t));\n", ""),
     ("present bit written before word 1", VTD / "context.c",
-     "    entry[1] = VTD_CONTEXT_WIDTH(unit->TableLevels) | ((uint64_t)space->DomainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"
+     "    entry[1] = VTD_CONTEXT_WIDTH(tableLevels) | ((uint64_t)domainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"
      "    __VTDBarrier();\n"
-     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n",
-     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"
+     "    entry[0] = target | VTD_CONTEXT_PRESENT;\n",
+     "    entry[0] = target | VTD_CONTEXT_PRESENT;\n"
      "    __VTDBarrier();\n"
-     "    entry[1] = VTD_CONTEXT_WIDTH(unit->TableLevels) | ((uint64_t)space->DomainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"),
+     "    entry[1] = VTD_CONTEXT_WIDTH(tableLevels) | ((uint64_t)domainID << VTD_CONTEXT_DOMAIN_SHIFT);\n"),
     ("context entry not flushed", VTD / "context.c",
-     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"
+     "    entry[0] = target | VTD_CONTEXT_PRESENT;\n"
      "    VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
-     "    entry[0] = space->Table.Root.PhysicalAddress | VTD_CONTEXT_PRESENT;\n"),
+     "    entry[0] = target | VTD_CONTEXT_PRESENT;\n"),
     ("4 level width for every unit", VTD / "context.c",
-     "VTD_CONTEXT_WIDTH(unit->TableLevels)", "VTD_CONTEXT_WIDTH(4U)"),
+     "            space->Unit->TableLevels,\n", "            4U,\n"),
     ("width field off by one", VTD / "registers.h",
      "#define VTD_CONTEXT_WIDTH(levels)  ((uint64_t)(levels) - 2U)",
      "#define VTD_CONTEXT_WIDTH(levels)  ((uint64_t)(levels) - 1U)"),
@@ -394,13 +443,15 @@ MUTATIONS = (
     ("word 1 cleared before the present bit", VTD / "context.c",
      "entry[0] = entry[0] & ~VTD_CONTEXT_PRESENT;", "entry[1] = 0;"),
     ("cleared present bits not flushed", VTD / "context.c",
-     "        __VTDBarrier();\n        VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
-     "        __VTDBarrier();\n"),
+     "    entry[0] = entry[0] & ~VTD_CONTEXT_PRESENT;\n    __VTDBarrier();\n"
+     "    VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
+     "    entry[0] = entry[0] & ~VTD_CONTEXT_PRESENT;\n    __VTDBarrier();\n"),
     ("entries kept after disconnect", VTD / "context.c",
-     "    __ClearContextEntries(unit, connection);\n", ""),
+     "    for (uint32_t index = 0; index < connection->Count; index++) {\n"
+     "        __ClearContextEntry(unit, connection->RequesterIDs[index]);\n    }\n", ""),
     ("cleared entries not flushed", VTD / "context.c",
-     "        entry[1] = 0;\n        VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
-     "        entry[1] = 0;\n"),
+     "    entry[1] = 0;\n    VTDTableFlush(unit, (const void*)entry, VTD_CONTEXT_WORDS * sizeof(uint64_t));\n",
+     "    entry[1] = 0;\n"),
     ("disconnect waits for connect's batch", VTD / "context.c",
      "        memset(&connection->Batch, 0, sizeof(connection->Batch));\n", ""),
     # Fault records (fault.c and its register constants).
@@ -463,6 +514,110 @@ MUTATIONS = (
      "#define VTD_FAULT_RECORD_READ      (1U << 30)", "#define VTD_FAULT_RECORD_READ      (1U << 29)"),
     ("requester read from the address", VTD / "registers.h",
      "#define VTD_FAULT_RECORD_SOURCE    8U", "#define VTD_FAULT_RECORD_SOURCE    4U"),
+    # The list of functions that are passed through.
+    ("list of twice the same function accepted", VTD / "unit.c",
+     "            if (requesterIDs[previous] == requesterIDs[index]) {", "            if (false) {"),
+    ("empty list accepted", VTD / "unit.c",
+     "requesterIDs == NULL || count == 0 || count > VTD_MAX_PASS_THROUGH) {",
+     "requesterIDs == NULL || count > VTD_MAX_PASS_THROUGH) {"),
+    ("list accepted after the start", VTD / "unit.c",
+     "    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed || list->Count != 0) {",
+     "    if (list->Count != 0) {"),
+    ("second list accepted", VTD / "unit.c",
+     "    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed || list->Count != 0) {",
+     "    if (atomic_load(&unit->Base.State) != DMAIOMMUUnitBaseProbed) {"),
+    ("pass through ability not checked", VTD / "unit.c",
+     "    if ((unit->ExtendedCapability & VTD_ECAP_PASS_THROUGH) == 0) {", "    if (false) {"),
+    ("no warning for a unit without the ability", VTD / "unit.c",
+     "        __WarnFunctions(unit, \"can't pass through and refuses these functions\", requesterIDs, count);\n", ""),
+    ("unit without the ability loses a domain ID", VTD / "unit.c",
+     "    if ((unit->ExtendedCapability & VTD_ECAP_PASS_THROUGH) == 0) {",
+     "    unit->DomainIDs[0] |= 1ULL << VTD_PASS_THROUGH_DOMAIN_ID;\n"
+     "    if ((unit->ExtendedCapability & VTD_ECAP_PASS_THROUGH) == 0) {"),
+    ("domain ID of the pass through entries given to a space", VTD / "unit.c",
+     "    unit->DomainIDs[0] |= 1ULL << VTD_PASS_THROUGH_DOMAIN_ID;\n", ""),
+    ("every unit keeps a domain ID back", VTD / "unit.c",
+     "    unit->DomainIDs[0] = 1ULL;\n", "    unit->DomainIDs[0] = 3ULL;\n"),
+    # The pass through entries of the start.
+    ("no pass through entries at start", VTD / "unit.c",
+     "    status = VTDPassThroughWriteEntries(unit);\n", "    status = OS_EOK;\n"),
+    ("pass through entries written after the start", VTD / "unit.c",
+     "    status = VTDPassThroughWriteEntries(unit);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n"
+     "    // Nothing has been written to the unit yet. If the budget cannot begin,\n"
+     "    // the start fails and VTDUnitDestroy frees the memory without a register\n"
+     "    // write.\n"
+     "    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n"
+     "    if (status != OS_EOK) {\n        return status;\n    }\n\n"
+     "    status = __StartHardware(unit, &deadline);\n",
+     "    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n"
+     "    if (status != OS_EOK) {\n        return status;\n    }\n\n"
+     "    status = __StartHardware(unit, &deadline);\n"
+     "    if (status == OS_EOK) {\n        status = VTDPassThroughWriteEntries(unit);\n    }\n"),
+    ("budget begins before the pass through entries", VTD / "unit.c",
+     "    status = VTDPassThroughWriteEntries(unit);\n    if (status != OS_EOK) {\n        return status;\n    }\n\n"
+     "    // Nothing has been written to the unit yet. If the budget cannot begin,\n"
+     "    // the start fails and VTDUnitDestroy frees the memory without a register\n"
+     "    // write.\n"
+     "    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n",
+     "    status = DMAIOMMUDeadlineBegin(DMA_IOMMU_WAIT_MAX_NS, &deadline);\n"
+     "    if (status != OS_EOK) {\n        return status;\n    }\n"
+     "    status = VTDPassThroughWriteEntries(unit);\n"),
+    ("no warning about functions that are passed through", VTD / "unit.c",
+     "    if (unit->PassThrough.Count != 0) {\n", "    if (false) {\n"),
+    ("warning of the start without a list", VTD / "unit.c",
+     "    if (unit->PassThrough.Count != 0) {\n", "    if (true) {\n"),
+    ("warning names only the first function", VTD / "unit.c",
+     "            unit->PassThrough.Count\n", "            1\n"),
+    ("only the first function passed through", VTD / "context.c",
+     "    for (uint32_t index = 0; index < list->Count; index++) {",
+     "    for (uint32_t index = 0; index < list->Count && index < 1; index++) {"),
+    ("pass through type misplaced", VTD / "registers.h",
+     "#define VTD_CONTEXT_PASS_THROUGH   (2ULL << 2)", "#define VTD_CONTEXT_PASS_THROUGH   (1ULL << 2)"),
+    ("pass through entry with the depth of the domains", VTD / "context.c",
+     "            __MostTableLevels(unit),\n", "            unit->TableLevels,\n"),
+    ("5 level tables not seen", VTD / "registers.h",
+     "#define VTD_CAP_TABLE_57BIT        (0x8ULL << 8)", "#define VTD_CAP_TABLE_57BIT        (0x10ULL << 8)"),
+    ("4 level width for every pass through entry", VTD / "context.c",
+     "(unit->Capability & VTD_CAP_TABLE_48BIT) != 0 ? 4 : 3;", "4;"),
+    ("pass through entries with another domain ID", VTD / "private.h",
+     "#define VTD_PASS_THROUGH_DOMAIN_ID 1U", "#define VTD_PASS_THROUGH_DOMAIN_ID 2U"),
+    # The connect of a function that is passed through.
+    ("new entry written over the pass through entry", VTD / "context.c",
+     "    __BlockPassThrough(space->Unit, connection);\n", ""),
+    ("present bit of the pass through entry not cleared", VTD / "context.c",
+     "        __ClearPresentBit(unit, connection->RequesterIDs[index]);\n        *state", "        *state"),
+    ("pass through entry cleared at once", VTD / "context.c",
+     "        __ClearPresentBit(unit, connection->RequesterIDs[index]);\n        *state",
+     "        __ClearContextEntry(unit, connection->RequesterIDs[index]);\n        *state"),
+    ("old entry dropped with domain ID 0", VTD / "context.c",
+     "            VTD_PASS_THROUGH_DOMAIN_ID,\n            VTD_PASS_THROUGH_DOMAIN_ID,\n            deadline",
+     "            0,\n            VTD_PASS_THROUGH_DOMAIN_ID,\n            deadline"),
+    ("translations of the old entry not dropped", VTD / "context.c",
+     "            VTD_PASS_THROUGH_DOMAIN_ID,\n            VTD_PASS_THROUGH_DOMAIN_ID,\n            deadline",
+     "            VTD_PASS_THROUGH_DOMAIN_ID,\n            connection->Space->DomainID,\n            deadline"),
+    ("connect goes on without the unit's answer", VTD / "context.c",
+     "        status = __RemovePassThrough(space->Unit, connection, &deadline);\n        if (status != OS_EOK) {\n",
+     "        status = __RemovePassThrough(space->Unit, connection, &deadline);\n        if (false) {\n"),
+    ("rest of the pass through entry kept", VTD / "context.c",
+     "        __ClearContextEntry(unit, requesterID);\n", ""),
+    ("function passed through again after its connect", VTD / "context.c",
+     "        *state = VTDPassThroughEnded;\n", "        *state = VTDPassThroughPresent;\n"),
+    ("functions behind one that is not passed through skipped", VTD / "context.c",
+     "        if (state == NULL || *state != VTDPassThroughClearing) {\n            continue;",
+     "        if (state == NULL || *state != VTDPassThroughClearing) {\n            break;"),
+    ("only the first function of a connection blocked", VTD / "context.c",
+     "        if (state == NULL || *state != VTDPassThroughPresent) {\n            continue;",
+     "        if (state == NULL || *state != VTDPassThroughPresent) {\n            break;"),
+    ("disconnect submits the batch of connect again", VTD / "context.c",
+     "    if (connection->Batch.State != VTDBatchSubmitted) {", "    if (true) {"),
+    ("disconnect does not finish the removal", VTD / "context.c",
+     "        status = __RemovePassThrough(unit, connection, &deadline);\n", "        status = OS_EOK;\n"),
+    ("phase of the removal kept after it", VTD / "context.c",
+     "        connection->Phase = VTDConnectionPrepared;\n", ""),
+    ("no line about the end of the pass through", VTD / "context.c",
+     "        DEBUG(\"__RemovePassThrough: VT-d unit at %llx no longer passes %02x:%02x.%x through\",\n"
+     "              unit->Description.RegisterBase, __RequesterBus(requesterID),\n"
+     "              __RequesterFunction(requesterID) >> 3, __RequesterFunction(requesterID) & 0x7U);\n", ""),
     # Unit teardown.
     ("context tables not freed with the unit", VTD / "unit.c",
      "        status = __FreePage(unit, &unit->ContextTables[bus].Block);\n"
@@ -471,7 +626,8 @@ MUTATIONS = (
 
 
 def prepare(output, mutation):
-    paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / X86_IOMMU / "include/x86/iommu/mmio.h"]
+    paths = list((ROOT / VTD).glob("*.[ch]")) + [ROOT / "kernel/arch/x86/cpu/include/x86/mmio.h",
+                                                  ROOT / VTD / "include/x86/vtd.h"]
     paths += [ROOT / TESTS / name for name in TEST_SOURCES + ("model.h",)]
     paths += [ROOT / IOMMU / "backend" / name for name in ("memory.c", "deadline.c",
                                                            "mapping.c", "page-table.c",
@@ -500,7 +656,12 @@ def build(output):
              # A mutation can leave a local variable or a helper unused.
              "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
-    flags += ["-I" + str(output / X86_IOMMU / "include")]
+    flags += ["-I" + str(output / "kernel/arch/x86/cpu/include"),
+              "-I" + str(output / "kernel/arch/x86/memory/include"),
+              "-I" + str(output / VTD / "include"),
+              "-I" + str(ROOT / "kernel/arch/x86/cpu/include"),
+              "-I" + str(ROOT / "kernel/arch/x86/memory/include"),
+              "-I" + str(ROOT / VTD / "include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
@@ -538,15 +699,17 @@ def compile_target(output):
              "--target=amd64-uml-vali", "-std=gnu11", "-fms-extensions", "-ffreestanding",
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
-    for directory in ("kernel/include", "kernel/arch/x86/iommu/include", "boot/include",
+    for directory in ("kernel/include", "kernel/arch/x86/cpu/include",
+                      "kernel/arch/x86/memory/include", "kernel/arch/x86/iommu/vtd/include",
+                      "boot/include",
                       "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
     for name in BACKEND_SOURCES:
         subprocess.run(flags + ["-c", str(ROOT / VTD / name), "-o", str(output / (name + ".obj"))],
                        check=True)
-    headers = [ROOT / VTD / (name + ".h") for name in ("vtd", "private", "registers")]
-    headers += [ROOT / X86_IOMMU / "include/x86/iommu/mmio.h"]
+    headers = [ROOT / VTD / "include/x86/vtd.h", ROOT / VTD / "private.h", ROOT / VTD / "registers.h",
+               ROOT / "kernel/arch/x86/cpu/include/x86/mmio.h"]
     for header in headers:
         source = output / "header.c"
         source.write_text('#include "' + str(header) + '"\n')
@@ -565,6 +728,7 @@ def main():
             for index, mutation in enumerate(MUTATIONS):
                 host_run(Path(temporary) / f"mutation-{index}", mutation)
                 print(f"Rejected mutation: {mutation[0]}", flush=True)
+            print(f"VT-d: {len(MUTATIONS)} mutations rejected", flush=True)
 
 
 if __name__ == "__main__":

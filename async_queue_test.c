@@ -92,8 +92,8 @@ kfree(
     free(memory);
 }
 
-irqstate_t InterruptDisable(void) { return 0; }
-irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
+irqstate_t ArchIrqStateDisable(void) { return 0; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { return state; }
 void SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void SpinlockAcquireIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 1) == 0); }
 void SpinlockReleaseIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 0) == 1); }

@@ -73,19 +73,19 @@ static void __TestExtendedFixedLines(void)
         identity.FirmwareController = accepted[i] < 4096 ? 82 : 81;
         identity.Line = accepted[i];
         id = 0xdead;
-        CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == identity.FirmwareController);
+        CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == identity.FirmwareController);
     }
     for (size_t i = 0; i < SIZEOF_ARRAY(refused); i++) {
         identity.FirmwareController = 81;
         identity.Line = refused[i];
         id = 0xdead;
-        CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+        CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
     }
 
     // The line is valid, but controller 77 does not own it.
     identity.FirmwareController = 77;
     identity.Line = 4101;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_ENOTSUPPORTED);
     request.ControllerID = 77;
     CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
 
@@ -117,18 +117,21 @@ static void __TestX86GsivLines(void)
         .ControllerID = 80
     };
     InterruptGroupResult_t result;
+    InterruptGroupResult_t second;
+    unsigned int           calls;
     uuid_t                 id = 0xdead;
 
     g_fixedLineRule = TestFixedLineX86;
     // GSI 20 of controller 79, active low as PCI devices are.
     identity.AcpiConform = fixed | INTERRUPT_ACPICONFORM_POLARITY | INTERRUPT_ACPICONFORM_TRIGGERMODE;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 79);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 79);
+    CHECK(g_resolvedConform == identity.AcpiConform);
     // A number past the physical vectors: controller 80 owns 1020, but no
     // x86 line can be that number, neither resolved nor reserved.
     id = 0xdead;
     identity.Line = 1020;
     identity.AcpiConform = fixed;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
     CHECK(ScInterruptAllocate(&request, &result) == OS_EINVALPARAMS);
 
     // IRQ 0 resolves to the controller of GSI 2, but its reservation names
@@ -137,13 +140,40 @@ static void __TestX86GsivLines(void)
     CHECK(__CreateLineController(84, 2, 2) == OS_EOK);
     g_registryAllocations += 2;
     identity.Line = 0;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 84);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 84);
+    // The caller gets the flags of the hook, not the ones of its descriptor.
+    identity.AcpiConform = fixed | INTERRUPT_ACPICONFORM_SHAREABLE | INTERRUPT_ACPICONFORM_TRIGGERMODE;
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 84);
+    CHECK(g_resolvedConform == (fixed | INTERRUPT_ACPICONFORM_SHAREABLE));
+    identity.AcpiConform = fixed;
     request.Line.Line = 0;
     request.ControllerID = 84;
     CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
     // An ISA IRQ without an override keeps its number on both sides.
     identity.Line = 1;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 83);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 83);
+
+    // The flag of a legacy descriptor reaches the hook, which decides about it.
+    id = 0xdead;
+    calls = g_gsivHookCalls;
+    identity.AcpiConform = fixed | INTERRUPT_ACPICONFORM_ISA_IRQ;
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 83);
+    CHECK(g_gsivHookCalls == calls + 1);
+    CHECK(g_resolvedConform == identity.AcpiConform);
+    identity.AcpiConform |= INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY;
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 83);
+    CHECK(g_resolvedConform == (fixed | INTERRUPT_ACPICONFORM_ISA_IRQ));
+
+    // One device can name a line with a legacy descriptor and another with an
+    // Interrupt() descriptor. Both reservations share the line.
+    request.Line.Line = 1;
+    request.Line.AcpiConform = fixed | INTERRUPT_ACPICONFORM_SHAREABLE | INTERRUPT_ACPICONFORM_ISA_IRQ;
+    request.ControllerID = 83;
+    CHECK(ScInterruptAllocate(&request, &result) == OS_EOK);
+    request.Line.AcpiConform = fixed | INTERRUPT_ACPICONFORM_SHAREABLE;
+    CHECK(ScInterruptAllocate(&request, &second) == OS_EOK);
+    CHECK(ScInterruptRelease(second.Handle) == OS_EOK);
+    CHECK(ScInterruptRelease(result.Handle) == OS_EOK);
     g_fixedLineRule = TestFixedLineRefused;
 }
 
@@ -179,10 +209,11 @@ static void __TestGsivLines(void)
         // The flags: FIXED and PRESENT are needed, unknown bits refused.
         { 65, INTERRUPT_ACPICONFORM_PRESENT, OS_EINVALPARAMS, 0 },
         { 65, INTERRUPT_ACPICONFORM_FIXED, OS_EINVALPARAMS, 0 },
-        { 65, fixed | 0x20, OS_EINVALPARAMS, 0 },
+        { 65, fixed | 0x40, OS_EINVALPARAMS, 0 },
     };
     InterruptLineSourceIdentity_t identity;
     unsigned int                  calls;
+    unsigned int                  conform = __TEST_NO_CONFORM;
     uuid_t                        id;
 
     CHECK(sizeof(InterruptLineSourceIdentity_t) == 16);
@@ -193,11 +224,13 @@ static void __TestGsivLines(void)
             .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = cases[i].Flags, .Line = cases[i].Gsiv
         };
         id = 0xdead;
-        if (DeviceInterruptLineSourceResolve(&identity, &id) != cases[i].Status) {
+        if (__ResolveLineSource(&identity, &id) != cases[i].Status) {
             printf("GSIV case %zu (GSIV %u, flags 0x%x) answered another status\n", i, cases[i].Gsiv, cases[i].Flags);
             CHECK(0);
         }
         CHECK(id == (cases[i].Status == OS_EOK ? cases[i].Controller : 0xdead));
+        // The GIC rule gives the flags back as they are.
+        CHECK(cases[i].Status != OS_EOK || g_resolvedConform == cases[i].Flags);
     }
 
     // The flags are checked before the hook is asked.
@@ -205,24 +238,32 @@ static void __TestGsivLines(void)
     identity = (InterruptLineSourceIdentity_t) {
         .Version = 2, .Kind = InterruptLineSourceGsiv, .AcpiConform = fixed | 0x100, .Line = 65
     };
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS && g_gsivHookCalls == calls);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS && g_gsivHookCalls == calls);
 
     // The Device Tree kind keeps its meaning in version 2. Version 1 must keep
     // Kind zero, and unknown versions and kinds are refused.
     identity = (InterruptLineSourceIdentity_t) {
         .Version = 2, .Kind = InterruptLineSourceDeviceTree, .FirmwareController = 77, .Line = 65
     };
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 77);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 77);
+    // The kernel function must write the flags for both kinds. The system call gives it
+    // a variable without a value, which can hold the right one by chance.
+    CHECK(InterruptLineSourceResolve(&identity, &id, &conform) == OS_EOK && conform == 0);
+    conform = __TEST_NO_CONFORM;
+    identity.Kind = InterruptLineSourceGsiv;
+    identity.AcpiConform = fixed;
+    CHECK(InterruptLineSourceResolve(&identity, &id, &conform) == OS_EOK && conform == fixed);
+    conform = __TEST_NO_CONFORM;
     calls = g_gsivHookCalls;
     identity.Version = 1;
     identity.Kind = InterruptLineSourceGsiv;
     identity.AcpiConform = fixed;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     identity.Version = 3;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     identity.Version = 2;
     identity.Kind = 2;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     CHECK(g_gsivHookCalls == calls);
 
     // An architecture without fixed device lines refuses them, also when
@@ -234,10 +275,14 @@ static void __TestGsivLines(void)
     };
     id = 0xdead;
     calls = g_gsivHookCalls;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
     CHECK(g_gsivHookCalls == calls + 1);
+    // The hook accepted the line here, and the refusal came after it. The system call
+    // would hide a change, so the kernel function is asked directly.
+    CHECK(InterruptLineSourceResolve(&identity, &id, &conform) == OS_ENOTSUPPORTED);
+    CHECK(id == 0xdead && conform == __TEST_NO_CONFORM);
     identity.Line = 20;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
 
     __TestX86GsivLines();
     g_extendedSlots = 1024;
@@ -287,20 +332,21 @@ static void __TestNativeInterrupts(void)
     // The new resolver keeps the same copied-input, privilege and read-only
     // output guarantees as message resolution. Version 1 keeps Kind zero.
     g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EPERMISSIONS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EPERMISSIONS);
     g_callerCapabilities = CAPABILITY_ALL;
     g_failCopy = 1;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     g_failCopy = 0;
     identity.Kind = 65;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     identity.Kind = 0;
-    CHECK(DeviceInterruptLineSourceResolve(NULL, &id) == OS_EINVALPARAMS);
-    CHECK(DeviceInterruptLineSourceResolve(&identity, NULL) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(NULL, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, NULL) == OS_EINVALPARAMS);
+    CHECK(DeviceInterruptLineSourceResolve(&identity, &id, NULL) == OS_EINVALPARAMS);
     CHECK(id == 0xdead);
     // An architecture without fixed device lines refuses them.
     g_fixedLineRule = TestFixedLineRefused;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_ENOTSUPPORTED && id == 0xdead);
     // Bypassing firmware resolution must not turn a fixed source into a line
     // there either.
     request.ControllerID = 77;
@@ -310,12 +356,21 @@ static void __TestNativeInterrupts(void)
     g_fixedLineRule = TestFixedLineGic;
     request.ControllerID = 78;
     g_failCopyOut = 1;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
     CHECK(id == 0xdead);
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_EOK && id == 77);
+    // One of the two output pointers is bad. Neither answer may be written then, and
+    // __ResolveLineSource checks that for the flags.
+    g_failCopyAddress = &g_resolvedConform;
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+    g_failCopyAddress = &id;
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EINVALPARAMS && id == 0xdead);
+    g_failCopyAddress = NULL;
+    // The same for the kernel function, which gets no missing pointer from the system call.
+    CHECK(InterruptLineSourceResolve(&identity, &id, NULL) == OS_EINVALPARAMS && id == 0xdead);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_EOK && id == 77);
     identity.Line = 72;
-    CHECK(DeviceInterruptLineSourceResolve(&identity, &id) == OS_ENOTSUPPORTED);
+    CHECK(__ResolveLineSource(&identity, &id) == OS_ENOTSUPPORTED);
     CHECK(ScInterruptAllocate(&request, &result) == OS_ENOTSUPPORTED);
     request.ControllerID = 77;
     request.Line.AcpiConform = 0;

@@ -2,7 +2,7 @@
 kernel code in kernel/api/power.c, the generic AArch64 PSCI hook in
 kernel/arch/aarch64/common/power-psci.c with the PSCI call it shares
 (psci-power.h), the Raspberry Pi hook in kernel/arch/aarch64/rpi/power.c and
-the x86 hook in kernel/arch/x86/components/power.c. The Raspberry Pi build
+the x86 hook in kernel/arch/x86/power/power.c. The Raspberry Pi build
 links the real device tree code and reads the bundled Raspberry Pi trees and
 small trees that this runner builds.
 
@@ -25,7 +25,7 @@ POWER_SOURCE = ROOT / 'kernel/api/power.c'
 PSCI_SOURCE = Path(arm64_modules.source('board-generic', 'power.c', absolute=True))
 PSCI_HEADER = Path(arm64_modules.source('psci', 'psci.h', absolute=True))
 RPI_SOURCE = Path(arm64_modules.source('board-rpi', 'power.c', absolute=True))
-X86_SOURCE = ROOT / 'kernel/arch/x86/components/power.c'
+X86_SOURCE = ROOT / 'kernel/arch/x86/power/power.c'
 
 # The builds: a name, the define that selects the hook, more defines, the
 # hook's source, the test file that builds it as its own translation unit,
@@ -95,7 +95,7 @@ MUTATIONS = (
      '    if (!Arm64PsciAvailable()) {\n        ERROR', '    if (0) {\n        ERROR',
      'PSCI is called without a call method'),
     (PSCI_HEADER, 'HOOK_SOURCE',
-     '    InterruptDisable();\n    status = Arm64PsciCall', '    status = Arm64PsciCall',
+     '    ArchIrqStateDisable();\n    status = Arm64PsciCall', '    status = Arm64PsciCall',
      'PSCI is called with interrupts enabled'),
     (RPI_SOURCE, 'HOOK_SOURCE',
      '#define __PM_PASSWORD              0x5a000000U', '#define __PM_PASSWORD              0x5a000001U',
@@ -116,7 +116,7 @@ MUTATIONS = (
      '#define __PM_WDOG_RESET_TICKS      10U', '#define __PM_WDOG_RESET_TICKS      0xfffffU',
      'the watchdog runs for its longest time'),
     (RPI_SOURCE, 'HOOK_SOURCE',
-     '    InterruptDisable();\n    __PmWrite', '    __PmWrite',
+     '    ArchIrqStateDisable();\n    __PmWrite', '    __PmWrite',
      'the watchdog is set with interrupts enabled'),
     (RPI_SOURCE, 'HOOK_SOURCE',
      '    if (length < __PM_LENGTH) {', '    if (0) {',
@@ -192,12 +192,12 @@ MUTATIONS = (
      '    oserr = AcpiSleepValuesGet(ACPI_STATE_S5, &sleepTypeA, &sleepTypeB);\n    if (0) {',
      'S5 is entered without the S5 values'),
     (X86_SOURCE, 'HOOK_SOURCE',
-     '    InterruptDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     '    ArchIrqStateDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
      '    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
      'the sleep registers are written with interrupts enabled'),
     (X86_SOURCE, 'HOOK_SOURCE',
-     '    InterruptDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
-     '    InterruptDisable();\n    { extern void __wbinvd(void); __wbinvd(); }\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     '    ArchIrqStateDisable();\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
+     '    ArchIrqStateDisable();\n    { extern void __wbinvd(void); __wbinvd(); }\n    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);',
      'the caches are written back at S5, which ACPICA does not do'),
     (X86_SOURCE, 'HOOK_SOURCE',
      '    oserr = AcpiSleepStateEnter(ACPI_STATE_S5);\n    if (oserr != OS_EOK) {',

@@ -228,7 +228,8 @@ static uint64_t EarliestDeadline(uint64_t now)
     return earliest;
 }
 
-// Gives the session of an entry an identity and a link, and makes it RUNNING.
+// Gives the session of an entry an identity and a link, and makes it RUNNING. It has no
+// pools and never polls its driver.
 static void OpenSession(struct AdapterEntry* entry, uint64_t now)
 {
     struct ctt_netadapter_link link = { .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP,
@@ -236,6 +237,7 @@ static void OpenSession(struct AdapterEntry* entry, uint64_t now)
 
     entry->Adapter->Session = (struct ctt_netadapter_session){ 1, 1 };
     entry->Adapter->Info.port_count = 1;
+    entry->Adapter->Drain.NextIdlePoll = NET_ADAPTER_DEADLINE_NONE;
     assert(NetAdapterLinkChanged(entry->Adapter, entry->Driver, &entry->Adapter->Session, &link) == OS_EOK);
     NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
     RunPass(entry, now);
@@ -256,8 +258,7 @@ static void AnswerClose(struct AdapterEntry* entry, uint64_t now)
 // The driver reports a fault (see __OnFault in client.c) and then closes.
 static void FaultSession(struct AdapterEntry* entry, uint64_t now)
 {
-    entry->Adapter->LastError = OS_EDEVFAULT;
-    NetAdapterClose(entry->Adapter);
+    NetAdapterReportFault(entry->Adapter, &(struct ctt_netadapter_fault){ .status = OS_EDEVFAULT }, "");
     RunPass(entry, now);
     assert(entry->State == ADAPTER_ENTRY_ATTACHED);
     AnswerClose(entry, now);
@@ -328,7 +329,7 @@ static void TestReattachDelays(void)
 
     // A break in the RUNNING state starts the 60 seconds again.
     OpenSession(entry, now);
-    NetAdapterSetState(entry->Adapter, NET_ADAPTER_STOPPED);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_PRIME);
     RunPass(entry, now + 30000);
     NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
     RunPass(entry, now + 40000);
@@ -404,15 +405,32 @@ static void RemovalState(void* context, uuid_t device, uint32_t port, uint64_t i
 
 // What a driver with one port answers to GET_INFO.
 static const struct ctt_netadapter_info g_driverInfo = {
-    .port_count = 1, .min_version = 3, .max_version = 3, .framing = CTT_NETADAPTER_FRAMING_ETHERNET,
-    .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL, .min_mtu = 576, .max_mtu = 1500, .current_mtu = 1500,
-    .max_frame_size = 1514, .buffer_alignment = 64, .max_pools = 2, .max_pool_bytes = 1 << 20,
-    .max_registered_bytes = 1 << 21, .max_slots_per_pool = 16, .max_queue_pairs = 1, .max_segments = 1,
-    .max_batch_size = 2, .max_pending_batches = 4, .max_outstanding_tx = 8, .max_outstanding_rx = 8,
+    .port_count = 1, .medium = CTT_NETADAPTER_MEDIUM_VIRTUAL, .min_mtu = 576, .max_mtu = 1500, .current_mtu = 1500,
+    .max_frame_size = 1514, .buffer_alignment = 64, .max_pool_bytes = 1 << 20,
+    .max_slots_per_pool = 16, .max_batch_size = 2, .max_pending_batches = 4,
     .max_unacked_completions = 16, .min_rx_slots = 2 };
 
-// Lets a driver answer the requests of a session until its pools are
-// registered, and makes it RUNNING. The driver then holds RX buffers.
+// Returns the next request of a session. The poll behind OPEN is answered here, by a
+// driver without news.
+static const NetAdapterRequest_t* NextRequestAfterPoll(struct AdapterEntry* entry, uint64_t now)
+{
+    const NetAdapterRequest_t* request;
+
+    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    if (request->Operation == SERVICE_CTT_NETADAPTER_DRAIN_ID) {
+        NetAdapterEvent_t end = { .Operation = SERVICE_CTT_NETADAPTER_EVENT_DRAIN_END_ID,
+                                  .Session = entry->Adapter->Session, .Id = request->Value,
+                                  .After = request->After, .Through = request->After,
+                                  .Highest = request->After, .Link = entry->Adapter->Link };
+
+        assert(NetAdapterEvent(entry->Adapter, entry->Driver, &end, now) == OS_EOK);
+        assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    }
+    return request;
+}
+
+// Lets a driver answer the requests of a session until it is open, and makes it
+// RUNNING. The driver then holds RX buffers.
 static void OpenSessionWithPools(struct AdapterEntry* entry, uint64_t now)
 {
     const NetAdapterRequest_t* request;
@@ -420,14 +438,13 @@ static void OpenSessionWithPools(struct AdapterEntry* entry, uint64_t now)
     while (entry->Adapter->State != NET_ADAPTER_PRIME) {
         NetAdapterReply_t reply = { .Status = OS_EOK };
 
-        assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+        request = NextRequestAfterPoll(entry, now);
         reply.Info = g_driverInfo;
         reply.Session = (struct ctt_netadapter_session){ 1, 1 };
         reply.Link = (struct ctt_netadapter_link){ .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP };
-        reply.PoolId = request->Pool.direction == CTT_NETADAPTER_DIRECTION_TX ? 100 : 101;
         assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, request->Serial, &reply, now) == OS_EOK);
     }
-    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+    request = NextRequestAfterPoll(entry, now);
     assert(request->Operation == SERVICE_CTT_NETADAPTER_POST_RX_BATCH_ID);
     NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
     RunPass(entry, now);
@@ -558,9 +575,8 @@ static void TestLostPortStillAsksItsDriver(void)
 // Lets the driver answer the next request, which has to be operation.
 static void AnswerRequest(struct AdapterEntry* entry, uint8_t operation, const NetAdapterReply_t* reply, uint64_t now)
 {
-    const NetAdapterRequest_t* request;
+    const NetAdapterRequest_t* request = NextRequestAfterPoll(entry, now);
 
-    assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
     assert(request->Operation == operation);
     assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, request->Serial, reply, now) == reply->Status);
 }
@@ -664,19 +680,22 @@ static void TestOtherFailuresKeepThePort(void)
     CheckReattach(entry, 830, now, 2000);
     now += 2000;
 
-    // The same answer to OPEN also leaves the session without shared memory,
-    // but the driver knew the device a moment before.
+    // The same answer to OPEN also ends the use of the shared memory, but the
+    // driver knew the device a moment before.
     AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &info, now);
     AnswerRequest(entry, SERVICE_CTT_NETADAPTER_OPEN_ID, &noDevice, now);
     assert(entry->Adapter->State == NET_ADAPTER_FAILED && entry->Adapter->LastError == OS_ENOENT);
     RunPass(entry, now);
+    assert(!g_netShm.Live);
     CheckReattach(entry, 830, now, 4000);
     now += 4000;
 
     // An open session is closed first.
     AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &info, now);
     AnswerRequest(entry, SERVICE_CTT_NETADAPTER_OPEN_ID, &opened, now);
-    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_REGISTER_POOL_ID, &noDevice, now);
+    NetAdapterRefreshCounters(entry->Adapter);
+    NetAdapterSetState(entry->Adapter, NET_ADAPTER_RUNNING);
+    AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_COUNTERS_ID, &noDevice, now);
     RunPass(entry, now);
     assert(entry->State == ADAPTER_ENTRY_ATTACHED && g_netShm.Live == 2);
     AnswerClose(entry, now);
@@ -684,6 +703,42 @@ static void TestOtherFailuresKeepThePort(void)
     CheckReattach(entry, 830, now, 8000);
     assert(g_removals == 0);
     RemovePort(entry, now + 8000);
+}
+
+// The device goes while its driver has not answered OPEN. The driver may have mapped the
+// pools, but its DMA has ended, so the removal frees them. That also holds once OPEN has
+// run out of attempts. The late answer finds no session.
+static void TestRemovalDuringOpen(void)
+{
+    const NetAdapterReply_t    info = { .Status = OS_EOK, .Info = g_driverInfo };
+    const NetAdapterReply_t    opened = {
+        .Status = OS_EOK, .Session = { 1, 1 }, .Link = { .sequence = 1, .status = CTT_NETADAPTER_LINK_STATUS_UP } };
+    const NetAdapterRequest_t* request;
+
+    for (unsigned quarantined = 0; quarantined < 2; ++quarantined) {
+        struct AdapterEntry* entry = AttachPort(85, 850, 1000);
+        uint64_t             now = 1000;
+        uint64_t             serial;
+
+        g_removals = 0;
+        AnswerRequest(entry, SERVICE_CTT_NETADAPTER_GET_INFO_ID, &info, now);
+        assert(NetAdapterNextRequest(entry->Adapter, now, &request) == OS_EOK);
+        assert(request->Operation == SERVICE_CTT_NETADAPTER_OPEN_ID && g_netShm.Live == 2);
+        serial = request->Serial;
+        while (quarantined && entry->Adapter->State != NET_ADAPTER_QUARANTINED) {
+            now += NET_ADAPTER_RETRY_MILLISECONDS_DEFAULT;
+            (void)NetAdapterNextRequest(entry->Adapter, now, &request);
+        }
+        RunPass(entry, now);
+        assert(entry->State == ADAPTER_ENTRY_ATTACHED && g_netShm.Live == 2);
+
+        NetworkAdapterRegistryRemove(85);
+        assert(g_removals == 1 && entry->Adapter->State == NET_ADAPTER_CLOSED);
+        assert(NetAdapterHandleRequest(entry->Adapter, entry->Driver, serial, &opened, now) == OS_ENOENT);
+        assert(entry->Adapter->State == NET_ADAPTER_CLOSED);
+        RunPass(entry, now);
+        assert(entry->State == ADAPTER_ENTRY_FREE && !g_netShm.Live);
+    }
 }
 
 // Port 0 adds every port that its driver lists. A listed port that the driver
@@ -1033,12 +1088,12 @@ static void TestForgottenMarkIsFound(void)
     entry->Adapter->Control.Pending = false;
     OpenSession(entry, 1000);
     CheckPass(1500, 0, 0);
-    entry->Adapter->State = NET_ADAPTER_STOPPED;
+    entry->Adapter->State = NET_ADAPTER_PRIME;
     assert(NetworkAdapterRegistryNextDeadline() == 2 * SECOND);
     CheckPass(1999, 0, 0);
     assert(entry->LastState == NET_ADAPTER_RUNNING);
     CheckPass(2000, 1, 1);
-    assert(entry->LastState == NET_ADAPTER_STOPPED);
+    assert(entry->LastState == NET_ADAPTER_PRIME);
     // The second starts again with every visit.
     NetworkAdapterRegistryMarkPort(entry);
     CheckPass(2600, 1, 1);
@@ -1285,7 +1340,6 @@ static void TestCallsMarkThePort(void)
     CHECK_MARK(NetworkAdapterRegistryTxCancel(63, 0, entry->InstanceId, &tx));
     CHECK_MARK(NetworkAdapterRegistryRxRelease(63, 0, entry->InstanceId, &rx));
     CHECK_MARK(NetworkAdapterRegistrySnapshot(63, 0, &snapshot));
-    CHECK_MARK(NetworkAdapterRegistrySetRunning(63, 0, false));
     CHECK_MARK(NetworkAdapterRegistryClose(63, 0));
     CHECK_MARK(NetworkAdapterRegistryRemove(63));
     #undef CHECK_MARK
@@ -1311,7 +1365,6 @@ int main(void)
     memset(&snapshot, 0xff, sizeof(snapshot));
     assert(NetworkAdapterRegistrySnapshot(10, 0, &snapshot) == OS_EOK);
     assert(snapshot.State == NET_ADAPTER_INFO && snapshot.Info.port_count == 0);
-    assert(NetworkAdapterRegistrySetRunning(10, 0, true) == OS_EBUSY);
 
     failAllocation = true;
     __AttachPendingPort(entry, 0);
@@ -1465,7 +1518,6 @@ int main(void)
     assert(__FindEntry(32, 0) && !NetworkAdapterRegistryFindPort(32, 0));
     assert(entry->State == ADAPTER_ENTRY_CLOSED && entry->InstanceId == firstInstance);
     assert(NetworkAdapterRegistrySnapshot(32, 0, &snapshot) == OS_ENOENT);
-    assert(NetworkAdapterRegistrySetRunning(32, 0, true) == OS_ENOENT);
     {
         NetAdapterTxPacket_t tx;
 
@@ -1560,6 +1612,7 @@ int main(void)
     TestLostPortStillAsksItsDriver();
     TestDriverWithoutTheDevice();
     TestOtherFailuresKeepThePort();
+    TestRemovalDuringOpen();
     TestListedPortWithoutTheDevice();
     TestReplacementWins();
     TestNewSessionForgetsFailedSends();

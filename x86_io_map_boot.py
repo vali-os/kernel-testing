@@ -13,7 +13,7 @@ acquires the rtl8139's I/O ports on its own thread, and lets the spinning
 threads read the six MAC ports. A thread on another core still has the old
 I/O map in its core's TSS, so its first read takes a general protection
 fault, and the kernel copies the map and runs the read again
-(TssUpdateOnFault in kernel/arch/x86/interrupts/tss.c). The run passes when:
+(TssUpdateOnFault in kernel/arch/x86/exceptions/tss.c). The run passes when:
 - the driver logs its PASS line and no FAILED line,
 - every spinning thread read the MAC address the runner gave QEMU,
 - at least one "TssUpdateOnFault: copied the I/O map" line comes from a
@@ -49,7 +49,7 @@ PASS = re.compile(r'IO map self-test: PASS \((\d+) threads read the ports\)')
 FAILED = 'IO map self-test: FAILED'
 COPIED = 'TssUpdateOnFault: copied the I/O map into the TSS'
 # The kernel's line for a general protection fault it hands to the process
-# (__HandleGeneralProtectionFault in kernel/arch/x86/interrupts/exceptions.c).
+# (__HandleGeneralProtectionFault in kernel/arch/x86/exceptions/exceptions.c).
 FAULT = ': FAULT: 0x'
 
 

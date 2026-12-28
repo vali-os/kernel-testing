@@ -114,9 +114,9 @@ table_mutations = [
     ('code sync of new pages not completed',
      '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n        }\n        Arm64CodeSyncFinish();',
      '            __SyncCodeInFrame(physical[i], ARM64_PAGE_SIZE);\n        }'),
-    ('frame touched without a kernel mapping', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {', 'if (0) {'),
-    ('uncached RAM left out', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {',
-     'if (content != Arm64RangeCachedRam) {'),
+    ('frame touched without a kernel mapping', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {\n        WARNING', 'if (0) {\n        WARNING'),
+    ('uncached RAM left out', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {\n        WARNING',
+     'if (content != Arm64RangeCachedRam) {\n        WARNING'),
     ('no code sync on commit', '    __SyncReservedCode(space, address, physical, count);\n\n', ''),
     ('code sync on commit under the table lock',
      '    __SyncReservedCode(space, address, physical, count);\n\n    SpinlockAcquireIrq(&g_tableLock);',
@@ -139,6 +139,20 @@ table_mutations = [
      '        if (step > length) {\n            length = step;\n        }\n'),
     ('virtual address used for the sync', '            __SyncCodeInFrame(physical, step);',
      '            Arm64CodeSyncRange(address, step);'),
+    ('a committed page reported as a missing one', 'if (!entry || level != ARM64_TABLE_PAGE_LEVEL || !*entry) {\n            status = OS_ENOENT;\n'
+     '            break;\n        }\n\n        // Another thread',
+     'if (!entry || level != ARM64_TABLE_PAGE_LEVEL || !(*entry & PAGE_RESERVED)) {\n            status = OS_ENOENT;\n'
+     '            break;\n        }\n\n        // Another thread'),
+    ('a missing page reported as a committed one', '            status = *committedOut == 0 ? OS_EEXISTS : OS_EINCOMPLETE;\n            break;\n        }\n\n'
+     '        // Replace the placeholder', '            status = OS_EEXISTS;\n            break;\n        }\n\n        // Replace the placeholder'),
+    ('a committed page gets the new frame', '        if (!(*entry & PAGE_RESERVED)) {\n            status = *committedOut', '        if (0) {\n            status = *committedOut'),
+    ('page not zeroed', '    memset((void*)Arm64RamKernelAddress(frame), 0, ARM64_PAGE_SIZE);\n', ''),
+    ('wrong page zeroed', 'memset((void*)Arm64RamKernelAddress(frame), 0', 'memset((void*)Arm64RamKernelAddress(frame + ARM64_PAGE_SIZE), 0'),
+    ('zeros of an uncached page left in the cache', 'if ((flags & MAPPING_NOCACHE) && content == Arm64RangeCachedRam) {', 'if (0) {'),
+    ('cache cleaned for every page', 'if ((flags & MAPPING_NOCACHE) && content == Arm64RangeCachedRam) {', 'if (1) {'),
+    ('cache cleaned for uncached RAM', 'if ((flags & MAPPING_NOCACHE) && content == Arm64RangeCachedRam) {', 'if (flags & MAPPING_NOCACHE) {'),
+    ('uncached RAM not zeroed', 'if (content != Arm64RangeCachedRam && content != Arm64RangeUncachedRam) {\n        ERROR',
+     'if (content != Arm64RangeCachedRam) {\n        ERROR'),
     ('empty range synced', '    if (length == 0) {\n        return;\n    }\n\n    while (length != 0) {', '    while (length != 0) {'),
 ]
 
@@ -175,12 +189,14 @@ range_mutations = [
      '            address += ARM64_PAGE_SIZE;\n            continue;\n        }'),
     ('failed table allocation reported as an occupied slot',
      '        if (!entry) {\n            status = OS_EOOM;', '        if (!entry) {\n            status = OS_EEXISTS;'),
+    ('persistent pages reported as freed', '(*entry & TABLE_VALID) && !(*entry & PAGE_PERSISTENT)) {\n            freed[',
+     '(*entry & TABLE_VALID)) {\n            freed['),
     ('first frame used for the whole range', '(physical ? physical[i] : 0)', '(physical ? physical[0] : 0)'),
 ]
 
 # The end of the function that commits or updates pages, up to the comment of the
 # function after it.
-COMMIT_END = ('    SpinlockReleaseIrq(&g_tableLock);\n    return status;\n}\n', '\n/**\n * @brief Reads mapping attributes')
+COMMIT_END = ('    SpinlockReleaseIrq(&g_tableLock);\n    return status;\n}\n', '\n/**\n * @brief Zeroes a page of RAM')
 UPDATE_END = (COMMIT_END[0], '\n/**\n * @brief Removes page entries')
 
 # The end of ArchMmuSetVirtualPages.
@@ -198,6 +214,13 @@ batch_mutations = [
      [('    *reservedOut = 0;\n', '    int total = 0;\n    *reservedOut = 0;\n'),
       (RESERVED_COUNT + RESERVE_STOP, '        total += reserved;\n        *reservedOut = reserved;\n' +
        RESERVE_STOP.replace('status != OS_EOK', 'status != OS_EOK || total >= count'))]),
+]
+
+# Breakage that ends the program with a fault: (name, old, new, the last text before it).
+CLEARED = 'if (freed != NULL && (*entry & TABLE_VALID) && !(*entry & PAGE_PERSISTENT)) {'
+crash_mutations = [
+    ('frames written to a missing list (the code from before 2026-12-28)', CLEARED, CLEARED.replace('freed != NULL && ', ''),
+     b'ARM64 pages cleared without a list: '),
 ]
 
 # Breakage that needs two changes: the sync moves behind the entries.
@@ -269,5 +292,12 @@ with tempfile.TemporaryDirectory(prefix='vali-boot-memory-') as temporary:
             result = run_tables(mutant, source, temporary / 'mutant', ['-w'])
             assert result.returncode != 0 and b'failed at' in result.stdout, name
             print('Rejected page table mutation:', name, flush=True)
+        for name, old, new, last in crash_mutations:
+            assert original.count(old) == 1, name
+            mutant = temporary / 'memory.c'
+            mutant.write_text(original.replace(old, new))
+            result = run_tables(mutant, source, temporary / 'mutant', ['-w'])
+            assert result.returncode < 0 and result.stdout.endswith(last), name
+            print('Rejected page table mutation:', name, flush=True)
         print(f'Rejected {len(mutations)} boot memory, {len(table_mutations) + len(order_mutations)} code sync '
-              f'and {len(range_mutations) + len(batch_mutations)} page range mutations')
+              f'and {len(range_mutations) + len(batch_mutations) + len(crash_mutations)} page range mutations')

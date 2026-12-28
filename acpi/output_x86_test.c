@@ -7,7 +7,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/x86/components/output.c"
+#include "../../kernel/arch/x86/console/output.c"
 
 static SystemMachine_t g_machine;
 

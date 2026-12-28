@@ -24,7 +24,7 @@
 #ifdef TEST_ARM64
 #include <arm64/boot-memory.h>
 #else
-#include <arch/x86/memory-map.h>
+#include <x86/memory-map.h>
 #endif
 
 extern oserr_t ScFirmwareMemoryMap(const OSFirmwareMemoryRequest_t*, OSFirmwareMemoryMapping_t*);

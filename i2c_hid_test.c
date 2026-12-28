@@ -32,9 +32,12 @@
  * - A plain read gives the next report, with its 2-byte length first, or
  *   the length 0 ("no report") when there is none.
  * - The pin is asserted while a report or the reset answer waits. A change
- *   from released to asserted is an edge. The bus gives the line as a
- *   rising-edge line, so only an edge interrupts, and only while the driver
- *   has the line enabled, as on the PDC.
+ *   from released to asserted is an edge. On an edge line only an edge
+ *   interrupts, and only while the driver has the line enabled, as on the PDC.
+ *   A level line (g_bus.Level) is a one-shot line: it interrupts as long as the
+ *   pin is asserted, the line is enabled and no earlier interrupt holds it. An
+ *   interrupt holds the line until DeviceInterruptAcknowledge or the destroy,
+ *   as in the kernel. An acknowledge of a line that is not held fails the test.
  * - The model can refuse its address, refuse commands, answer a read with
  *   a timeout after 1 byte, give reports with a broken length field, never
  *   answer a RESET, keep its pin asserted through a RESET, give reports
@@ -45,8 +48,8 @@
  * deviced, the interrupt calls, the event descriptor, the shared memory
  * calls, the log, the input contract's events and usched (on pthreads, so
  * the worker really runs on its own thread) are fakes. A thread stands in
- * for the module's event loop: it runs the fast handler for each edge and
- * then the driver's event handling.
+ * for the module's event loop: it runs the fast handler for each interrupt
+ * and then the driver's event handling.
  */
 
 #ifdef NDEBUG
@@ -58,6 +61,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,6 +132,15 @@ __Sleep(
 
     while (nanosleep(&duration, &duration) != 0 && errno == EINTR) {
     }
+}
+
+static double
+__Now(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
 }
 
 // ---------------------------------------------------------------------------
@@ -222,7 +235,8 @@ static struct {
     int                OverRead;       // The next input read answers more bytes than asked.
     int                ControllerBusy; // The next call is answered OS_ETIMEOUT.
     int                FailReads;      // Reads that time out after 1 byte.
-    int                ReportOnPower;  // SET_POWER(ON) queues a report.
+    int                FailLosesReport; // A failed read empties the device, so its pin is let go.
+    int                ReportOnPower;  // The SET_POWER(ON) that queues a report, counted from 1.
     int                BlockRead;      // The next input read waits for the test.
     int                ReadBlocked;    // An input read waits now.
     int                Powered;
@@ -246,6 +260,20 @@ static int             g_edges;
 static int             g_edgesLost;
 static int             g_edgesLatched;
 static int             g_closes;
+
+// The level line. PinHigh follows the device's pin. Held is set at each
+// interrupt. Taken counts the interrupts the driver's event handling is done with.
+static struct {
+    int     PinHigh;
+    int     Held;
+    int     Interrupts;
+    int     Taken;
+    int     Acknowledges;
+    int     HeldAtDestroy;
+    oserr_t AcknowledgeResult;
+} g_level;
+static I2CHidDevice_t* g_device; // The driver's record of the device whose interrupt was set up last.
+static __thread int    t_isEventLoop;
 static InterruptHandler_t g_handler;
 static uintptr_t       g_handlerMemory;
 static atomic_int      g_eventCounter;
@@ -273,6 +301,11 @@ static void
 __UpdateLine(void)
 {
     int high = g_model.Count != 0 || g_model.ResetAnswer || g_model.Endless || g_model.Burst > 0;
+
+    pthread_mutex_lock(&g_irqLock);
+    g_level.PinHigh = high;
+    pthread_cond_broadcast(&g_irqChanged);
+    pthread_mutex_unlock(&g_irqLock);
 
     if (high && !g_model.LineHigh) {
         // A reserved line that is not enabled yet latches the edge at the
@@ -444,10 +477,9 @@ __Command(
             pthread_mutex_lock(&g_model.Lock);
         }
         g_model.Powered = bytes[2] == 0;
-        if (g_model.Powered && g_model.ReportOnPower) {
+        if (g_model.Powered && g_model.ReportOnPower != 0 && --g_model.ReportOnPower == 0) {
             // A key pressed while the device wakes: an edge before the
             // RESET, which must not count as the RESET's answer.
-            g_model.ReportOnPower = 0;
             g_model.Queue[0].Length = 8;
             g_model.Queue[0].LengthField = 10;
             g_model.Head = 0;
@@ -494,6 +526,10 @@ __InputRead(
 
     if (g_model.FailReads > 0) {
         g_model.FailReads--;
+        if (g_model.FailLosesReport) {
+            g_model.Count = 0;
+            __UpdateLine();
+        }
         __Token("X");
         answer.Status = CTT_I2C_STATUS_TIMEOUT;
         answer.Read = 1;
@@ -1040,6 +1076,7 @@ DeviceInterruptInitialize(
     assert(device->Id == DEVICE_ID);
     memset(interrupt, 0, sizeof(*interrupt));
     interrupt->DeviceId = device->Id;
+    g_device = (I2CHidDevice_t*)((uint8_t*)interrupt - offsetof(I2CHidDevice_t, Interrupt.Source));
 }
 
 oserr_t
@@ -1059,8 +1096,10 @@ DeviceInterruptAllocate(
     _Out_   uint32_t*          countOut)
 {
     assert(min == 1 && optimal == 1 && !g_irqReserved);
-    // Never a level line: the driver checks the trigger first.
-    assert(!g_bus.Level);
+    // Never a shared line: the driver checks that first. A level line must be a
+    // one-shot line of its own, and the kernel refuses an edge line as one.
+    assert(!g_bus.Shared);
+    assert(interrupt->Flags == (g_bus.Level ? (INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE) : 0U));
     pthread_mutex_lock(&g_irqLock);
     g_irqReserved = 1;
     g_irqIndex = interrupt->SourceIndex;
@@ -1129,6 +1168,43 @@ DeviceInterruptEnable(
     return OS_EOK;
 }
 
+// Ends the hold of a level line, as the kernel does. When the device still
+// asserts its pin, the next interrupt comes at once on another core: the driver
+// takes it here before this call returns.
+oserr_t
+DeviceInterruptAcknowledge(
+    _In_ DeviceInterrupt_t* interrupt)
+{
+    double start = __Now();
+    int    taken;
+
+    (void)interrupt;
+    // Only the job that makes the transfers ends an interrupt.
+    assert(!t_isEventLoop);
+    pthread_mutex_lock(&g_irqLock);
+    assert(g_irqReserved && g_irqEnabled && g_bus.Level);
+    // The driver has let go of the hold before it tells the kernel. The line is
+    // still masked here, so no new interrupt can have set it again.
+    assert(g_device->Interrupt.Hold == I2C_HID_HOLD_NONE);
+    if (g_level.AcknowledgeResult != OS_EOK) {
+        pthread_mutex_unlock(&g_irqLock);
+        return g_level.AcknowledgeResult;
+    }
+    assert(g_level.Held);
+    g_level.Held = 0;
+    g_level.Acknowledges++;
+    taken = g_level.Taken;
+    pthread_cond_broadcast(&g_irqChanged);
+    while (g_level.Taken == taken && (g_level.PinHigh || g_level.Held)) {
+        pthread_mutex_unlock(&g_irqLock);
+        assert(__Now() - start < WAIT_LIMIT_MS / 1000.0);
+        __Sleep(100);
+        pthread_mutex_lock(&g_irqLock);
+    }
+    pthread_mutex_unlock(&g_irqLock);
+    return OS_EOK;
+}
+
 oserr_t
 DeviceInterruptDestroy(
     _InOut_ DeviceInterrupt_t* interrupt)
@@ -1154,6 +1230,8 @@ DeviceInterruptDestroy(
     g_handlerMemory = 0;
     g_edges = 0;
     g_edgesLatched = 0;
+    g_level.HeldAtDestroy = g_level.Held;
+    g_level.Held = 0;
     g_irqDestroys++;
     pthread_mutex_unlock(&g_irqLock);
     interrupt->Count = 0;
@@ -1478,7 +1556,7 @@ usched_job_queue(
 }
 
 // ---------------------------------------------------------------------------
-// The event loop: the fast handler per edge, then the driver's event work
+// The event loop: the fast handler per interrupt, then the driver's event work
 // ---------------------------------------------------------------------------
 
 static oserr_t
@@ -1499,13 +1577,19 @@ __EventLoop(
     oserr_t                  result;
     (void)argument;
 
+    t_isEventLoop = 1;
     pthread_mutex_lock(&g_irqLock);
     while (!g_eventLoopStop) {
-        if (g_edges == 0 || !g_irqEnabled) {
+        if (!g_irqEnabled || (g_bus.Level ? (!g_level.PinHigh || g_level.Held) : g_edges == 0)) {
             pthread_cond_wait(&g_irqChanged, &g_irqLock);
             continue;
         }
-        g_edges--;
+        if (g_bus.Level) {
+            g_level.Held = 1;
+            g_level.Interrupts++;
+        } else {
+            g_edges--;
+        }
         memset(&resources, 0, sizeof(resources));
         resources.Handler = g_handler;
         resources.HandleResource = EVENT_HANDLE;
@@ -1518,6 +1602,7 @@ __EventLoop(
         result = I2CHidDevicesHandleEvent(EVENT_FD);
         assert(result == OS_EOK || result == OS_ENOENT);
         pthread_mutex_lock(&g_irqLock);
+        g_level.Taken++;
     }
     pthread_mutex_unlock(&g_irqLock);
     return NULL;
@@ -1526,15 +1611,6 @@ __EventLoop(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-static double
-__Now(void)
-{
-    struct timespec now;
-
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
-}
 
 static int
 __Buttons(void)
@@ -1695,6 +1771,7 @@ __Reset(void)
     g_model.OverRead = 0;
     g_model.ControllerBusy = 0;
     g_model.FailReads = 0;
+    g_model.FailLosesReport = 0;
     g_model.ReportOnPower = 0;
     g_model.BlockRead = 0;
     g_model.ReadBlocked = 0;
@@ -1703,6 +1780,9 @@ __Reset(void)
     g_model.SleepPauseUs = 0;
     g_model.TokenCount = 0;
     pthread_mutex_unlock(&g_model.Lock);
+    pthread_mutex_lock(&g_irqLock);
+    memset(&g_level, 0, sizeof(g_level));
+    pthread_mutex_unlock(&g_irqLock);
     __SetDescriptor(0x0B05, 0x4B42, g_keyboard, sizeof(g_keyboard), 10);
 
     g_bus.Path = "\\_SB_.ECKB";
@@ -2254,7 +2334,7 @@ __TestPowerRefused(void)
 }
 
 // Devices the driver can't serve, refused with one line before anything is
-// taken (I14 and I10).
+// taken (I14).
 static void
 __TestRefusals(void)
 {
@@ -2268,11 +2348,6 @@ __TestRefusals(void)
     g_bus.HasGpioPin = 0;
     __Register();
     __CheckRefused("its _CRS has no interrupt, the driver does not poll (I14)");
-
-    __Reset();
-    g_bus.Level = 1;
-    __Register();
-    __CheckRefused("interrupt line 0 (GSIV 751) is level triggered");
 
     // The _DSM answers that give no register (as the walk of the bus left
     // the register out before) and the answers about the request itself.
@@ -2329,8 +2404,8 @@ __TestRefusals(void)
     __WaitQuiet();
     assert(I2CHidDeviceServes(DEVICE_ID) && g_irqIndex == 0);
     __Unregister();
-    puts("I2C HID: no route, no interrupt, a level line, no usable _DSM answer and no controller driver are "
-         "refused with one line");
+    puts("I2C HID: no route, no interrupt, no usable _DSM answer and no controller driver are refused with "
+         "one line");
 }
 
 static void*
@@ -2464,6 +2539,21 @@ __TestConnections(void)
     __Register();
     __CheckRefused("interrupt line 0 (GSIV 751) is shared");
 
+    __Reset();
+    g_bus.Shared = 1;
+    g_bus.Level = 1;
+    __Register();
+    __CheckRefused("interrupt line 0 (GSIV 751) is shared");
+
+    // With both an Interrupt descriptor and a routed pin the descriptor is
+    // the interrupt, as in Linux. The pin would be line 1.
+    __Reset();
+    g_bus.InterruptCount = 1;
+    __Register();
+    __WaitQuiet();
+    assert(I2CHidDeviceServes(DEVICE_ID) && g_irqIndex == 0);
+    __Unregister();
+
     // The model fails on any controller but the first connection's.
     __Reset();
     g_bus.SecondI2c = 1;
@@ -2559,6 +2649,362 @@ __TestEventDuringRelease(void)
     puts("I2C HID: events of a stopping device's descriptor are swallowed, never passed on");
 }
 
+// Puts every fake back as for the touchpad of a PC: an Interrupt descriptor
+// with a level line and no GpioInt pin. The keyboard's descriptor stays, as its
+// reports are easy to see.
+static void
+__ResetLevel(void)
+{
+    __Reset();
+    g_bus.Path = "\\_SB_.PCI0.I2C1.TPD0";
+    g_bus.HasGpioPin = 0;
+    g_bus.Routed = 0;
+    g_bus.InterruptCount = 1;
+    g_bus.Level = 1;
+}
+
+// Every interrupt so far was ended once, and the line is not held.
+static void
+__CheckAllDone(
+    _In_ int interrupts)
+{
+    pthread_mutex_lock(&g_irqLock);
+    printf("  level line: %d interrupts, %d done\n", g_level.Interrupts, g_level.Acknowledges);
+    assert(g_level.Interrupts == interrupts && g_level.Acknowledges == interrupts && !g_level.Held);
+    pthread_mutex_unlock(&g_irqLock);
+}
+
+// The start and two keys on a level line: one read per interrupt, "done" after
+// each, and no read without an interrupt.
+static void
+__TestLevelLine(void)
+{
+    char tokens[512];
+    int  mark;
+
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    __Tokens(0, tokens, sizeof(tokens));
+    printf("  start: %s\n", tokens);
+    assert(strcmp(tokens, "D P0 R I0 P0 G") == 0);
+    __CheckAllDone(1);
+    assert(__CountLevel(OSSYSLOGLEVEL_DEBUG) == 2);
+    assert(__CountLines(OSSYSLOGLEVEL_DEBUG, "HID 23: \\_SB_.PCI0.I2C1.TPD0: interrupt line 0 (GSIV 751) is level "
+                                             "triggered, the driver reads one report per interrupt") == 1);
+
+    mark = __TokenCount();
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    __WaitQuiet();
+    __CheckAllDone(2);
+
+    // Two reports at once: the line fires again for the second.
+    __QueueReports(g_pressAB, g_release, sizeof(g_pressAB));
+    __WaitButtons(4);
+    __WaitQuiet();
+    __CheckAllDone(4);
+    __Tokens(mark, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "I10 I10 I10") == 0);
+
+    // A report that is dropped ends its interrupt too.
+    __QueueReportWithLength(g_pressA, sizeof(g_pressA), 0x4000);
+    __WaitQuiet();
+    __CheckAllDone(5);
+    assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 1 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+    __Unregister();
+    assert(!g_level.HeldAtDestroy);
+    puts("I2C HID: a level line gives one read per interrupt, and each interrupt is ended once");
+}
+
+// Interrupts that come while the device starts. One before the RESET gets its
+// read before the RESET, or the line would stay masked and the answer would
+// never come. One after the RESET's answer waits for the worker.
+static void
+__TestLevelLineDuringStart(void)
+{
+    char   tokens[256];
+    double start;
+
+    // The pin is asserted before the driver takes the line. This costs no wait,
+    // unlike on an edge line.
+    __ResetLevel();
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    start = __Now();
+    __Register();
+    assert(__Now() - start < 0.9);
+    __WaitQuiet();
+    __Tokens(0, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "D P0 I10 R I0 P0 G") == 0);
+    __CheckAllDone(2);
+    assert(g_buttons == 0 && __CountLevel(OSSYSLOGLEVEL_WARNING) == 0);
+    __Unregister();
+
+    // The read of an interrupt before the RESET fails. The device keeps its pin
+    // asserted, so the line fires again.
+    __ResetLevel();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.FailReads = 1;
+    pthread_mutex_unlock(&g_model.Lock);
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __Register();
+    __WaitQuiet();
+    assert(I2CHidDeviceServes(DEVICE_ID) && __CountTokens(0, "X") == 1);
+    assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 0 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+    assert(g_level.Interrupts == g_level.Acknowledges && !g_level.Held);
+    __Unregister();
+
+    __ResetLevel();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.ReportOnPower = 2;
+    pthread_mutex_unlock(&g_model.Lock);
+    __Register();
+    __WaitQuiet();
+    __Tokens(0, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "D P0 R I0 P0 G I10") == 0);
+    __CheckAllDone(2);
+    __Unregister();
+
+    // A RESET without an answer: no read without an interrupt after the wait.
+    __ResetLevel();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.NoResetAnswer = 1;
+    pthread_mutex_unlock(&g_model.Lock);
+    __Register();
+    __WaitQuiet();
+    __Tokens(0, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "D P0 R P0 G") == 0);
+    assert(__CountLines(OSSYSLOGLEVEL_WARNING, "no interrupt with the reset report within 1000 ms") == 1);
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    __WaitQuiet();
+    __CheckAllDone(1);
+    __Unregister();
+    puts("I2C HID: interrupts of a level line during the start are read and ended");
+}
+
+// Failed reads on a level line: each interrupt is ended, 10 ms after its read.
+static void
+__TestLevelLineFailedReads(void)
+{
+    double start;
+    char   tokens[256];
+    int    mark;
+
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    mark = __TokenCount();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.FailReads = 6;
+    pthread_mutex_unlock(&g_model.Lock);
+    start = __Now();
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    assert(__Now() - start >= 0.06);
+    __WaitQuiet();
+    __Tokens(mark, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "X X X X X X I10") == 0);
+    __CheckAllDone(8);
+
+    // A good read in between starts the count of failed reads again.
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.FailReads = 6;
+    pthread_mutex_unlock(&g_model.Lock);
+    __QueueReport(g_release, sizeof(g_release));
+    __WaitButtons(2);
+    __WaitQuiet();
+    __CheckAllDone(15);
+    assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 1 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+
+    // 25 in a row: one line after the tenth, and the input flows again after.
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.FailReads = 25;
+    pthread_mutex_unlock(&g_model.Lock);
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(3);
+    __WaitQuiet();
+    __CheckAllDone(41);
+    assert(__CountLevel(OSSYSLOGLEVEL_WARNING) == 1 && __CountLevel(OSSYSLOGLEVEL_ERROR) == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "its input has stopped: the last 10 reads failed on the bus, the driver "
+                                             "reads again at the device's next interrupt") == 1);
+    ctt_input_stat_invocation(&(struct gracht_message) { .client = 1 }, DEVICE_ID);
+    assert(g_stats == 1 && g_statTypes[0] == CTT_INPUT_TYPE_KEYBOARD);
+    __Unregister();
+    puts("I2C HID: a failed read ends its interrupt after a pause, and the report behind it arrives");
+}
+
+// A device that fails a read and then has nothing more to say. Its pin is let go,
+// so no interrupt comes back, and the driver must not read again on its own.
+static void
+__TestLevelLineFailedReadAlone(void)
+{
+    char tokens[64];
+    int  mark;
+
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    mark = __TokenCount();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.FailReads = 1;
+    g_model.FailLosesReport = 1;
+    pthread_mutex_unlock(&g_model.Lock);
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    // Ten times the pause after a failed read, then until nothing changes.
+    __Sleep(100000);
+    __WaitQuiet();
+    __Tokens(mark, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "X") == 0);
+    __CheckAllDone(2);
+
+    // The next report has its own interrupt and one read.
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    __WaitQuiet();
+    __Tokens(mark, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "X I10") == 0);
+    __CheckAllDone(3);
+    __Unregister();
+    puts("I2C HID: a failed read on a level line is not repeated without an interrupt");
+}
+
+// The end of one interrupt, asked for twice: the kernel is told once. The
+// driver has no path that asks twice, so the test calls the function itself. The
+// worker waits meanwhile, so this thread is the only one that ends interrupts.
+static void
+__TestLevelLineDoneOnce(void)
+{
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    __WaitQuiet();
+    __CheckAllDone(2);
+    assert(g_device->Interrupt.Hold == I2C_HID_HOLD_NONE);
+
+    // The worker ended it. A second end has no interrupt.
+    I2CHidDeviceFinishInterrupt(g_device, I2C_HID_READ_ONE);
+    __CheckAllDone(2);
+    assert(g_device->Interrupt.Hold == I2C_HID_HOLD_NONE);
+
+    // The next interrupt is ended as usual.
+    __QueueReport(g_release, sizeof(g_release));
+    __WaitButtons(2);
+    __WaitQuiet();
+    __CheckAllDone(3);
+    __Unregister();
+    puts("I2C HID: an interrupt of a level line is ended once, also when its end is asked for twice");
+}
+
+// A device that always has a report: every report has its own interrupt and
+// no limit ends it. The stop still works.
+static void
+__TestLevelLineEndless(void)
+{
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.Endless = 1;
+    __UpdateLine();
+    pthread_mutex_unlock(&g_model.Lock);
+    __Sleep(200000);
+    assert(__CountLevel(OSSYSLOGLEVEL_ERROR) == 0);
+    __Unregister();
+    assert(__CountTokens(0, "I3") > 20);
+    // The reset answer has the one interrupt more. A read that a stop meets
+    // leaves its interrupt for the destroy.
+    assert(g_level.Interrupts - g_level.Acknowledges <= 1);
+    assert(__CountTokens(0, "I3") <= g_level.Interrupts);
+    puts("I2C HID: a device that never stops reporting gets one interrupt per read on a level line");
+}
+
+// The read buffer is lost: the device can't be read any more, so the line
+// stays masked. Unmasking it would give interrupts without end. The destroy
+// ends the hold.
+static void
+__TestLevelLineBufferLost(void)
+{
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    g_answerLost = 1;
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitQuiet();
+    assert(g_level.Interrupts == 2 && g_level.Acknowledges == 1 && g_level.Held);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "its input has stopped: an earlier transfer was never answered") == 1);
+    assert(__CountLevel(OSSYSLOGLEVEL_ERROR) == 1 && __CountLevel(OSSYSLOGLEVEL_WARNING) == 1);
+    __Unregister();
+    assert(g_level.HeldAtDestroy);
+    puts("I2C HID: a level line stays masked once the device can't be read any more");
+}
+
+// The kernel refuses to end the interrupt: one line, and the input has stopped.
+static void
+__TestLevelLineDoneFails(void)
+{
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    pthread_mutex_lock(&g_irqLock);
+    g_level.AcknowledgeResult = OS_EPERMISSIONS;
+    pthread_mutex_unlock(&g_irqLock);
+    __QueueReport(g_pressA, sizeof(g_pressA));
+    __WaitButtons(1);
+    __WaitQuiet();
+    assert(__CountLevel(OSSYSLOGLEVEL_ERROR) == 1);
+    assert(__CountLines(OSSYSLOGLEVEL_ERROR, "HID 23: \\_SB_.PCI0.I2C1.TPD0 0b05:4b42: interrupt line 0 could not be "
+                                             "unmasked") == 1);
+    ctt_input_stat_invocation(&(struct gracht_message) { .client = 1 }, DEVICE_ID);
+    assert(g_stats == 1 && g_statTypes[0] == CTT_INPUT_TYPE_INVALID);
+    __Unregister();
+    puts("I2C HID: a level line that can't be unmasked gives one line, and the stop cleans up");
+}
+
+// A stop while the read of a level interrupt is on the bus: nothing unmasks
+// the line after it, and the destroy ends the hold.
+static void
+__TestLevelLineStopDuringRead(void)
+{
+    pthread_t thread;
+    oserr_t   result = OS_EUNKNOWN;
+    char      tokens[256];
+    int       mark;
+
+    __ResetLevel();
+    __Register();
+    __WaitQuiet();
+    mark = __TokenCount();
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.BlockRead = 1;
+    pthread_mutex_unlock(&g_model.Lock);
+    __QueueReports(g_pressA, g_pressAB, sizeof(g_pressA));
+    pthread_mutex_lock(&g_model.Lock);
+    while (!g_model.ReadBlocked) {
+        pthread_cond_wait(&g_model.Changed, &g_model.Lock);
+    }
+    pthread_mutex_unlock(&g_model.Lock);
+    // The read is still on the bus, so nothing has ended its interrupt.
+    assert(g_level.Interrupts == 2 && g_level.Acknowledges == 1);
+
+    assert(pthread_create(&thread, NULL, __UnregisterThread, &result) == 0);
+    __Sleep(100000);
+    pthread_mutex_lock(&g_model.Lock);
+    g_model.BlockRead = 0;
+    pthread_cond_broadcast(&g_model.Changed);
+    pthread_mutex_unlock(&g_model.Lock);
+    assert(pthread_join(thread, NULL) == 0);
+    assert(result == OS_EOK);
+    __Tokens(mark, tokens, sizeof(tokens));
+    assert(strcmp(tokens, "I10 P1") == 0);
+    assert(g_level.Interrupts == 2 && g_level.Acknowledges == 1 && g_level.HeldAtDestroy);
+    assert(!g_irqReserved && !g_shmCreated && g_stops == 1);
+    __WaitWorkers();
+    puts("I2C HID: a stop during the read of a level interrupt leaves the line to the destroy");
+}
+
 static void*
 __RegisterThread(
     _In_ void* argument)
@@ -2633,6 +3079,15 @@ main(void)
     __TestStopDuringRead();
     __TestTouchpad();
     __TestStopWithoutBus();
+    __TestLevelLine();
+    __TestLevelLineDuringStart();
+    __TestLevelLineFailedReads();
+    __TestLevelLineFailedReadAlone();
+    __TestLevelLineDoneOnce();
+    __TestLevelLineEndless();
+    __TestLevelLineBufferLost();
+    __TestLevelLineDoneFails();
+    __TestLevelLineStopDuringRead();
 
     // The unload closes the descriptors of stopped devices.
     closes = g_closes;

@@ -136,7 +136,7 @@ def main():
     if args.asan:
         command += ['-fsanitize=address', '-g']
     for include in ['kernel/include', 'kernel/interrupts/resources/include',
-                    'kernel/interrupts/controller/include', 'kernel/interrupts/chain/include',
+                    'kernel/interrupts/controller/include', 'kernel/interrupts/bus_handler/include',
                     'kernel/interrupts/core/include', 'kernel/interrupts/core',
                     'kernel/interrupts/controller', 'kernel/interrupts/group',
                     'boot/include', 'librt/libc/include', 'librt/libos/include',

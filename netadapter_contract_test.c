@@ -27,16 +27,17 @@ static uint64_t RequestId;
 static const struct ctt_netadapter_session Session = {123, 456};
 static const struct ctt_netadapter_ack Ack = {4, 5};
 static const struct ctt_netadapter_progress Progress = {4, 5, 6, 5 + LIMIT};
+static const struct ctt_netadapter_link Link = {
+    8, CTT_NETADAPTER_LINK_STATUS_UP, CTT_NETADAPTER_DUPLEX_HALF, 100000000
+};
 
-// Serialized sizes in ABI 3. A packet descriptor is 36 bytes and a completion
-// record 50 bytes. The completion chunk is what limits a batch to LIMIT records.
-enum { PACKET_BYTES = 36, COMPLETION_BYTES = 50 };
+// Serialized sizes. A packet descriptor is 32 bytes and a completion record 46
+// bytes. The completion chunk is the largest message, and TOO_MANY records do not fit.
+enum { PACKET_BYTES = 32, COMPLETION_BYTES = 46, ADMISSION_BYTES = 20 };
 _Static_assert(HEADER + 60 + COMPLETION_BYTES * LIMIT <= CTT_NETADAPTER_LIMIT_FRAME_BYTES,
     "a full completion chunk must fit one frame");
-_Static_assert(HEADER + 60 + COMPLETION_BYTES * (LIMIT + 1) > CTT_NETADAPTER_LIMIT_FRAME_BYTES,
-    "LIMIT must be the largest completion chunk that fits one frame");
+enum { TOO_MANY = (CTT_NETADAPTER_LIMIT_FRAME_BYTES - HEADER - 60) / COMPLETION_BYTES + 1 };
 
-/* The v2 service identity and operation IDs stay stable after retiring v1. */
 _Static_assert(SERVICE_CTT_NETADAPTER_ID == 193, "service identity changed");
 
 int gracht_client_get_buffer(gracht_client_t* client, gracht_buffer_t* buffer)
@@ -91,18 +92,18 @@ static void OnCompletions(gracht_client_t* client, void* context,
         assert(records[i].completion_sequence == 6 + i);
         assert(records[i].id.submission_sequence == 100 + i);
         assert(records[i].direction == (i % 2 ? CTT_NETADAPTER_DIRECTION_RX : CTT_NETADAPTER_DIRECTION_TX));
-        // The ABI 3 checksum result survives the round trip.
+        // The checksum result survives the round trip.
         assert(records[i].flags == (i % 2 ? CTT_NETADAPTER_COMPLETION_FLAG_RX_CHECKSUM_COMPLETE : 0));
         assert(records[i].checksum == (i % 2 ? 0xF00D - i : 0));
     }
     ++Calls;
 }
 static void OnBatchAdmitted(gracht_client_t* client, void* context,
-    const struct ctt_netadapter_session* session, const uint64_t run_id, const uint64_t batch_id,
+    const struct ctt_netadapter_session* session, const uint64_t batch_id,
     const oserr_t status, const struct ctt_netadapter_admission* admissions, const uint32_t count,
     const struct ctt_netadapter_progress* progress)
 {
-    (void)client; assert(context == &Context); assert(run_id == 3 && batch_id == 6 && status == OS_EOK);
+    (void)client; assert(context == &Context); assert(batch_id == 6 && status == OS_EOK);
     MatchSession(session); MatchProgress(progress); assert(count == LIMIT);
     for (uint32_t i = 0; i < count; ++i) assert(admissions[i].id.submission_sequence == 100 + i);
     ++Calls;
@@ -110,11 +111,14 @@ static void OnBatchAdmitted(gracht_client_t* client, void* context,
 static void OnDrainEnd(gracht_client_t* client, void* context,
     const struct ctt_netadapter_session* session, const uint64_t request_id, const oserr_t status,
     const uint64_t after_sequence, const uint64_t through_sequence, const uint32_t count,
-    const uint64_t snapshot_highest, const struct ctt_netadapter_progress* progress)
+    const uint64_t snapshot_highest, const struct ctt_netadapter_link* link, const oserr_t fault,
+    const struct ctt_netadapter_progress* progress)
 {
     (void)client; assert(context == &Context); assert(request_id == RequestId && status == OS_EOK);
     MatchSession(session); MatchProgress(progress);
     assert(after_sequence == 5 && through_sequence == 5 + LIMIT && count == LIMIT && snapshot_highest == 5 + LIMIT);
+    assert(link->sequence == Link.sequence && link->status == Link.status);
+    assert(link->duplex == Link.duplex && link->speed_bps == Link.speed_bps && fault == OS_EDEVFAULT);
     ++Calls;
 }
 static void OnAckProgress(gracht_client_t* client, void* context,
@@ -161,7 +165,7 @@ int main(void)
 {
     assert(ctt_netadapter_client_register(NULL, &Events) == 0 && RegisteredEvents == &Events);
     struct ctt_netadapter_packet packets[LIMIT] = {0};
-    struct ctt_netadapter_completion records[LIMIT + 1] = {0};
+    struct ctt_netadapter_completion records[TOO_MANY] = {0};
     struct ctt_netadapter_admission admissions[LIMIT] = {0};
     for (uint32_t i = 0; i < LIMIT; ++i) {
         packets[i].id.submission_sequence = 100 + i;
@@ -177,11 +181,11 @@ int main(void)
             records[i].checksum = (uint16_t)(0xF00D - i);
         }
     }
-    assert(ctt_netadapter_post_rx_batch(NULL, NULL, &Session, 3, 6, &Ack, packets, LIMIT) == 0);
-    gracht_buffer_t b = Payload(OP(POST_RX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + PACKET_BYTES * LIMIT);
+    assert(ctt_netadapter_post_rx_batch(NULL, NULL, &Session, 6, &Ack, packets, LIMIT) == 0);
+    gracht_buffer_t b = Payload(OP(POST_RX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 44 + PACKET_BYTES * LIMIT);
     struct ctt_netadapter_session decoded;
     deserialize_ctt_netadapter_session(&b, &decoded); MatchSession(&decoded);
-    assert(deserialize_uint64(&b) == 3 && deserialize_uint64(&b) == 6);
+    assert(deserialize_uint64(&b) == 6);
     struct ctt_netadapter_ack ack;
     deserialize_ctt_netadapter_ack(&b, &ack);
     assert(ack.through_batch_id == 4 && ack.through_completion_sequence == 5);
@@ -194,21 +198,34 @@ int main(void)
         assert(packet.checksum_start == 34 && packet.checksum_offset == 6 + i);
     }
     assert(!b.error && b.index == b.limit);
-    assert(ctt_netadapter_submit_tx_batch(NULL, NULL, &Session, 3, 6, &Ack, packets, LIMIT) == 0);
-    (void)Payload(OP(SUBMIT_TX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 52 + PACKET_BYTES * LIMIT);
+    assert(ctt_netadapter_submit_tx_batch(NULL, NULL, &Session, 6, &Ack, packets, LIMIT) == 0);
+    (void)Payload(OP(SUBMIT_TX_BATCH), MESSAGE_FLAG_ASYNC, HEADER + 44 + PACKET_BYTES * LIMIT);
     assert(ctt_netadapter_acknowledge(NULL, NULL, &Session, &Ack) == 0);
     (void)Payload(OP(ACKNOWLEDGE), MESSAGE_FLAG_ASYNC, HEADER + 32);
     assert(ctt_netadapter_drain(NULL, NULL, &Session, 9, 5, LIMIT, &Ack) == 0);
     (void)Payload(OP(DRAIN), MESSAGE_FLAG_ASYNC, HEADER + 52);
-    assert(ctt_netadapter_prepare_run(NULL, NULL, &Session, 3) == 0);
-    (void)Payload(OP(PREPARE_RUN), MESSAGE_FLAG_SYNC, HEADER + 24);
-    assert(ctt_netadapter_start_run(NULL, NULL, &Session, 3, 6) == 0);
-    (void)Payload(OP(START_RUN), MESSAGE_FLAG_SYNC, HEADER + 32);
-    assert(ctt_netadapter_stop_run(NULL, NULL, &Session, 3, 6) == 0);
-    (void)Payload(OP(STOP_RUN), MESSAGE_FLAG_SYNC, HEADER + 32);
+    assert(ctt_netadapter_start(NULL, NULL, &Session) == 0);
+    (void)Payload(OP(START), MESSAGE_FLAG_SYNC, HEADER + 16);
 
-    assert(ctt_netadapter_event_batch_admitted_single(NULL, PEER, &Session, 3, 6, OS_EOK, admissions, LIMIT, &Progress) == 0);
-    b = Payload(OP(EVENT_BATCH_ADMITTED), MESSAGE_FLAG_EVENT, HEADER + 72 + 24 * LIMIT);
+    // OPEN carries both pools, and each keeps its place.
+    struct ctt_netadapter_pool pools[2] = {{ .slot_size = 2048, .slot_count = 32 }, { .slot_size = 4096, .slot_count = 128 }};
+    pools[0].buffer.token.export_id = 71;
+    pools[1].buffer.token.export_id = 72;
+    assert(ctt_netadapter_open(NULL, NULL, 9, 1, CTT_NETADAPTER_FEATURE_TX_CHECKSUM, 1500, 3, &pools[0], &pools[1]) == 0);
+    b = Payload(OP(OPEN), MESSAGE_FLAG_SYNC, Length);
+    assert(deserialize_uint32(&b) == 9 && deserialize_uint32(&b) == 1);
+    assert(deserialize_uint64(&b) == CTT_NETADAPTER_FEATURE_TX_CHECKSUM);
+    assert(deserialize_uint32(&b) == 1500 && deserialize_uint32(&b) == 3);
+    for (uint32_t i = 0; i < 2; ++i) {
+        struct ctt_netadapter_pool pool;
+        deserialize_ctt_netadapter_pool(&b, &pool);
+        assert(pool.buffer.token.export_id == 71 + i && pool.slot_size == pools[i].slot_size);
+        assert(pool.slot_count == pools[i].slot_count);
+    }
+    assert(!b.error && b.index == b.limit);
+
+    assert(ctt_netadapter_event_batch_admitted_single(NULL, PEER, &Session, 6, OS_EOK, admissions, LIMIT, &Progress) == 0);
+    b = Payload(OP(EVENT_BATCH_ADMITTED), MESSAGE_FLAG_EVENT, HEADER + 64 + ADMISSION_BYTES * LIMIT);
     Dispatch(OP(EVENT_BATCH_ADMITTED), &b); assert(!b.error && b.index == b.limit);
     // Both live pushes and replay chunks use the same bounded batched encoding.
     for (uint32_t request = 0; request <= 9; request += 9) {
@@ -229,16 +246,16 @@ int main(void)
     memcpy(Wire + HEADER + 24, &malicious_count, 4);
     b = (gracht_buffer_t){ .data = Wire, .index = HEADER, .limit = Length };
     Dispatch(OP(EVENT_COMPLETIONS), &b); assert(b.error && Calls == calls);
-    assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, 9, records, LIMIT + 1, &Progress) == -1);
-    assert(errno == EMSGSIZE); // LIMIT + 1 records would exceed the mandatory envelope
-    assert(ctt_netadapter_event_drain_end_single(NULL, PEER, &Session, 9, OS_EOK, 5, 5 + LIMIT, LIMIT, 5 + LIMIT, &Progress) == 0);
+    assert(ctt_netadapter_event_completions_single(NULL, PEER, &Session, 9, records, TOO_MANY, &Progress) == -1);
+    assert(errno == EMSGSIZE);
+    assert(ctt_netadapter_event_drain_end_single(NULL, PEER, &Session, 9, OS_EOK, 5, 5 + LIMIT, LIMIT, 5 + LIMIT, &Link, OS_EDEVFAULT, &Progress) == 0);
     RequestId = 9;
-    b = Payload(OP(EVENT_DRAIN_END), MESSAGE_FLAG_EVENT, HEADER + 88);
+    b = Payload(OP(EVENT_DRAIN_END), MESSAGE_FLAG_EVENT, HEADER + 116);
     Dispatch(OP(EVENT_DRAIN_END), &b); assert(!b.error && b.index == b.limit);
     assert(ctt_netadapter_event_ack_progress_single(NULL, PEER, &Session, &Ack, OS_EOK, &Progress) == 0);
     b = Payload(OP(EVENT_ACK_PROGRESS), MESSAGE_FLAG_EVENT, HEADER + 68);
     Dispatch(OP(EVENT_ACK_PROGRESS), &b); assert(!b.error && b.index == b.limit);
     assert(Calls == 5);
-    puts("netadapter v3 generated contract tests passed");
+    puts("netadapter generated contract tests passed");
     return 0;
 }

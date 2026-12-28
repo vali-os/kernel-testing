@@ -4,7 +4,7 @@
 #include "handle_set_stubs.h"
 #undef CreateGlobalHandle
 #include "../kernel/memory/space/private.h"
-#include <arch/x86/memory.h>
+#include <x86/memory.h>
 #include <machine.h>
 #include <stdio.h>
 #include <stdlib.h>

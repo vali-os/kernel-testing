@@ -800,9 +800,46 @@ __TestPortDisabled(void)
          "cannot be disabled blocks the next setup passed");
 }
 
+// Ports far above 16, as the SuperSpeed root ports of an Intel controller are. The
+// last port that fits is USB_MAX_PORTS - 1.
+static void
+__TestHighPorts(void)
+{
+    static const int ports[] = { 16, 25, USB_MAX_PORTS - 1 };
+    uuid_t           hub;
+    uuid_t           hubDeviceId;
+    uuid_t           device;
+
+    for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+        __Start();
+        hub = __AddHub(TEST_CONTROLLER, ports[i]);
+        CHECK(UsbCoreHubsGet(hub)->PortAddress == ports[i]);
+        device = __AddDevice(hub, ports[i]);
+        CHECK(UsbCoreHubsFindDevice(device, &hubDeviceId) == UsbCoreHubsGetPort(UsbCoreHubsGet(hub), (uint8_t)ports[i]));
+        CHECK(hubDeviceId == hub && __CountReserved() == 2);
+
+        // The hub goes, and the device behind it first.
+        __Unplug(TEST_CONTROLLER, ports[i]);
+        UsbCorePortEvent(TEST_CONTROLLER, (uint8_t)ports[i]);
+        CHECK(!strcmp(g_steps, "D101 U101 D100 U100 ") && __CountReserved() == 0);
+        CHECK(g_errors == 0 && g_warnings == 0);
+        __End();
+    }
+
+    // The next port is refused with one error, and nothing is set up on it.
+    __Start();
+    g_deviceClass = USB_CLASS_HID;
+    __Plug(TEST_CONTROLLER, USB_MAX_PORTS);
+    UsbCorePortEvent(TEST_CONTROLLER, USB_MAX_PORTS);
+    CHECK(g_errors == 1 && __CountReserved() == 0);
+    __End();
+    puts("usbd subtree: devices on ports above 16 are set up, found and removed passed");
+}
+
 int
 main(void)
 {
+    __TestHighPorts();
     __TestDriverEnded();
     __TestPortDisabled();
     __TestPull();

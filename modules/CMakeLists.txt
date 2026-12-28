@@ -15,7 +15,8 @@ if (VALI_ROCKER_SELFTEST)
     add_subdirectory(rocker)
 endif ()
 
-if (VALI_PCI_INTX_SELFTEST)
+# The SMEP self-test is a mode of the EDU INTx driver.
+if (VALI_PCI_INTX_SELFTEST OR VALI_X86_SMEP_SELFTEST)
     add_subdirectory(edu-intx)
 endif ()
 
@@ -25,4 +26,13 @@ endif ()
 
 if (VALI_IOMMU_TESTDEV_SELFTEST)
     add_subdirectory(iommu-testdev)
+    # The UEFI program that gives the kernel a DMAR table with a reserved memory entry
+    # for the test device. It is no driver and is in no image of the build.
+    if (VALI_ARCH STREQUAL "amd64" AND BOOTLOADER_UEFI)
+        add_subdirectory(../uefi/dmar-swap dmar-swap)
+    endif ()
+endif ()
+
+if (VALI_PCI_ACPI_NODE_SELFTEST)
+    add_subdirectory(pci-acpi-node)
 endif ()

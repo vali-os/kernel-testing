@@ -27,6 +27,9 @@ FLAGS = ['-std=gnu11', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-fms-extensi
          '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-Wno-unused-function', '-Wno-unused-parameter',
          '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
+# The options of the second build. inputtest_test.c knows the time.
+SCREEN_ARGUMENTS = '120 screen'
+
 # The longest time that a compiler or the test may take. It only ends a run that hangs.
 HANG_SECONDS = 1200
 
@@ -121,7 +124,23 @@ MUTATIONS = (
      '                  question->DriverId, errno);\n'),
     ('the subscription is not noted', 'inputtest.c',
      '        InputDevicesSubscribed(&g_test.Devices, question->DriverId);\n', ''),
-    ('the test ends early', 'inputtest.c', '#define __TEST_SECONDS    60U', '#define __TEST_SECONDS    59U'),
+    ('the test ends early', 'options.h', '#define INPUT_OPTIONS_SECONDS     60U', '#define INPUT_OPTIONS_SECONDS     59U'),
+    ('the time of the options is ignored', 'inputtest.c', 'start + g_test.Options.Seconds * 1000U', 'start + 60U * 1000U'),
+    ('the lines for a screen are trace lines', 'inputtest.c', 'OSSYSLOGLEVEL_DEBUG : OSSYSLOGLEVEL_TRACE',
+     'OSSYSLOGLEVEL_TRACE : OSSYSLOGLEVEL_TRACE'),
+    ('the lines for a serial port are debug lines', 'inputtest.c', 'OSSYSLOGLEVEL_DEBUG : OSSYSLOGLEVEL_TRACE',
+     'OSSYSLOGLEVEL_DEBUG : OSSYSLOGLEVEL_DEBUG'),
+    ('every move has a line on a screen', 'inputtest.c', '} else if (g_test.Options.Output == InputOutputSerial) {', '} else {'),
+    ('the moves are not summed up', 'inputtest.c', 'device->Moves.X += relX;', 'device->Moves.X = relX;'),
+    ('the moves are logged again', 'inputtest.c',
+     '        g_test.Devices.Devices[i].Moves = (struct InputMoves) { 0 };\n', ''),
+    ('a device that did not move has a line', 'inputtest.c', 'if (moves.Events != 0) {', 'if (true) {'),
+    ('the last moves are lost', 'inputtest.c', '(now >= nextMoves || now >= end)', '(now >= nextMoves && now < end)'),
+    ('the moves have a line each second', 'inputtest.c', '#define __MOVES_MS 2000U', '#define __MOVES_MS 5U'),
+    ('no time is taken', 'options.c', 'seconds == 0 || ', ''),
+    ('any time is taken', 'options.c', ' || seconds > INPUT_OPTIONS_SECONDS_MAX', ''),
+    ('a sign is taken', 'options.c', "    if (line[0] < '0' || line[0] > '9') {\n        return false;\n    }\n", ''),
+    ('an unknown word is taken', 'options.c', "    } else if (end[0] != '\\0') {\n        return false;\n    }", '    }'),
     ('the test ends late', 'inputtest.c', 'end - now < INPUT_DEVICES_ASK_MS ? end - now : INPUT_DEVICES_ASK_MS',
      'INPUT_DEVICES_ASK_MS + 7U'),
     ('the subscriptions are kept', 'inputtest.c', 'i < g_test.Devices.DriverCount; i++', 'i < 0U; i++'),
@@ -143,9 +162,18 @@ def generate(directory):
 
 
 def build_and_run(program, protocols, work):
-    """Builds the test with the program in a directory. Returns its result."""
+    """Builds and runs the test with the program in a directory: without options, and with those for
+    a screen. Returns the first result that failed, or the last one."""
+    result = build_and_run_once(program, protocols, work, [])
+    if result.returncode == 0:
+        print(result.stdout, end='')
+        result = build_and_run_once(program, protocols, work, [f'-D{PROGRAM.arguments_define}="{SCREEN_ARGUMENTS}"'])
+    return result
+
+
+def build_and_run_once(program, protocols, work, options):
     binary = work / 'inputtest-host'
-    command = [os.environ.get('CC', 'clang')] + FLAGS + ['-isystem', str(protocols), '-I' + str(program)]
+    command = [os.environ.get('CC', 'clang')] + FLAGS + options + ['-isystem', str(protocols), '-I' + str(program)]
     command += ['-I' + str(ROOT / path) for path in (
         'librt/libos/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
     # Only internal/_utils.h comes from here. Every other header of libc is the host's.

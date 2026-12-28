@@ -28,9 +28,9 @@ def main():
             if f"ctt_netadapter_{operation}_result(" in client.read_text():
                 raise AssertionError(f"{operation} must not require a synchronous result")
         header = (output / "ctt_netadapter_service_client.h").read_text()
-        for retired in ("post_rx", "submit_tx", "start", "stop", "ack_batches", "ack_completions", "drain_completions"):
+        for retired in ("get_link", "register_pool", "unregister_pool", "configure", "prepare_run", "start_run", "stop_run"):
             if f"ctt_netadapter_{retired}(" in header:
-                raise AssertionError(f"retired v1 method {retired} was regenerated")
+                raise AssertionError(f"retired method {retired} was regenerated")
         # ASan retains protocol callback tables as instrumented globals even if
         # the harness never registers them. Supply aborting server callbacks
         # using their generated signatures, not duplicates of the schema.

@@ -90,6 +90,8 @@ Arm64GicSelfTest(void)
     uint64_t deadline;
     uint64_t frequency = GetMachine()->Processor.PlatformData.CounterFrequency;
 
+    // Any free SGI. The line of a software interrupt is its table index.
+    descriptor.Line = INTERRUPT_NONE;
     descriptor.Pin = INTERRUPT_NONE;
     descriptor.Vectors[0] = INTERRUPT_NONE;
     descriptor.ResourceTable.Handler = __Ipi;
@@ -106,7 +108,7 @@ Arm64GicSelfTest(void)
     spi.AcpiConform = descriptor.AcpiConform;
     distributor = Arm64MapDevice(g_arm64Platform.Gic.Distributor, g_arm64Platform.Gic.DistributorLength);
     assert(distributor != 0);
-    previous = InterruptEnable();
+    previous = ArchIrqStateEnable();
 
     for (round = 1; round <= TEST_ROUNDS; round++) {
         // Waiting after every target detects misrouting and lost repeated SGIs.
@@ -143,7 +145,7 @@ Arm64GicSelfTest(void)
         assert(__atomic_load_n(&g_ipis[cpu], __ATOMIC_ACQUIRE) == TEST_ROUNDS);
     }
     assert(__atomic_load_n(&g_spis, __ATOMIC_ACQUIRE) == TEST_ROUNDS);
-    InterruptRestoreState(previous);
+    ArchIrqStateRestore(previous);
     assert(InterruptUnregister(spiId) == OS_EOK);
     assert(InterruptUnregister(ipiId) == OS_EOK);
     WARNING("GIC SELFTEST PASS: %u CPUs, repeated IPIs, SPI mask/unmask, physical timer",

@@ -190,14 +190,14 @@ ThreadName(
 }
 
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
     g_interruptsEnabled = 1;
     return 0;
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = (irqstate_t)g_interruptsEnabled;
 

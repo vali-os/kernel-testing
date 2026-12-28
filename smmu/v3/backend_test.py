@@ -147,7 +147,7 @@ def prepare(output):
                                                        "unit-base.c")]
     paths += [ROOT / IOMMU / name for name in ("unit.c", "unit_internal.h")]
     paths += [ROOT / ("kernel/memory/dma/space/" + name) for name in
-              ("private.h", "iova.h")]
+              ("private.h", "translated.h", "iova.h")]
     paths += [ROOT / "testing/smmu/model_support.h"]
     for source in paths:
         target = output / source.relative_to(ROOT)

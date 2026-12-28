@@ -28,14 +28,14 @@ import backend_test
 
 ROOT = backend_test.ROOT
 UNITS = Path("kernel/arch/x86/iommu/units.c")
-HOOKS = Path("kernel/arch/x86/components/iommu.c")
-SEGMENT_HOOK = Path("kernel/arch/x86/components/acpi-pci.c")
+HOOKS = Path("kernel/arch/x86/iommu/iommu.c")
+SEGMENT_HOOK = Path("kernel/arch/x86/firmware/acpi/acpi-pci.c")
 BOOT_UNITS = Path("kernel/memory/dma/iommu/boot-units.c")
-MEMORY_MAP = Path("kernel/arch/x86/components/memory-map.c")
+MEMORY_MAP = Path("kernel/arch/x86/memory/memory-map.c")
 OPTION = "-DVALI_X86_IOMMU"
 RESERVED_OPTION = "-DVALI_X86_IOMMU_RESERVED_MEMORY"
 # What the test builds next to the files that backend_test.py copies.
-EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/include/x86/iommu/units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
+EXTRA_FILES = (UNITS, Path("kernel/arch/x86/iommu/include/x86/iommu-units.h"), Path("kernel/arch/x86/iommu/dmar.c"),
                Path("kernel/arch/x86/iommu/dmar.h"), HOOKS, SEGMENT_HOOK, BOOT_UNITS, MEMORY_MAP,
                Path("kernel/memory/dma/iommu/start.h"),
                Path("testing/iommu/boot_units_fakes.inc"), Path("testing/vtd/units_test.c"))
@@ -59,14 +59,14 @@ MUTATIONS = (
      ".Segment = entry->Segment,", ".Segment = 7,"),
     # Start rules.
     ("unreadable unit not refused", UNITS,
-     "    if (status != OS_EOK) {\n        return __UnitUnreadable;\n    }\n", ""),
+     "    if (record->ReadStatus != OS_EOK) {\n        return __UnitUnreadable;\n    }\n", ""),
     ("unreadable unit takes the DMA of its segment", UNITS,
-     "        return __UnitUnreadable;", "        record->FirmwareState = VTDFirmwareTranslating;\n"
+     "        return __UnitUnreadable;", "        record->Firmware.State = VTDFirmwareTranslating;\n"
      "        return __UnitUnreadable;"),
     ("translating unit named as in use", UNITS,
-     "    if (record->FirmwareState == VTDFirmwareTranslating) {\n        return __UnitTranslating;\n    }\n", ""),
+     "    if (record->Firmware.State == VTDFirmwareTranslating) {\n        return __UnitTranslating;\n    }\n", ""),
     ("unit in use started", UNITS,
-     "    if (record->FirmwareState != VTDFirmwareIdle) {\n        return __UnitInUse;\n    }\n", ""),
+     "    if (record->Firmware.State != VTDFirmwareIdle) {\n        return __UnitInUse;\n    }\n", ""),
     ("reserved memory ignored", UNITS,
      "if (reservedMemory != 0 && !__MAP_RESERVED_MEMORY) {", "if (false) {"),
     ("reserved memory listed without the option", UNITS,
@@ -105,8 +105,8 @@ MUTATIONS = (
      "reason == __UnitTranslating ? \"no DMA route\" : \"direct DMA\"",
      "reason != __UnitTranslating ? \"no DMA route\" : \"direct DMA\""),
     ("unit added to another segment", UNITS,
-     "        if (g_catalogue.Units[i].Segment != segment) {\n            continue;\n        }\n\n        status = DMA",
-     "        if (g_units[i].Result != __UnitCreated) {\n            continue;\n        }\n\n        status = DMA"),
+     "        if (g_catalogue.Units[i].Segment != segment) {\n            continue;\n        }\n\n        __Pass",
+     "        if (g_units[i].Result != __UnitCreated) {\n            continue;\n        }\n\n        __Pass"),
     ("refused add ignored", UNITS,
      "            __DestroyUnit(i);\n            g_units[i].Result = __UnitAddFailed;\n            continue;\n", ""),
     ("refused unit not freed", UNITS,
@@ -211,11 +211,11 @@ MUTATIONS = (
     ("namespace device of a translating unit ignored", UNITS,
      "== __NO_UNIT ? OS_EOK : OS_ENOTSUPPORTED;", "== __NO_UNIT ? OS_EOK : OS_EOK;"),
     ("namespace devices refused behind a unit that does not translate", UNITS,
-     "if (g_units[i].FirmwareState == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
+     "if (g_units[i].Firmware.State == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
      "if (g_units[i].NamespaceDevices != 0) {"),
     ("namespace devices refused for every translating unit", UNITS,
-     "if (g_units[i].FirmwareState == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
-     "if (g_units[i].FirmwareState == VTDFirmwareTranslating) {"),
+     "if (g_units[i].Firmware.State == VTDFirmwareTranslating && g_units[i].NamespaceDevices != 0) {",
+     "if (g_units[i].Firmware.State == VTDFirmwareTranslating) {"),
     ("no line for the namespace devices", UNITS,
      "    if (namespaceIndex != __NO_UNIT) {", "    if (false) {"),
     # The calls the boot unit list makes.
@@ -247,6 +247,97 @@ MUTATIONS = (
      "return X86IommuUnitsGetPciSegmentRoute(segment, routeOut);",
      "(void)segment;\n    *routeOut = (OSFirmwareDmaRoute_t) { .Status = OS_EOK, .Flags = ACPI_PCI_DMA_DIRECT,\n"
      "        .TableCoherent = 1, .AddressLimit = UINT64_MAX };\n    return OS_EOK;"),
+)
+# Mutations of the report. Both builds with VALI_X86_IOMMU must reject them.
+MUTATIONS_REPORT = (
+    # When the report comes and what it covers.
+    ("report always logged", UNITS, "    if (__IsReportNeeded()) {", "    if (true) {"),
+    ("report never logged", UNITS, "    if (__IsReportNeeded()) {", "    if (false) {"),
+    ("no report for a reserved memory entry", UNITS,
+     "    if (g_catalogue.ReservedMemoryCount != 0) {\n        return true;\n    }\n", ""),
+    ("no report for a unit that was not added", UNITS,
+     "        if (g_units[i].Result != __UnitAdded) {\n            return true;\n        }\n", ""),
+    ("report for the first unit only", UNITS,
+     "            __ReportUnit(i);\n            __ReportReservedMemory(i);\n",
+     "            __ReportUnit(0);\n            __ReportReservedMemory(0);\n"),
+    ("report without the units", UNITS, "            __ReportUnit(i);\n", ""),
+    ("report without the reserved memory", UNITS, "            __ReportReservedMemory(i);\n", ""),
+    ("report changes a decision", UNITS,
+     "            __ReportUnit(i);\n", "            __ReportUnit(i);\n            g_units[i].Result = __UnitInUse;\n"),
+    ("report writes a register", UNITS,
+     "            __ReportUnit(i);\n",
+     "            extern uintptr_t X86MapDevice(uint64_t physical, uint64_t length);\n"
+     "            __ReportUnit(i);\n"
+     "            VTDTestWrite32(X86MapDevice(g_catalogue.Units[0].RegisterBase, 0x1000), 0x34U, 1U);\n"),
+    ("report logged before the decisions", UNITS,
+     "    for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {\n        if (!__IsSegmentDecided(i)) {",
+     "    for (uint32_t i = 0; i < g_catalogue.UnitCount; i++) {\n        __ReportUnit(i);\n"
+     "        if (!__IsSegmentDecided(i)) {"),
+    # The lines of a unit.
+    ("unreadable unit described", UNITS,
+     "    if (record->ReadStatus != OS_EOK) {\n        WARNING(", "    if (false) {\n        WARNING("),
+    ("unmapped registers called all ones", UNITS,
+     "return \"its registers can't be mapped\";", "return \"its status register reads as all ones\";"),
+    ("status of all ones called unmapped", UNITS,
+     "return \"its status register reads as all ones\";", "return \"its registers can't be mapped\";"),
+    ("capability registers swapped in the line", UNITS,
+     "            (unsigned long long)report->Capability, (unsigned long long)report->ExtendedCapability,",
+     "            (unsigned long long)report->ExtendedCapability, (unsigned long long)report->Capability,"),
+    ("line without the status register", UNITS, "entry->Segment, report->GlobalStatus,", "entry->Segment, 0U,"),
+    ("line of a running unit says nothing", UNITS,
+     "            idle ? \" nothing\" : \"\",", "            \" nothing\","),
+    ("translation not in the line", UNITS, "report->TranslationOn ? \" translation\" : \"\"", "\"\""),
+    ("queue not in the line", UNITS, "report->QueueOn ? \" queue\" : \"\"", "\"\""),
+    ("interrupt remapping not in the line", UNITS,
+     "report->RemappingOn ? \" interrupt-remapping\" : \"\"", "\"\""),
+    ("protected memory not in the line", UNITS,
+     "report->ProtectedMemoryOn ? \" protected-memory\" : \"\"", "\"\""),
+    ("capabilities of all ones described", UNITS, "    if (!report->CapabilitiesValid) {", "    if (false) {"),
+    ("missing queue not in the line", UNITS, "report->HasQueue ? \"a\" : \"no\"", "\"a\""),
+    ("4 level tables not looked at", UNITS,
+     "    if (report->Walks3Levels && report->Walks4Levels) {", "    if (report->Walks3Levels) {"),
+    ("3 level tables not in the line", UNITS,
+     "    if (report->Walks3Levels) {\n        return \"only 3\";\n    }\n", ""),
+    ("4 level tables not in the line", UNITS,
+     "report->Walks4Levels ? \"only 4\" : \"neither 3 nor 4\"", "\"neither 3 nor 4\""),
+    ("write buffer flushes not in the line", UNITS,
+     "report->NeedsBufferFlush ? \"needs\" : \"needs no\"", "\"needs no\""),
+    ("missing pass through not in the line", UNITS, "report->PassesThrough ? \"can\" : \"can't\"", "\"can\""),
+    ("write drain not looked at", UNITS,
+     "    if (report->DrainsReads && report->DrainsWrites) {", "    if (report->DrainsReads) {"),
+    ("read drain not in the line", UNITS,
+     "    if (report->DrainsReads) {\n        return \"drains only reads\";\n    }\n", ""),
+    ("write drain not in the line", UNITS,
+     "report->DrainsWrites ? \"drains only writes\" : \"drains nothing\"", "\"drains nothing\""),
+    # The lines of the reserved memory.
+    ("reserved memory of other units reported", UNITS,
+     "        if (status == OS_ENOENT) {\n            continue;\n        }\n        if (status != OS_EOK) {\n"
+     "            ERROR(\"__ReportReservedMemory:", "        if (status != OS_EOK && status != OS_ENOENT) {\n"
+     "            ERROR(\"__ReportReservedMemory:"),
+    ("first range reported for every entry", UNITS,
+     "__ReportReservedRange(unitIndex, &g_catalogue.ReservedMemory[i]);",
+     "__ReportReservedRange(unitIndex, &g_catalogue.ReservedMemory[0]);"),
+    ("range at the end of the address space classified", UNITS,
+     "    if (memory->End == UINT64_MAX) {", "    if (false) {"),
+    ("only the first page of a reported range classified", UNITS,
+     "    status = ArchFirmwareClassifyMemory(memory->Base, (size_t)(memory->End - memory->Base + 1), &classification);\n"
+     "    if (status != OS_EOK) {\n        ERROR(\"__ReportReservedRange:",
+     "    status = ArchFirmwareClassifyMemory(memory->Base, 0x1000, &classification);\n"
+     "    if (status != OS_EOK) {\n        ERROR(\"__ReportReservedRange:"),
+    ("unlisted memory called listed", UNITS,
+     "    if (classification.Listing == FirmwareMemoryVisibilityNone) {", "    if (false) {"),
+    ("firmware RAM called kernel RAM", UNITS, "return \"firmware RAM\";", "return \"kernel RAM\";"),
+    ("kernel RAM called firmware RAM", UNITS, "return \"kernel RAM\";", "return \"firmware RAM\";"),
+    ("reserved memory called firmware RAM", UNITS,
+     "return \"reserved or device memory\";", "return \"firmware RAM\";"),
+    ("base of the range named as the entry", UNITS,
+     "__MemoryClassText(classification.Class), classification.EntryType,\n"
+     "            (unsigned long long)classification.EntryAddress);",
+     "__MemoryClassText(classification.Class), classification.EntryType,\n"
+     "            (unsigned long long)memory->Base);"),
+    ("no memory map type in the line", UNITS,
+     "__MemoryClassText(classification.Class), classification.EntryType,",
+     "__MemoryClassText(classification.Class), 0U,"),
 )
 # Mutations that only the build without the option can reject.
 MUTATIONS_OFF = (
@@ -316,10 +407,14 @@ MUTATIONS_RESERVED = (
      "if (classification.Class == FirmwareMemoryClassKernelRam ||\n"
      "        classification.Listing == FirmwareMemoryVisibilityNone) {"),
     ("only the first page classified", UNITS,
-     "(size_t)(memory->End - memory->Base + 1)", "(size_t)0x1000"),
+     "(size_t)(memory->End - memory->Base + 1), &classification);\n    if (status != OS_EOK) {\n"
+     "        ERROR(\"__CheckReservedRam:", "(size_t)0x1000, &classification);\n    if (status != OS_EOK) {\n"
+     "        ERROR(\"__CheckReservedRam:"),
     ("last page not classified", UNITS,
-     "(size_t)(memory->End - memory->Base + 1)", "(size_t)(memory->End - memory->Base > 0xFFF ?\n"
-     "        memory->End - memory->Base + 1 - 0x1000 : 0x1000)"),
+     "(size_t)(memory->End - memory->Base + 1), &classification);\n    if (status != OS_EOK) {\n"
+     "        ERROR(\"__CheckReservedRam:", "(size_t)(memory->End - memory->Base > 0xFFF ?\n"
+     "        memory->End - memory->Base + 1 - 0x1000 : 0x1000), &classification);\n    if (status != OS_EOK) {\n"
+     "        ERROR(\"__CheckReservedRam:"),
     ("rule for the limits reported as kernel RAM", UNITS,
      "        return __UnitReservedLimit;", "        return __UnitReservedRam;"),
     ("rule for the interrupt addresses reported as the limits", UNITS,
@@ -356,6 +451,43 @@ MUTATIONS_RESERVED = (
     ("too many reserved ranges called success", UNITS,
      "              capacity, requester->Segment, requester->Id, status);\n        return status;",
      "              capacity, requester->Segment, requester->Id, status);\n        return OS_EOK;"),
+    # The functions that are passed through.
+    ("no function handed to a unit", UNITS, "        __PassFirmwareFunctions(i);\n", ""),
+    ("bridge passed through", UNITS,
+     "        if (device->Type != X86DmarDeviceEndpoint || device->PathLength != 1) {",
+     "        if (device->PathLength != 1) {"),
+    ("function behind a bridge taken for one on the root bus", UNITS,
+     "        if (device->Type != X86DmarDeviceEndpoint || device->PathLength != 1) {",
+     "        if (device->Type != X86DmarDeviceEndpoint) {"),
+    ("I/O APIC taken for a function", UNITS,
+     "        if (device->Type != X86DmarDeviceEndpoint && device->Type != X86DmarDeviceBridge) {\n",
+     "        if (false) {\n"),
+    ("functions of other units passed through", UNITS,
+     "        if (foundIndex != unitIndex) {\n            continue;\n        }\n\n        if (device",
+     "        if (device"),
+    ("functions of segment 0 for every unit", UNITS,
+     "            &g_catalogue,\n            memory->Segment,\n            device->StartBus,",
+     "            &g_catalogue,\n            0,\n            device->StartBus,"),
+    ("function without its bus", UNITS,
+     "(uint16_t)((device->StartBus << __REQUESTER_BUS_SHIFT) |", "(uint16_t)("),
+    ("function listed twice", UNITS,
+     "        if (functions->RequesterIDs[i] == requesterID) {\n            return;\n        }\n", ""),
+    ("only the first entry gives functions", UNITS,
+     "        status = __ListFirmwareFunctions(unitIndex, &g_catalogue.ReservedMemory[i], &functions);",
+     "        status = __ListFirmwareFunctions(unitIndex, &g_catalogue.ReservedMemory[0], &functions);"),
+    ("no warning about devices behind a bridge", UNITS, "    if (unlisted != 0) {", "    if (false) {"),
+    ("warning about devices of other units behind a bridge", UNITS,
+     "        if (foundIndex != unitIndex) {\n            continue;\n        }\n\n        if (device",
+     "        if (foundIndex != unitIndex && device->PathLength == 1) {\n            continue;\n        }\n\n"
+     "        if (device"),
+    ("no warning about too many functions", UNITS, "    if (functions.LeftOut != 0) {", "    if (false) {"),
+    ("one function less than the limit", UNITS,
+     "    if (functions->Count == VTD_MAX_PASS_THROUGH) {", "    if (functions->Count == VTD_MAX_PASS_THROUGH - 1U) {"),
+    ("empty list handed to a unit", UNITS,
+     "    if (functions.Count == 0) {\n        return;\n    }\n\n    // The backend names",
+     "    // The backend names"),
+    ("missing ability logged as an error", UNITS,
+     "    if (status != OS_EOK && status != OS_ENOTSUPPORTED) {", "    if (status != OS_EOK) {"),
     ("hook lists no reserved memory", HOOKS,
      "    return X86IommuUnitsGetReservedMemory(requester, ranges, capacity, countOut);",
      "    (void)capacity;\n    *countOut = 0;\n    return OS_EOK;"),
@@ -386,7 +518,13 @@ def build(output, options):
              # A mutation can leave a local variable or a helper unused.
              "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
-    flags += ["-I" + str(output / "kernel/arch/x86/iommu/include")]
+    flags += ["-I" + str(output / "kernel/arch/x86/iommu/include"),
+              "-I" + str(output / "kernel/arch/x86/iommu/vtd/include"),
+              "-I" + str(output / "kernel/arch/x86/cpu/include"),
+              "-I" + str(ROOT / "kernel/arch/x86/cpu/include"),
+              "-I" + str(ROOT / "kernel/arch/x86/memory/include"),
+              "-I" + str(ROOT / "kernel/arch/x86/iommu/include"),
+              "-I" + str(ROOT / "kernel/arch/x86/iommu/vtd/include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
@@ -430,7 +568,9 @@ def compile_target(output):
              "-std=gnu11", "-fms-extensions", "-ffreestanding",
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
-    for directory in ("kernel/include", "kernel/arch/x86/iommu/include", "boot/include",
+    for directory in ("kernel/include", "kernel/arch/x86/cpu/include",
+                      "kernel/arch/x86/memory/include", "kernel/arch/x86/iommu/include",
+                      "kernel/arch/x86/iommu/vtd/include", "boot/include",
                       "librt/libc/include", "librt/libos/include",
                       "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
@@ -442,7 +582,7 @@ def compile_target(output):
         subprocess.run(flags + [target] + options + ["-c", str(ROOT / source), "-o", str(output / "units.obj")],
                        check=True)
     header = output / "header.c"
-    header.write_text('#include "' + str(ROOT / "kernel/arch/x86/iommu/include/x86/iommu/units.h") + '"\n')
+    header.write_text('#include "' + str(ROOT / "kernel/arch/x86/iommu/include/x86/iommu-units.h") + '"\n')
     subprocess.run(flags + [amd64, "-fsyntax-only", str(header)], check=True)
     print("x86 IOMMU units: AMD64 and i386 production compilation and standalone header passed", flush=True)
 
@@ -458,6 +598,8 @@ def main():
         compile_target(Path(temporary))
         if args.mutation_check:
             mutations = [([OPTION], mutation) for mutation in MUTATIONS]
+            mutations += [([OPTION], mutation) for mutation in MUTATIONS_REPORT]
+            mutations += [([OPTION, RESERVED_OPTION], mutation) for mutation in MUTATIONS_REPORT]
             mutations += [([], mutation) for mutation in MUTATIONS_OFF]
             mutations += [([OPTION, RESERVED_OPTION], mutation) for mutation in MUTATIONS_RESERVED]
             for index, (options, mutation) in enumerate(mutations):

@@ -103,7 +103,7 @@ __Deliver(void)
         g_interruptsOn = 0;
         g_depth++;
         __Log("take", (uint32_t)vector);
-        X86InterruptHandle(&g_context, vector);
+        X86InterruptHandle(&g_context, (uint32_t)vector);
         CHECK(!g_interruptsOn);
         g_depth--;
         __Log("iret", (uint32_t)vector);
@@ -132,7 +132,6 @@ ApicSetTaskPriority(
 // The EOI takes the highest vector out of service.
 void
 ArchInterruptAcknowledge(
-    _In_ int      source,
     _In_ uint32_t tableIndex)
 {
     // The handlers and the EOI run at the vector that is handled.
@@ -144,7 +143,7 @@ ArchInterruptAcknowledge(
 }
 
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
     irqstate_t previous = (irqstate_t)g_interruptsOn;
 
@@ -155,7 +154,7 @@ InterruptEnable(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = (irqstate_t)g_interruptsOn;
 
@@ -246,12 +245,14 @@ InterruptReadExit(void)
 {
 }
 
-// No slot has a handler entry and no thread ends, so none of these is reached.
+// Dispatch asks for the table before it looks for a handler.
 InterruptFunctionTable_t*
 GetFastInterruptTable(void)
 {
-    abort();
+    return NULL;
 }
+
+// No slot has a handler entry and no thread ends, so none of these is reached.
 
 void
 InterruptBusHandlerInvoke(
@@ -261,7 +262,7 @@ InterruptBusHandlerInvoke(
     abort();
 }
 
-int
+void
 InterruptHandleOneShot(
     _In_ InterruptTableEntry_t* slot,
     _In_ SystemInterrupt_t*     first)

@@ -17,36 +17,53 @@ SOURCES = ("testing/page_fault_commit_test.c", HANDLER)
 
 # debug.c gets these from the kernel's own C library headers. The panic code in
 # it prints int and handle values with the native integer formats. The context
-# of a fault is only used for tracing. The test replaces memset to see the range
-# before it is written. That function checks for NULL, so the sanitizer must not.
+# of a fault is only used for tracing.
 FLAGS = ("-include", "stdarg.h", '-DPRIuIN="zu"', '-DPRIiIN="zi"', "-Wno-format",
-         "-Wno-unused-parameter", "-Dmemset=TestMemset",
-         "-fno-sanitize=nonnull-attribute")
+         "-Wno-unused-parameter", "-Wno-unused-function")
 
-COMMIT = ("                memorySpace,\n"
-          "                pageAddress,\n")
-ZERO = "                memset((void*)pageAddress, 0, pageSize);"
+CLEAN = "    } else if (descriptor->Attributes & MAPPING_CLEAN) {\n"
+COMMIT_CLEAN = "        oserr = __CommitZeroedPage(memorySpace, pageAddress, descriptor->Attributes);\n"
+ZERO = """    oserr = ArchMmuZeroFrame(frame, attributes);
+    if (oserr != OS_EOK) {
+        ERROR("__CommitZeroedPage: ArchMmuZeroFrame 0x%" PRIxIN " failed: %u", frame, oserr);
+        FreePhysicalMemory(1, &frame);
+        return oserr;
+    }
+"""
+RESULT = "        // OS_EEXISTS means that another thread was first, and its page stays\n        FreePhysicalMemory(1, &frame);\n"
+END = "        }\n    }\n    return oserr;\n}\n\nstatic oserr_t\n__MapFaultingAddress("
+FIXED = "            MAPPING_PHYSICAL_FIXED\n"
 
-# Each mutation breaks one rule. The name says which. Every replaced text occurs
-# exactly once in debug.c.
+# Each mutation breaks one rule: (name, (replaced text, new text), ...). Every replaced
+# text occurs exactly once in debug.c.
 MUTATIONS = (
-    ("the offset in the page zeroed as an address", ZERO,
-     "                memset((void*)(address & (pageSize - 1)), 0, pageSize);"),
-    ("zeroed from the fault address", ZERO,
-     "                memset((void*)address, 0, pageSize);"),
-    ("only the rest of the page zeroed", ZERO,
-     "                memset((void*)address, 0, pageSize - (address - pageAddress));"),
-    ("fault address committed", COMMIT, COMMIT.replace("pageAddress", "address")),
-    ("page of another thread zeroed", "        if (oserr == OS_EOK) {\n            // If the mapping",
-     "        if (oserr == OS_EOK || oserr == OS_EEXISTS) {\n            // If the mapping"),
-    ("read-only page zeroed", "if (!readOnly && shouldClean) {", "(void)readOnly;\n            if (shouldClean) {"),
-    ("every page zeroed", "if (!readOnly && shouldClean) {", "(void)shouldClean;\n            if (!readOnly) {"),
-    ("clean page not zeroed", "if (!readOnly && shouldClean) {", "if (!readOnly && shouldClean && false) {"),
+    ("committed first and zeroed through the address of the program (the code from before 2026-12-28)",
+     (COMMIT_CLEAN, """        uintptr_t physicalAddress;
+        oserr = MemorySpaceCommit(memorySpace, pageAddress, &physicalAddress, pageSize, 0, 0);
+        if (oserr == OS_EOK && !(descriptor->Attributes & MAPPING_READONLY)) {
+            memset((void*)pageAddress, 0, pageSize);
+        }
+""")),
+    ("frame zeroed after the commit", (ZERO, ""),
+     (END, END.replace("    return oserr;", "    (void)ArchMmuZeroFrame(frame, attributes);\n    return oserr;"))),
+    ("clean page not zeroed", (ZERO, "    (void)attributes;\n")),
+    ("read-only page not zeroed", (CLEAN, CLEAN.replace("MAPPING_CLEAN)", "MAPPING_CLEAN && !(descriptor->Attributes & MAPPING_READONLY))"))),
+    ("every page zeroed", (CLEAN, "    } else if (true) {\n")),
+    ("memory type not passed on", (COMMIT_CLEAN, COMMIT_CLEAN.replace("descriptor->Attributes", "0"))),
+    ("another frame committed than the one that was zeroed", (FIXED, "            0\n")),
+    ("frame lost when another thread was first", (RESULT, RESULT.replace("FreePhysicalMemory", "if (oserr != OS_EEXISTS) FreePhysicalMemory"))),
+    ("frame lost when the page is gone", (RESULT, RESULT.replace("FreePhysicalMemory", "if (oserr == OS_EEXISTS) FreePhysicalMemory"))),
+    ("frame given back although it is in use", (END, END.replace("    return oserr;", "    if (oserr == OS_EOK) FreePhysicalMemory(1, &frame);\n    return oserr;"))),
+    ("frame lost when it cannot be zeroed", (ZERO, ZERO.replace("        FreePhysicalMemory(1, &frame);\n", ""))),
+    ("frame committed although it was not zeroed", (ZERO, "    (void)ArchMmuZeroFrame(frame, attributes);\n")),
+    ("fault address committed for a clean page", (COMMIT_CLEAN, COMMIT_CLEAN.replace("pageAddress", "address"))),
+    ("fault address committed for another page", ("                memorySpace,\n                pageAddress,\n",
+                                                 "                memorySpace,\n                address,\n")),
     ("trap page committed before its handler runs (the code from before 2026-12-27)",
-     "        return OSPAGEFAULT_RESULT_TRAP;", "        result = OSPAGEFAULT_RESULT_TRAP;"),
-    ("trap page not reported", "        return OSPAGEFAULT_RESULT_TRAP;", "        return OSPAGEFAULT_RESULT_MAPPED;"),
-    ("trap page treated like any other", "descriptor->Attributes & MAPPING_TRAPPAGE", "false"),
-    ("page of another thread is a fault", "    if (oserr == OS_EEXISTS) {", "    if (false) {"),
+     ("        return OSPAGEFAULT_RESULT_TRAP;", "        result = OSPAGEFAULT_RESULT_TRAP;")),
+    ("trap page not reported", ("        return OSPAGEFAULT_RESULT_TRAP;", "        return OSPAGEFAULT_RESULT_MAPPED;")),
+    ("trap page treated like any other", ("descriptor->Attributes & MAPPING_TRAPPAGE", "false")),
+    ("page of another thread is a fault", ("    if (oserr == OS_EEXISTS) {", "    if (false) {")),
 )
 
 
@@ -59,11 +76,14 @@ def main():
         return
 
     original = (ROOT / HANDLER).read_text()
-    for name, old, new in MUTATIONS:
-        assert original.count(old) == 1, name
+    for name, *replacements in MUTATIONS:
+        mutated = original
+        for old, new in replacements:
+            assert mutated.count(old) == 1, name
+            mutated = mutated.replace(old, new)
         with tempfile.TemporaryDirectory(prefix="vali-page-fault-mutation-") as directory:
             source = Path(directory) / "debug.c"
-            source.write_text(original.replace(old, new))
+            source.write_text(mutated)
             run_host_test("page-fault-commit-mutant", HEADER, (*SOURCES, str(source)), FLAGS,
                           mutation=name, replaced=HANDLER)
             print("Rejected mutation:", name, flush=True)

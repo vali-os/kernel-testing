@@ -28,6 +28,21 @@ writes how many messages were dropped. The summary comes last, so it is not lost
 
 To see a device arrive or leave, plug one in or out within the 60 seconds.
 
+## On a machine without a serial port
+
+syslogd draws the log on the screen, from debug level up, and the screen holds few lines. For such
+a machine the image is built with `--arguments "<seconds> screen"`, for example `"1200 screen"`:
+
+- The lines of the test are debug lines. Without the option they are trace lines, which the screen
+  does not show.
+- The test listens for the given time, at most 3600 seconds.
+- The moves of 2 seconds share one line. Every key and every button still has its own. While
+  nothing is touched, nothing scrolls, so take the hands off before a photo.
+
+```
+inputtest: device 23: 214 pointer events, moved x 180, y -42, z 0
+```
+
 ## Output
 
 ```
@@ -98,6 +113,7 @@ From reading `modules/input/hid-common/report_handler.c` on 2026-12-26:
 | `modifiers.c`, `modifiers.h` | The state of shift, control and alt. |
 | `key_names.c`, `key_names.h` | The names of the key codes. |
 | `summary.c`, `summary.h` | The counts, and the rule for the last line. |
+| `options.c`, `options.h` | The time to listen, and whether the lines are for a screen. |
 | `inputtest.yaml` | The service manifest. |
 
 ## Building it

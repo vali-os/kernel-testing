@@ -33,7 +33,7 @@ TestGateMutex(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     bool previous = g_irqDisabled;
     g_irqDisabled = true;
@@ -41,7 +41,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     irqstate_t state)
 {
     assert(g_irqDisabled);

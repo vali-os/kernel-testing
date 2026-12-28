@@ -21,25 +21,27 @@ import re
 import subprocess
 import tempfile
 
+import x86_modules
+
 ROOT = Path(__file__).resolve().parents[1]
 CPU = 'kernel/components/cpu.c'
 THREADS = 'kernel/threads/threads.c'
 MACHINE = 'kernel/machine.c'
-X86_CPU = 'kernel/arch/x86/components/cpu.c'
-X64_IRQ = 'kernel/arch/x86/x64/_irq.s'
-X32_IRQ = 'kernel/arch/x86/x32/_irq.s'
+X86_CPU = x86_modules.source('cpu', 'cpu.c')
+X64_IRQ = x86_modules.source('exceptions', 'irq-x64.s')
+X32_IRQ = x86_modules.source('exceptions', 'irq-x32.s')
 ARM64_CPU = 'kernel/arch/aarch64/cpu/cpu.c'
 
 # The files with an idle loop. Each has one.
 IDLE_LOOPS = (CPU, THREADS, MACHINE)
 
-DISABLE = '    (void)InterruptDisable();\n'
+DISABLE = '    (void)ArchIrqStateDisable();\n'
 ACTIVE = '        InterruptSetActiveStatus(1);\n'
 INACTIVE = '        InterruptSetActiveStatus(0);\n'
 CHECK = '    if (core->PendingFinish != UUID_INVALID) {\n'
 NO_CHECK = '    if (0) {\n'
 MARKED_FINISH = ACTIVE + '        __FinishPendingThread(core);\n' + INACTIVE
-ENABLE = '    (void)InterruptEnable();\n'
+ENABLE = '    (void)ArchIrqStateEnable();\n'
 # The same check, for a place after the halt.
 LATE_CHECK = DISABLE + CHECK + MARKED_FINISH + '    }\n' + ENABLE
 HALT = '    ArchProcessorIdle();\n'

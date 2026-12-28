@@ -421,7 +421,7 @@ SpinlockReleaseIrq(
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_interruptsOn;
 
@@ -435,7 +435,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     irqstate_t previous = g_interruptsOn;
@@ -1143,6 +1143,42 @@ __TestSignalToWaitingThread(void)
     CHECK(atomic_load(&g_objects[0].State) == STATE_QUEUED);
 }
 
+// The target is on its way into a wait when the signal comes. Its call ends early and
+// takes the signal before the message arrives. The message must not break the wait of the
+// next system call, as no handler would run for that.
+static void
+__TestSignalTakenBeforeMessage(void)
+{
+    Context_t systemCall;
+
+    __Reset(0);
+    memset(&systemCall, 0, sizeof(systemCall));
+    CONTEXT_IP(&systemCall) = USER_ADDRESS;
+    CONTEXT_IP(&g_threadContext) = KERNEL_ADDRESS;
+    g_cores[0].InterruptRegisters = NULL;
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK && g_frames == 1);
+
+    // The next call waits now.
+    g_threadIsRunning = 0;
+    __HandleFunctions(0);
+    CHECK(atomic_load(&g_objects[0].State) == STATE_BLOCKED);
+    __CheckSignalsDone(1);
+
+    // The same when the sender has not raised the count for a taken signal yet.
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    CHECK(SignalProcessQueued(&g_thread, &systemCall) == OS_EOK && g_frames == 2);
+    atomic_store(&g_thread.Signaling.Pending, -1);
+    __HandleFunctions(0);
+    CHECK(atomic_load(&g_objects[0].State) == STATE_BLOCKED);
+    atomic_store(&g_thread.Signaling.Pending, 0);
+
+    // A signal that is still queued breaks the wait.
+    CHECK(__SignalFromCore(1) == OS_EOK);
+    __HandleFunctions(0);
+    CHECK(atomic_load(&g_objects[0].State) == STATE_QUEUED && __QueuedSignals() == 1);
+}
+
 // A failed interrupt leaves the message queued with its reference. The callback
 // runs when the core handles its next function interrupt.
 static void
@@ -1211,6 +1247,7 @@ main(void)
     RUN(__TestBusyMappings());
     RUN(__TestSignalInInterrupt());
     RUN(__TestSignalToWaitingThread());
+    RUN(__TestSignalTakenBeforeMessage());
     RUN(__TestSignalWithFailedInterrupt());
     RUN(__TestSendersToSeveralCores());
 #undef RUN

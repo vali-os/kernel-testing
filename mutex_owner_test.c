@@ -18,8 +18,8 @@ uuid_t SchedulerObjectGetAffinity(SchedulerObject_t* s) { CHECK(0); return 0; }
 SystemCpuCore_t* CpuCoreCurrent(void) { CHECK(0); return NULL; }
 uuid_t CpuCoreId(SystemCpuCore_t* c) { CHECK(0); return 0; }
 SystemMachine_t* GetMachine(void) { return &machine; }
-irqstate_t InterruptDisable(void) { return 0; }
-irqstate_t InterruptRestoreState(irqstate_t s) { return 0; }
+irqstate_t ArchIrqStateDisable(void) { return 0; }
+irqstate_t ArchIrqStateRestore(irqstate_t s) { return 0; }
 void SpinlockConstruct(Spinlock_t* l) { memset(l, 0, sizeof(*l)); }
 void SpinlockAcquire(Spinlock_t* l) {}
 void SpinlockRelease(Spinlock_t* l) {}

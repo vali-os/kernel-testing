@@ -35,9 +35,9 @@
 
 #ifndef GDT_SOURCE
 #if defined(__i386__)
-#define GDT_SOURCE "../kernel/arch/x86/x32/gdt.c"
+#define GDT_SOURCE "../kernel/arch/x86/descriptors/gdt-x32.c"
 #else
-#define GDT_SOURCE "../kernel/arch/x86/x64/gdt.c"
+#define GDT_SOURCE "../kernel/arch/x86/descriptors/gdt-x64.c"
 #endif
 #endif
 

@@ -22,9 +22,9 @@
  * against a fake page table, a fake physical page allocator and a fake handle
  * table. Each mapped page gets a model view: the virtual address the kernel
  * returns is a host window, cacheable or non-cacheable as the mapping flags
- * ask. So the zeroing in __CommitMapping and the writes of the test reach the
- * model as writes through those mappings. The fake CpuDataCache* functions
- * apply cache maintenance to the model.
+ * ask. So the writes of the test reach the model as writes through those
+ * mappings. The kernel zeroes pages before it maps them (ArchMmuZeroFrame).
+ * The fake CpuDataCache* functions apply cache maintenance to the model.
  *
  * The main scenario is page reuse. A previous owner writes pages through an
  * ordinary (cached) mapping and frees them. Its writes are still dirty lines in
@@ -46,6 +46,7 @@
 
 #include <arch/mmu.h>
 #include <arch/utils.h>
+#include <ds/streambuffer.h>
 #include <futex.h>
 #include <handles/global.h>
 #include <handles/handle.h>
@@ -171,6 +172,7 @@ static _Alignas(4096) uint8_t g_windows[VIRTUAL_PAGES][PAGE];
 static struct __VirtualSlot   g_slots[VIRTUAL_PAGES];
 static paddr_t                g_freePages[PHYSICAL_PAGES];
 static int                    g_freePageCount;
+static int                    g_failMappingAt = -1; // The page whose mapping fails, or -1.
 static struct __Handle        g_handles[HANDLE_LIMIT];
 static uuid_t                 g_nextHandle;
 static struct __CacheCall     g_cacheCalls[CACHE_CALL_LIMIT];
@@ -652,6 +654,30 @@ FreePhysicalMemory(
     }
 }
 
+// SHMCreate can name a buffer and can make an IPC buffer. This test does neither.
+oserr_t
+RegisterHandlePath(
+    _In_ uuid_t      handleId,
+    _In_ const char* path)
+{
+    (void)handleId;
+    (void)path;
+    assert(!"no buffer of this test has a name");
+    return OS_ENOTSUPPORTED;
+}
+
+void
+streambuffer_construct(
+    _In_ streambuffer_t* stream,
+    _In_ size_t          capacity,
+    _In_ unsigned int    options)
+{
+    (void)stream;
+    (void)capacity;
+    (void)options;
+    assert(!"this test creates no IPC buffer");
+}
+
 // The end of an IPC buffer wakes waiting senders. This test creates no IPC buffer.
 oserr_t
 FutexWake(
@@ -736,8 +762,26 @@ CpuDataCacheCleanInvalidate(
     }
 }
 
-// Maps each page and starts its model view. __CommitMapping zeroes the pages
-// right after this call returns, so the zeroing is a write through the view.
+// Zeroes a page before it is mapped, through the kernel's cached alias as on AArch64. The
+// lines of an uncached page are written back and dropped. The control run leaves the cache
+// work out, so it writes past the cache.
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    if (!(flags & MAPPING_NOCACHE)) {
+        CacheModelWriteValue(frame, CacheModelAccessCacheable, 0, PAGE);
+    } else if (g_cacheWork == __CacheWorkDone) {
+        CacheModelWriteValue(frame, CacheModelAccessCacheable, 0, PAGE);
+        CacheModelCleanInvalidate(frame, PAGE);
+    } else {
+        CacheModelWriteValue(frame, CacheModelAccessNonCacheable, 0, PAGE);
+    }
+    return OS_EOK;
+}
+
+// Maps each page and starts its model view.
 oserr_t
 ArchMmuSetVirtualPages(
     _In_  MemorySpace_t* memorySpace,
@@ -755,6 +799,9 @@ ArchMmuSetVirtualPages(
     assert(attributes & MAPPING_COMMIT);
     access = (attributes & MAPPING_NOCACHE) ? CacheModelAccessNonCacheable : CacheModelAccessCacheable;
     for (int i = 0; i < pageCount; i++) {
+        if (i == g_failMappingAt) {
+            return OS_EINCOMPLETE;
+        }
         slot = __SlotOf(startAddress + (vaddr_t)i * PAGE);
         assert(g_slots[slot].State == __SlotReserved);
         assert(physicalAddressValues[i] != 0);
@@ -1505,6 +1552,40 @@ __TestCachedPolicy(void)
     puts("uncached storage: the cached policy creates ordinary SHM with no cache work");
 }
 
+/**
+ * @brief Creates ordinary committed SHM whose mapping fails after some pages.
+ * The memory space takes the pages, and it takes them into the list of the
+ * buffer. So both could give them back, and each page must go back once. The
+ * allocator checks that.
+ */
+static void
+__TestCommittedCreationFails(void)
+{
+    static const unsigned int flags[] = { SHM_COMMIT, SHM_COMMIT | SHM_CLEAN };
+    SHMHandle_t               handle;
+    oserr_t                   status;
+
+    for (size_t i = 0; i < SIZEOF_ARRAY(flags); i++) {
+        for (int installed = 0; installed < BUFFER_PAGES; installed++) {
+            __ResetFixture();
+            memset(&handle, 0, sizeof(handle));
+            g_failMappingAt = installed;
+            status = SHMCreate(
+                &(SHM_t) {
+                    .Flags = flags[i],
+                    .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE,
+                    .Size = BUFFER_SIZE
+                },
+                &handle
+            );
+            g_failMappingAt = -1;
+            assert(status == OS_EINCOMPLETE);
+            assert(__LiveHandles() == 0 && g_freePageCount == PHYSICAL_PAGES);
+        }
+    }
+    puts("committed SHM: a failed creation gives every page back once");
+}
+
 int
 main(void)
 {
@@ -1518,6 +1599,7 @@ main(void)
     __TestCloneDeviceType();
     __TestLazyCommitRefused();
     __TestCreationFailures();
+    __TestCommittedCreationFails();
     __TestCachedPolicy();
     puts("uncached storage: checked with the cache contents model");
     return 0;

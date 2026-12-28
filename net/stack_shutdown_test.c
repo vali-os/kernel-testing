@@ -6,8 +6,6 @@
  */
 
 #include "net_test.h"
-#include "bridge_hooks.h"
-#include "wire/bridge/bridge-private.h"
 #include "core/core-private.h"
 #include <pthread.h>
 #include <sched.h>
@@ -204,76 +202,6 @@ TestPausedSubmitter(void)
     CHECK_OK(NetCoreDestroy(fixture.Core));
 }
 
-static atomic_bool g_offerPaused;
-static atomic_bool g_offerRelease;
-static atomic_bool g_offerAccepted;
-static uint8_t     g_frame[64];
-
-static void
-PauseReceiver(void)
-{
-    atomic_store(&g_offerPaused, true);
-    while (!atomic_load(&g_offerRelease)) {
-        sched_yield();
-    }
-}
-
-static void*
-PausedReceiver(void* argument)
-{
-    NetCore_t*           core = argument;
-    NetAdapterRxPacket_t packet = { .Data = g_frame, .Length = sizeof(g_frame) };
-
-    atomic_store(&g_offerAccepted, NetTestOfferRx(NetCoreGetBridge(core), 1, 0, 1, &packet));
-    return NULL;
-}
-
-// A receive hook has passed the admission check and has not taken a record
-// yet. Shutdown must not report idle until the hook is done and its buffer
-// has been drained. Otherwise the worker leaves while a buffer still arrives.
-static void
-TestPausedReceiver(void)
-{
-    NetCoreConfig_t    config;
-    NetCore_t*         core;
-    NetAdapterStatus_t status = { .State = NET_ADAPTER_RUNNING, .Mtu = 1500, .Mac = { 2, 0, 0, 0, 0, 1 } };
-    NetAdapterRxPacket_t other = { .Data = g_frame, .Length = sizeof(g_frame) };
-    NetBridgeStats_t   stats;
-    pthread_t          thread;
-    uint32_t           i;
-
-    MakeConfig(&config);
-    CHECK_OK(NetCoreCreate(&config, &core));
-    NetTestOnState(NetCoreGetBridge(core), 1, 0, 1, &status);
-    NetBridgeTestOfferPause = PauseReceiver;
-    CHECK(pthread_create(&thread, NULL, PausedReceiver, core) == 0);
-    while (!atomic_load(&g_offerPaused)) {
-        sched_yield();
-    }
-
-    for (i = 0; i < 100; i++) {
-        CHECK_STATUS(OS_EBUSY, NetCoreShutdown(core));
-    }
-    CHECK_STATUS(OS_EBUSY, NetCoreDestroy(core));
-    // Admission is closed now, so no other hook gets in.
-    CHECK(!NetTestOfferRx(NetCoreGetBridge(core), 1, 0, 1, &other));
-
-    atomic_store(&g_offerRelease, true);
-    CHECK(pthread_join(thread, NULL) == 0);
-    NetBridgeTestOfferPause = NULL;
-
-    // The hook that was already inside took its buffer. It is drained and
-    // given back before the stack is idle.
-    CHECK(atomic_load(&g_offerAccepted));
-    CHECK_STATUS(OS_EBUSY, NetCoreDestroy(core));
-    for (i = 0; i < 100 && NetCoreShutdown(core) != OS_EOK; i++) {
-    }
-    CHECK_OK(NetCoreShutdown(core));
-    NetBridgeGetStats(NetCoreGetBridge(core), &stats);
-    CHECK(stats.RxAccepted == 1 && stats.RxRefusedStopped == 1);
-    CHECK_OK(NetCoreDestroy(core));
-}
-
 int
 main(void)
 {
@@ -284,7 +212,6 @@ main(void)
 
     TestRefusedDestroyKeepsStackUsable();
     TestPausedSubmitter();
-    TestPausedReceiver();
     memset(&config, 0, sizeof(config));
     config.Packets = (NetPacketConfig_t) {
         .MaxPackets = 8, .MaxExternal = 2, .MaxPacketBytes = 2048,

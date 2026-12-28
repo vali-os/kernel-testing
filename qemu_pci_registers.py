@@ -15,13 +15,16 @@ A spec names what is cleared, as BUS:SLOT.FUNCTION:NAME in hex. NAME is one of:
                    its command register are 0.
   unset            a bridge as after a reset: no forwarding, and 0 in the registers of
                    both memory windows, which reads as windows at 0.
+  d3               a function is switched off: the power state in its power management
+                   register is D3. QEMU then answers no access to its BARs, and
+                   keeps the values of its registers.
 
 This file starts no guest. qemu_pci_registers_test.py checks it without QEMU.
 """
 import re
 import time
 
-SPEC = re.compile(r'([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7]):(bar[0-5]|memory-window|prefetch-window|forwarding|unset)')
+SPEC = re.compile(r'([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7]):(bar[0-5]|memory-window|prefetch-window|forwarding|unset|d3)')
 
 # The first line of the kernel. The loader has ended the boot services by then.
 STOP_LINE = 'Kernel.Base'
@@ -34,6 +37,14 @@ DATA_PORT = 0xcfc
 
 # The command register, with the status register in the upper half.
 COMMAND = 0x04
+# The bit in the upper half that says that there is a capability list, the register
+# with the start of the list, and the ID of the power management capability. Its
+# control register is 4 bytes in.
+CAPABILITY_LIST = 0x00100000
+CAPABILITY_POINTER = 0x34
+CAPABILITY_POWER = 0x01
+POWER_CONTROL = 4
+POWER_STATE_D3 = 0x3
 # I/O, memory and bus mastering.
 COMMAND_FORWARDING = 0x7
 
@@ -49,7 +60,7 @@ def parse_spec(text):
     match = SPEC.fullmatch(text)
     if match is None or int(match[2], 16) > 31:
         raise ValueError(f'{text!r} is not BUS:SLOT.FUNCTION:NAME with a NAME of bar0 to bar5, memory-window, '
-                         'prefetch-window, forwarding or unset')
+                         'prefetch-window, forwarding, unset or d3')
     return int(match[1], 16), int(match[2], 16), int(match[3]), match[4]
 
 
@@ -87,6 +98,21 @@ class ConfigPorts:
         self.monitor(f'o /w {DATA_PORT:#x} {value:#x}')
 
 
+def _find_power_control(ports, function):
+    """Returns the offset of the power management control register."""
+    if not ports.read(function, COMMAND) & CAPABILITY_LIST:
+        raise RuntimeError('the function has no capability list')
+    offset = ports.read(function, CAPABILITY_POINTER) & 0xfc
+    for _ in range(48):
+        if offset < 0x40:
+            break
+        entry = ports.read(function, offset)
+        if entry & 0xff == CAPABILITY_POWER:
+            return offset + POWER_CONTROL
+        offset = entry >> 8 & 0xfc
+    raise RuntimeError('the function has no power management capability')
+
+
 def _writes(ports, function, name):
     """Lists (register, value, bits that must read back) for one spec."""
     everything = 0xffffffff
@@ -108,6 +134,10 @@ def _writes(ports, function, name):
         return _writes(ports, function, 'forwarding') + [
             (MEMORY_WINDOW, 0, everything), (PREFETCH_WINDOW, 0, 0xfff0fff0), (PREFETCH_BASE_UPPER, 0, everything),
             (PREFETCH_LIMIT_UPPER, 0, everything)]
+
+    if name == 'd3':
+        register = _find_power_control(ports, function)
+        return [(register, ports.read(function, register) & ~POWER_STATE_D3 | POWER_STATE_D3, POWER_STATE_D3)]
 
     index = int(name[3:])
     register = 0x10 + 4 * index
@@ -190,7 +220,19 @@ def _bridge_was_changed(text, function, name):
     return re.search(rf'PCI {re.escape(function)} {line}', text) is not None
 
 
-def check_log(text, specs, expected=None):
+def _check_power(text, function, method):
+    """Checks what deviced logged about a function that was switched off. method says that
+    its ACPI node has a _PS0 that switches it on. The line must be there once and at the level
+    that the screen shows. Without _PS0 the power register does the work."""
+    how = '_PS0 ran, the power register was not needed' if method else 'no _PS0, the power register was written'
+    lines = re.findall(rf'\[(\w+)-[^\]]*\] PCI {re.escape(function)} (is switched on from D[^\r\n]*)', text)
+    wanted = rf'is switched on from D3: {re.escape(how)}, BARs written: [0-5][0-5 ]*'
+    if len(lines) != 1 or lines[0][0] != 'debug' or not re.fullmatch(wanted, lines[0][1]):
+        return [f'expected one debug line that {function} is switched on from D3 ({how}): {lines}']
+    return []
+
+
+def check_log(text, specs, expected=None, power_method=False):
     """Checks what deviced logged about each spec. Returns the problems. A
     cleared BAR must be reported as missing because it has no address. deviced
     names a bridge with a closed window only when a BAR behind it needed the
@@ -199,11 +241,15 @@ def check_log(text, specs, expected=None):
     opened. A bridge without forwarding must have a line that says that it is on, also when a BAR
     behind it was reported. Each
     BAR that was reported must have an outcome: a new address, a function that no longer
-    decodes, or a BAR that stays. expected names the one that all of them must have."""
+    decodes, or a BAR that stays. expected names the one that all of them must have.
+    power_method says that a function in D3 has a _PS0 (_check_power)."""
     problems = []
     for spec in specs:
         bus, slot, number, name = parse_spec(spec)
         function = f'0:{bus}:{slot}.{number}'
+        if name == 'd3':
+            problems += _check_power(text, function, power_method)
+            continue
         if name.startswith('bar'):
             # The size and the kind are not known here.
             line = rf'PCI ({re.escape(function)}) BAR({name[3:]}) is missing: (I/O|memory)[^\n]* at 0x0, not assigned'

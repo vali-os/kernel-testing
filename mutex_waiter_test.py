@@ -11,8 +11,8 @@ FLAG = "        __SetFlags(mutex, MUTEX_FLAG_PENDING);\n"
 LOOP = "    for (;;) {\n"
 RETRY = "        if (__TryQuickLock(mutex, &owner) == OS_EOK) {\n            // Nobody"
 CLEAR = "            if (list_front(&mutex->BlockQueue) == NULL) {\n"
-DISABLE = "    intStatus = InterruptDisable();\n"
-RESTORE = "    InterruptRestoreState(intStatus);\n"
+DISABLE = "    intStatus = ArchIrqStateDisable();\n"
+RESTORE = "    ArchIrqStateRestore(intStatus);\n"
 SLEEPS = "A waiter sleeps on a free mutex: wait %d, "
 
 

@@ -72,7 +72,7 @@ oserr_t ScMapThreadMemoryRegion(uuid_t, uintptr_t, void**, void**);
 
 #define PAGE            4096UL
 #define PAGE_LIMIT      0x10000
-#define HEAP_LIMIT      8
+#define HEAP_LIMIT      64
 #define FRAME_BASE      0x80000000UL
 #define HEAP_BASE       0x500000000000UL
 #define HEAP_SIZE       (PAGE_LIMIT * PAGE)
@@ -117,6 +117,7 @@ struct __Page {
 enum __FrameState {
     __FrameFree,
     __FrameAllocated,
+    __FrameZeroed,
     __FrameMapped,
     __FrameCleared, // The entry is gone, but a CPU can still use the translation.
     __FrameSynced
@@ -147,6 +148,8 @@ static struct __HeapRange g_heapRanges[HEAP_LIMIT];
 static vaddr_t            g_nextHeapAddress;
 static bool               g_heapEmpty;
 static bool               g_failMapping;
+static bool               g_failZeroing;
+static int                g_installLimit; // Page table entries that can still be made, or -1.
 static bool               g_failPageList;
 static paddr_t            g_nextFrame;
 static int                g_framesInUse;
@@ -589,7 +592,8 @@ FreePhysicalMemory(
 
     for (int i = 0; i < pageCount; i++) {
         frame = __FindFrame(pages[i]);
-        assert(frame->State == __FrameAllocated || frame->State == __FrameSynced);
+        assert(frame->State == __FrameAllocated || frame->State == __FrameZeroed ||
+               frame->State == __FrameSynced);
         frame->State = __FrameFree;
     }
     g_framesInUse -= pageCount;
@@ -624,6 +628,38 @@ ArchMmuSyncCode(
     assert(!"no code is written in this test");
 }
 
+// Nobody may use a frame that is zeroed now, so it has no mapping yet.
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    assert(flags & MAPPING_CLEAN);
+    assert(__FindFrame(frame)->State == __FrameAllocated);
+    if (g_failZeroing) {
+        return OS_EINVALPARAMS;
+    }
+    __FindFrame(frame)->State = __FrameZeroed;
+    return OS_EOK;
+}
+
+// Another thread can use a frame as soon as it is mapped. So the frame of a clean page must
+// be zeroed by then, and nobody pays for zeroing any other one.
+static void
+__MapFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    enum __FrameState state = __FindFrame(frame)->State;
+
+    if (flags & MAPPING_CLEAN) {
+        assert(state == __FrameZeroed);
+    } else {
+        assert(state != __FrameZeroed);
+    }
+    __FindFrame(frame)->State = __FrameMapped;
+}
+
 static struct __Page*
 __FindPage(
     _In_ vaddr_t address)
@@ -647,9 +683,13 @@ __AddPage(
     if (__FindPage(address) != NULL) {
         return OS_EEXISTS;
     }
+    if (g_installLimit == 0) {
+        return OS_EINCOMPLETE;
+    }
+    g_installLimit -= g_installLimit > 0 ? 1 : 0;
     g_pages[(address - HEAP_BASE) / PAGE] = (struct __Page) { state, frame, flags };
     if (state == __PageCommitted) {
-        __FindFrame(frame)->State = __FrameMapped;
+        __MapFrame(frame, flags);
     }
     return OS_EOK;
 }
@@ -717,7 +757,7 @@ ArchMmuCommitVirtualPage(
         page->State = __PageCommitted;
         page->Frame = physicalAddresses[i];
         page->Flags |= MAPPING_COMMIT;
-        __FindFrame(page->Frame)->State = __FrameMapped;
+        __MapFrame(page->Frame, page->Flags);
         (*pagesComittedOut)++;
     }
     return OS_EOK;
@@ -745,7 +785,10 @@ ArchMmuClearVirtualPages(
             return OS_ENOENT;
         }
         if (page->State == __PageCommitted && !(page->Flags & MAPPING_PERSISTENT)) {
-            freedAddresses[(*freedAddressesCountOut)++] = page->Frame;
+            // A caller that keeps the frames gives no list.
+            if (freedAddresses != NULL) {
+                freedAddresses[(*freedAddressesCountOut)++] = page->Frame;
+            }
             *__FindFrame(page->Frame) = (struct __Frame) {
                 __FrameCleared, startAddress + (vaddr_t)i * PAGE
             };
@@ -816,14 +859,15 @@ ArchMmuSetContiguousVirtualPages(
     _In_  unsigned int   attributes,
     _Out_ int*           pagesUpdatedOut)
 {
-    (void)memorySpace;
-    (void)startAddress;
-    (void)physicalStart;
-    (void)pageCount;
-    (void)attributes;
+    oserr_t status = OS_EOK;
+
+    assert(memorySpace == &g_space && (attributes & MAPPING_COMMIT));
     *pagesUpdatedOut = 0;
-    assert(!"contiguous mappings are not used in this test");
-    return OS_ENOTSUPPORTED;
+    for (int i = 0; i < pageCount && status == OS_EOK; i++) {
+        status = __AddPage(__PageCommitted, startAddress + (vaddr_t)i * PAGE, physicalStart + (paddr_t)i * PAGE, attributes);
+        *pagesUpdatedOut += status == OS_EOK ? 1 : 0;
+    }
+    return status;
 }
 
 static void
@@ -847,6 +891,8 @@ __ResetFixture(void)
     g_nextHeapAddress = HEAP_BASE;
     g_heapEmpty = false;
     g_failMapping = false;
+    g_failZeroing = false;
+    g_installLimit = -1;
     g_failPageList = false;
     g_nextFrame = FRAME_BASE;
     g_framesInUse = 0;
@@ -1134,6 +1180,105 @@ __TestClonedStack(void)
     assert(status == OS_EOK);
     __ExpectEverythingFreed();
     puts("stack free: a cloned stack is freed the same way");
+}
+
+// A mapping that fails half way is taken back. Other cores can have used its first pages by
+// then, so they must forget them, as after an unmap.
+static void
+__TestFailedMapping(void)
+{
+    static const struct {
+        unsigned int Flags;
+        unsigned int PlacementFlags;
+    } types[] = {
+        { MAPPING_USERSPACE, MAPPING_VIRTUAL_PROCESS },
+        { MAPPING_USERSPACE | MAPPING_COMMIT, MAPPING_VIRTUAL_PROCESS },
+        { MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_CLEAN, MAPPING_VIRTUAL_PROCESS },
+        { MAPPING_USERSPACE | MAPPING_COMMIT, MAPPING_VIRTUAL_PROCESS | MAPPING_PHYSICAL_FIXED },
+        { MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_CLEAN, MAPPING_VIRTUAL_PROCESS | MAPPING_PHYSICAL_FIXED },
+        { MAPPING_USERSPACE | MAPPING_COMMIT, MAPPING_VIRTUAL_PROCESS | MAPPING_PHYSICAL_CONTIGUOUS }
+    };
+    paddr_t pages[3];
+    vaddr_t mapping;
+    oserr_t status;
+    bool    supplied;
+
+    for (size_t i = 0; i < SIZEOF_ARRAY(types); i++) {
+        for (int installed = 0; installed < 3; installed++) {
+            __ResetFixture();
+            g_installLimit = installed;
+            supplied = (types[i].PlacementFlags & MAPPING_PHYSICAL_MASK) != 0;
+            if (supplied) {
+                assert(AllocatePhysicalMemory(0, 3, &pages[0]) == OS_EOK);
+            }
+            status = MemorySpaceMap(
+                &g_space,
+                &(struct MemorySpaceMapOptions) {
+                    .SHMTag = UUID_INVALID,
+                    .Pages = &pages[0],
+                    .PhysicalStart = FRAME_BASE,
+                    .Length = 3 * PAGE,
+                    .Flags = types[i].Flags,
+                    .PlacementFlags = types[i].PlacementFlags
+                },
+                &mapping
+            );
+            assert(status == OS_EINCOMPLETE && mapping == 0 && __CountPages() == 0);
+            assert(g_pagesCleared == installed);
+
+            // One sync for exactly the pages that were there, and none for nothing.
+            assert(g_syncCalls == (installed ? 1 : 0));
+            assert(g_syncedLength == (size_t)installed * PAGE);
+            for (int j = 0; j < PAGE_LIMIT; j++) {
+                assert(g_frames[j].State != __FrameMapped && g_frames[j].State != __FrameCleared);
+            }
+
+            // Frames that the caller supplied stay with it. All others are free again, and
+            // the list names none of them any more, so nobody can free them twice.
+            assert(g_framesInUse == (supplied ? 3 : 0));
+            for (int j = 0; j < 3 && (types[i].Flags & MAPPING_COMMIT); j++) {
+                assert(pages[j] == (supplied ? FRAME_BASE + (paddr_t)j * PAGE : 0));
+            }
+        }
+    }
+    puts("failed mapping: the pages that were installed are removed on every core");
+}
+
+// Clean pages are zeroed before anybody can use them, on all three ways to get one: with the
+// mapping, by the first use, and in a stack.
+static void
+__TestCleanMemory(void)
+{
+    static const unsigned int types[] = { MEMORY_READ | MEMORY_WRITE, STACK_FLAGS };
+    void*                     memory;
+    uintptr_t                 first;
+    oserr_t                   status;
+
+    for (size_t i = 0; i < SIZEOF_ARRAY(types); i++) {
+        for (int committed = 0; committed < 2; committed++) {
+            __ResetFixture();
+            status = ScMemoryAllocate(NULL, 3 * PAGE, types[i] | MEMORY_CLEAN | (committed ? MEMORY_COMMIT : 0), &memory);
+            assert(status == OS_EOK && g_framesInUse == (committed ? 3 : 0));
+            first = (uintptr_t)memory - (types[i] & MEMORY_STACK ? 3 * PAGE : 0);
+            if (!committed) {
+                assert(__Fault(first + PAGE + 7) == OSPAGEFAULT_RESULT_MAPPED && g_framesInUse == 1);
+            }
+            assert(__FindPage(first + PAGE)->State == __PageCommitted);
+            assert(ScMemoryFree(first, 3 * PAGE) == OS_EOK);
+            __ExpectEverythingFreed();
+        }
+    }
+
+    // A page that cannot be zeroed is not mapped.
+    __ResetFixture();
+    g_failZeroing = true;
+    status = ScMemoryAllocate(NULL, 3 * PAGE, types[0] | MEMORY_CLEAN | MEMORY_COMMIT, &memory);
+    assert(status == OS_EINVALPARAMS && __CountPages() == 0 && g_framesInUse == 0);
+    status = ScMemoryAllocate(NULL, 3 * PAGE, types[0] | MEMORY_CLEAN, &memory);
+    assert(status == OS_EOK);
+    first = (uintptr_t)memory;
+    assert(__Fault(first) == OSPAGEFAULT_RESULT_FAULT && __FindPage(first)->State == __PageReserved);
+    puts("clean memory: every page is zeroed before it is mapped");
 }
 
 static void
@@ -1669,33 +1814,53 @@ __TestQueryAttributes(void)
     puts("stack free: attributes come out complete and in order");
 }
 
-// The real copies call these two last. The addresses are made up, so nothing is copied.
-void
+// The real copies call these two last. The addresses are made up, so nothing is copied. Each
+// page is looked up as the CPU does it, and the first one without memory ends the copy.
+oserr_t
 ArchCopyToUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length)
+    _In_  size_t      length,
+    _In_  bool        mayFill)
 {
+    uintptr_t      address = (uintptr_t)destination;
+    struct __Page* page;
+
+    // Filling a page takes locks. A copy that must not fill holds the lock of the mappings.
     (void)source;
-    assert(__LockIndex(&g_context.UserCopyLock) != -1);
-    g_accessAddress = (uintptr_t)destination;
+    for (size_t i = 0; i < SIZEOF_ARRAY(g_heldLocks); i++) {
+        assert(!mayFill || g_heldLocks[i] == NULL);
+    }
+    assert(mayFill || __LockIndex(&g_context.UserCopyLock) != -1);
+    g_accessAddress = address;
     g_accessLength = length;
     g_accessCalls++;
+    for (uintptr_t i = address & ~(PAGE - 1); i < address + length; i += PAGE) {
+        page = __FindPage(i);
+        if (page == NULL || page->State != __PageCommitted) {
+            return OS_EINVALPARAMS;
+        }
+    }
+    return OS_EOK;
 }
 
-void
+oserr_t
 ArchCopyFromUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length)
+    _In_  size_t      length,
+    _In_  bool        mayFill)
 {
-    ArchCopyToUser((void*)source, destination, length);
+    return ArchCopyToUser((void*)source, destination, length, mayFill);
 }
 
 oserr_t __real_MemorySpaceCopyToUser(void*, const void*, size_t);
 
-// Runs the real copies on a range. Each takes one lock, that of the mappings, and looks
-// up each page once when the range is accepted.
+static uint8_t g_largeBuffer[9 * PAGE];
+
+// Runs the real copies on a range. The two that can sleep take no lock and look up no page.
+// The one that cannot sleep tries the lock of the mappings once, and looks up each page once
+// when the range is accepted.
 static void
 __ExpectAccess(
     _In_ uintptr_t address,
@@ -1705,18 +1870,24 @@ __ExpectAccess(
     int     pages = (int)((address % PAGE + length - 1) / PAGE + 1);
     oserr_t status;
 
-    for (int direction = 0; direction < 2; direction++) {
+    for (int copy = 0; copy < 3; copy++) {
         g_accessCalls = 0;
         g_lockCalls = 0;
         g_lookups = 0;
-        if (direction == 0) {
+        if (copy == 0) {
             status = __real_MemorySpaceCopyToUser((void*)address, &g_kernelOutput[0], length);
+        } else if (copy == 1) {
+            // A failed copy clears the buffer, so it must be as large as the range.
+            status = MemorySpaceCopyFromUser(&g_largeBuffer[0], (const void*)address, length);
         } else {
-            status = MemorySpaceCopyFromUser(&g_kernelOutput[0], (const void*)address, length);
+            status = MemorySpaceTryCopyToUser((void*)address, &g_kernelOutput[0], length);
         }
         assert(status == expected);
-        assert(g_lockCalls == 1 && __LockIndex(&g_context.UserCopyLock) == -1);
-        if (expected == OS_EOK) {
+        assert(g_lockCalls == (copy == 2) && __LockIndex(&g_context.UserCopyLock) == -1);
+        if (copy != 2) {
+            assert(g_accessCalls == 1 && g_accessAddress == address && g_accessLength == length);
+            assert(g_lookups == 0);
+        } else if (expected == OS_EOK) {
             assert(g_accessCalls == 1 && g_accessAddress == address && g_accessLength == length);
             assert(g_lookups == pages);
         } else {
@@ -1798,11 +1969,172 @@ __TestCopyOverMappings(void)
     puts("stack free: a copy takes a range over several mappings");
 }
 
+// Asks for the stack of a thread and reads what the kernel logged meanwhile.
+static oserr_t
+__MapThreadStack(
+    _In_  uintptr_t stackPointer,
+    _Out_ void**    topOut,
+    _Out_ void**    pointerOut,
+    _Out_ char*     log,
+    _In_  size_t    logSize)
+{
+    FILE*   errors = stderr;
+    FILE*   file = tmpfile();
+    oserr_t status;
+    size_t  length;
+
+    assert(file != NULL);
+    stderr = file;
+    status = ScMapThreadMemoryRegion(PROCESS_THREAD, stackPointer, topOut, pointerOut);
+    stderr = errors;
+    rewind(file);
+    length = fread(log, 1, logSize - 1, file);
+    log[length] = 0;
+    fclose(file);
+    return status;
+}
+
+// Expects this many pages, from the one with the stack pointer on, and no error line.
+// processd reads up to the top and frees from the stack pointer to the top.
+static void
+__ExpectThreadStack(
+    _In_ uintptr_t stackPointer,
+    _In_ size_t    pages)
+{
+    uintptr_t      page = stackPointer & ~(PAGE - 1);
+    struct __Page* clone;
+    char           log[256];
+    void*          top = NULL;
+    void*          pointer = NULL;
+    int            pageCount = __CountPages();
+    int            allocations = list_count(&g_context.Allocations);
+    oserr_t        status;
+
+    status = __MapThreadStack(stackPointer, &top, &pointer, &log[0], sizeof(log));
+    assert(status == OS_EOK);
+    assert(log[0] == 0);
+    assert((uintptr_t)pointer % PAGE == stackPointer % PAGE);
+    assert((uintptr_t)top == (uintptr_t)pointer - stackPointer % PAGE + pages * PAGE);
+    assert(__CountPages() == pageCount + (int)pages);
+    for (size_t i = 0; i < pages; i++) {
+        clone = __FindPage((uintptr_t)pointer - stackPointer % PAGE + i * PAGE);
+        assert(clone != NULL && clone->Frame == __FindPage(page + i * PAGE)->Frame);
+    }
+    status = ScMemoryFree((uintptr_t)pointer, (uintptr_t)top - (uintptr_t)pointer);
+    assert(status == OS_EOK && __CountPages() == pageCount);
+    assert((int)list_count(&g_context.Allocations) == allocations);
+
+    // The caller needs both results. The whole clone goes when one is missing.
+    for (int copies = 0; copies < 2; copies++) {
+        top = NULL;
+        g_copiesLeft = copies;
+        status = ScMapThreadMemoryRegion(PROCESS_THREAD, stackPointer, &top, &pointer);
+        g_copiesLeft = -1;
+        assert(status == OS_EINVALPARAMS && top == NULL && __CountPages() == pageCount);
+        assert((int)list_count(&g_context.Allocations) == allocations);
+    }
+}
+
+// A stack pointer without memory is an error. The log names the thread and the address.
+static void
+__ExpectNoThreadStack(
+    _In_ uintptr_t stackPointer)
+{
+    char    log[256];
+    char    address[32];
+    void*   top = NULL;
+    void*   pointer = NULL;
+    int     pageCount = __CountPages();
+    int     allocations = list_count(&g_context.Allocations);
+    oserr_t status;
+
+    status = __MapThreadStack(stackPointer, &top, &pointer, &log[0], sizeof(log));
+    assert(status == OS_ENOENT && top == NULL && pointer == NULL);
+    assert(__CountPages() == pageCount && (int)list_count(&g_context.Allocations) == allocations);
+    snprintf(&address[0], sizeof(address), "0x%lx", (unsigned long)stackPointer);
+    assert(strstr(log, "thread 8 ") != NULL && strstr(log, address) != NULL);
+}
+
+// A crashed program gets a stack trace from the pages of its stack that have memory.
+static void
+__TestCrashedStack(void)
+{
+    struct SHMView view;
+    uintptr_t      top;
+    void*          memory;
+    oserr_t        status;
+
+    // Two pages of a job stack are in use. Nothing is mapped above the top one.
+    __ResetFixture();
+    top = __AllocateStack(STACK_SIZE, 0);
+    assert(__Fault(top - 8) == OSPAGEFAULT_RESULT_MAPPED);
+    assert(__Fault(top - PAGE - 8) == OSPAGEFAULT_RESULT_MAPPED);
+    __ExpectThreadStack(top - PAGE - 0x3b0, 2);
+    __ExpectThreadStack(top - 2 * PAGE, 2);
+    __ExpectThreadStack(top - PAGE, 1);
+    __ExpectThreadStack(top - 0x3b0, 1);
+    __ExpectThreadStack(top - 8, 1);
+
+    // The page above was never used.
+    assert(__Fault(top - 4 * PAGE + 8) == OSPAGEFAULT_RESULT_MAPPED);
+    __ExpectThreadStack(top - 4 * PAGE + 8, 1);
+
+    // The page above has no page table, which is an error of the lookup on x86.
+    g_lookupEnd = top - 3 * PAGE;
+    __ExpectThreadStack(top - 4 * PAGE + 8, 1);
+    g_lookupEnd = 0;
+
+    // The page of the stack pointer has no memory: never used, the guard page, above the
+    // stack, and without a page table.
+    __ExpectNoThreadStack(top - 3 * PAGE + 16);
+    __ExpectNoThreadStack(top - 8 * PAGE + 16);
+    __ExpectNoThreadStack(top - STACK_SIZE - 8);
+    __ExpectNoThreadStack(top);
+    g_lookupEnd = top - PAGE;
+    __ExpectNoThreadStack(top - 0x3b0);
+    g_lookupEnd = 0;
+
+    // Another mapping lies right above the stack, first private memory and then shared
+    // memory. The clone refuses a range that reaches into shared memory.
+    __ResetFixture();
+    top = __AllocateStack(STACK_SIZE, MEMORY_COMMIT);
+    __AllocateBehind(top, 2 * PAGE);
+    __ExpectThreadStack(top - 0x3b0, 1);
+    MSAllocationLookup(&g_context, top)->SHM.View = &view;
+    __ExpectThreadStack(top - 0x3b0, 1);
+    __ExpectThreadStack(top - PAGE - 0x3b0, 2);
+    MSAllocationLookup(&g_context, top)->SHM.View = NULL;
+
+    // Memory without a record, as the first stack of a thread, next to memory with one.
+    __ResetFixture();
+    status = ScMemoryAllocate((void*)HEAP_BASE, 2 * PAGE,
+                              MEMORY_READ | MEMORY_WRITE | MEMORY_COMMIT | MEMORY_FIXED, &memory);
+    assert(status == OS_EOK && MSAllocationLookup(&g_context, HEAP_BASE) == NULL);
+    __AllocateBehind(HEAP_BASE + 2 * PAGE, PAGE);
+    __ExpectThreadStack(HEAP_BASE + 24, 2);
+    __ExpectThreadStack(HEAP_BASE + PAGE + 24, 1);
+
+    // The stack ends with the last user page. The page above has memory, but not for users.
+    __ResetFixture();
+    status = ScMemoryAllocate(NULL, 4 * PAGE, MEMORY_READ | MEMORY_WRITE | MEMORY_COMMIT, &memory);
+    assert(status == OS_EOK);
+    g_nextHeapAddress = HEAP_BASE + 8 * PAGE;
+    g_machine.MemoryMap.UserCode.Start = (uintptr_t)memory;
+    g_machine.MemoryMap.UserCode.Length = 2 * PAGE;
+    g_machine.MemoryMap.UserHeap.Start = HEAP_BASE + 8 * PAGE;
+    g_machine.MemoryMap.UserHeap.Length = HEAP_SIZE - 8 * PAGE;
+    __ExpectThreadStack((uintptr_t)memory + 24, 2);
+    __ExpectThreadStack((uintptr_t)memory + PAGE + 24, 1);
+    status = ScMapThreadMemoryRegion(PROCESS_THREAD, (uintptr_t)memory + 2 * PAGE, &memory, &memory);
+    assert(status == OS_EINVALPARAMS);
+    puts("crashed stack: the pages of the stack with memory are handed over");
+}
+
 static void
 __TestThreadRegion(void)
 {
     static const uintptr_t pointers[] = {
-        KERNEL_ADDRESS, HEAP_BASE + HEAP_SIZE - 8, HEAP_BASE - PAGE, THREAD_BASE + THREAD_SIZE - PAGE
+        KERNEL_ADDRESS, HEAP_BASE + HEAP_SIZE, HEAP_BASE - 8, THREAD_BASE + THREAD_SIZE
     };
     void*   memory;
     void*   top = NULL;
@@ -1859,6 +2191,8 @@ main(void)
     __TestFaults();
     __TestOtherMemory();
     __TestClonedStack();
+    __TestCleanMemory();
+    __TestFailedMapping();
     __TestPageList();
     __TestLargeRanges();
     __TestClearError();
@@ -1871,6 +2205,7 @@ main(void)
     __TestQueryAllocation();
     __TestQueryAttributes();
     __TestCopyOverMappings();
+    __TestCrashedStack();
     __TestThreadRegion();
     return 0;
 }

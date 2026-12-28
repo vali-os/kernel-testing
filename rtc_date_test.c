@@ -1,5 +1,5 @@
 /* Read the date from fake CMOS registers with the production RTC driver
- * (kernel/arch/x86/components/cmos.c), and check the SystemTime_t it gives:
+ * (kernel/arch/x86/timer/cmos.c), and check the SystemTime_t it gives:
  * the month counts from 0, and the day of the month from 1, as the RTC gives
  * it. kernel/components/timer.c turns that into seconds since 2000, which
  * timer_clock_test.c checks.
@@ -10,10 +10,10 @@
  * CMOS RTC there must be no wall clock, and no CMOS port may be touched. */
 #define LIBC_KERNEL
 #ifndef CMOS_SOURCE
-#define CMOS_SOURCE "../kernel/arch/x86/components/cmos.c"
+#define CMOS_SOURCE "../kernel/arch/x86/timer/cmos.c"
 #endif
 #ifndef RTC_SOURCE
-#define RTC_SOURCE "../kernel/arch/x86/components/rtc.c"
+#define RTC_SOURCE "../kernel/arch/x86/timer/rtc.c"
 #endif
 #include <hpet.h>
 #include CMOS_SOURCE
@@ -44,8 +44,8 @@ static int                g_syncs;
 
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 void DebugPanic(int scope, Context_t* context, const char* message, ...) { abort(); }
-irqstate_t InterruptDisable(void) { return 1; }
-irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
+irqstate_t ArchIrqStateDisable(void) { return 1; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { return state; }
 int AcpiAvailable(void) { return ACPI_NOT_AVAILABLE; }
 oserr_t AcpiTableGetFadt(const ACPI_TABLE_FADT** fadt) { abort(); }
 bool HPETIsPresent(void) { return g_hpetPresent; }

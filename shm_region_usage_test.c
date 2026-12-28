@@ -27,7 +27,7 @@ static _Thread_local bool g_irqsDisabled;
 static _Thread_local SHMRegionAccess_t* g_endOnRestore;
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     bool previous = g_irqsDisabled;
     g_irqsDisabled = true;
@@ -35,7 +35,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     irqstate_t state)
 {
     SHMRegionAccess_t* access = g_endOnRestore;

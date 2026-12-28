@@ -182,7 +182,7 @@ __TestInterruptEvents(void)
     __CheckEmpty();
     memset(descriptor.ResourceTable.MemoryResources, 0, sizeof(descriptor.ResourceTable.MemoryResources));
 
-    // Bus completion callbacks use the same event access and lifetime checks.
+    // Bus handlers use the same event access and lifetime checks.
     CHECK(InterruptBusHandlerCreate(&callback) == OS_EOK);
     g_eventOwner = 3;
     CHECK(InterruptBusHandlerBind(callback, &descriptor.ResourceTable) == OS_ENOENT);

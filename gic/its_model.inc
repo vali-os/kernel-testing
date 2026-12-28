@@ -36,7 +36,7 @@
 // DMA domain of a function gives the doorbell page, or that it has none.
 //
 // The interrupt core is replaced by a small registry of message
-// controllers (CreateInterruptMessageController). The ITS device mutex is
+// controllers (InterruptMessageControllerCreate). The ITS device mutex is
 // replaced by a flag that must not be set twice. A test sets
 // g_interruptsOff around a backend call that runs with interrupts off, and
 // then the mutex, the heap and the pool must not be used.
@@ -454,9 +454,9 @@ MutexUnlock(
 }
 
 // The registry of the interrupt core: a duplicate identity is refused with
-// OS_EEXISTS, as kernel/interrupts/controller/controller.c does. IDs start at 1.
+// OS_EEXISTS, as kernel/interrupts/controller/message.c does. IDs start at 1.
 oserr_t
-CreateInterruptMessageController(
+InterruptMessageControllerCreate(
     _In_  const InterruptMessageControllerIdentity_t* identity,
     _In_  const struct InterruptMessageBackend*       backend,
     _Out_ uuid_t*                                     idOut)

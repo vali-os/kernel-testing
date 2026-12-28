@@ -110,8 +110,7 @@ ApicSetTaskPriority(
 
 void
 ApicSendEoi(
-    _In_ int      gsi,
-    _In_ uint32_t vector)
+    _In_ int gsi)
 {
 }
 

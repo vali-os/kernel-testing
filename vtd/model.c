@@ -63,6 +63,8 @@ char   g_lastError[512];
 char   g_firstError[512];
 size_t g_debugLines;
 char   g_lastDebug[512];
+size_t g_warnings;
+char   g_lastWarning[512];
 
 static SystemMachine_t g_machine;
 static void*           g_stack;
@@ -111,6 +113,14 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...)
         va_end(arguments);
         assert(length >= 0 && (size_t)length < sizeof(g_lastDebug));
         g_debugLines++;
+        return;
+    }
+    if (level == OSSYSLOGLEVEL_WARNING) {
+        va_start(arguments, format);
+        length = vsnprintf(g_lastWarning, sizeof(g_lastWarning), format, arguments);
+        va_end(arguments);
+        assert(length >= 0 && (size_t)length < sizeof(g_lastWarning));
+        g_warnings++;
         return;
     }
     if (level != OSSYSLOGLEVEL_ERROR) return;
@@ -307,6 +317,8 @@ void VTDModelBegin(bool cached)
     g_unmaps = g_releases = g_cacheFlushes = 0;
     g_lastError[0] = '\0';
     g_firstError[0] = '\0';
+    g_lastWarning[0] = '\0';
+    g_warnings = 0;
     g_stack = malloc(bytes);
     assert(g_stack != NULL);
     SystemMemoryConstruct(&g_machine.PhysicalMemory, VTD_MODEL_POOL_BASE, VTD_MODEL_POOL_SIZE, 4096, 0);
@@ -344,7 +356,7 @@ VTDUnit_t* VTDModelStart(void)
     return unit;
 }
 
-VTDUnit_t* VTDModelStartWith(unsigned int options)
+void VTDModelBeginWith(unsigned int options)
 {
     // SAGAW bits 12:8 and MGAW bits 21:16 of the capability register.
     const uint64_t widths = (0x1FULL << 8) | (0x3FULL << 16);
@@ -360,7 +372,39 @@ VTDUnit_t* VTDModelStartWith(unsigned int options)
         // QEMU's aw-bits=39: SAGAW 39-bit only, MGAW 38.
         VTDModelSet64(0x08, (VTDModelGet64(0x08) & ~widths) | (0x2ULL << 8) | (38ULL << 16));
     }
+    if ((options & VTD_MODEL_57BIT) != 0) {
+        VTDModelSet64(0x08, VTDModelGet64(0x08) | (0x8ULL << 8));
+    }
+    if ((options & VTD_MODEL_NO_PASS) != 0) {
+        VTDModelSet64(0x10, VTDModelGet64(0x10) & ~0x40ULL);
+    }
+}
+
+VTDUnit_t* VTDModelStartWith(unsigned int options)
+{
+    VTDModelBeginWith(options);
     return VTDModelStart();
+}
+
+void VTDModelExpectPassThrough(const uint16_t* requesterIDs, uint32_t count)
+{
+    assert(count <= VTD_MAX_PASS_THROUGH);
+    memcpy(g_vtdModel.PassThrough.RequesterIDs, requesterIDs, count * sizeof(uint16_t));
+    g_vtdModel.PassThrough.Count = count;
+}
+
+VTDUnit_t* VTDModelStartPassThrough(unsigned int options, const uint16_t* requesterIDs, uint32_t count)
+{
+    VTDDescription_t description = VTDModelDescription();
+    VTDUnit_t*       unit = NULL;
+
+    VTDModelBeginWith(options);
+    VTDModelExpectPassThrough(requesterIDs, count);
+    assert(VTDUnitCreate(&description, &unit) == OS_EOK);
+    assert(VTDUnitSetPassThrough(unit, requesterIDs, count) == OS_EOK);
+    assert(g_vtdModel.Writes == 0 && unit->Base.Memory.State == DMAIOMMUMemoryEmpty);
+    assert(VTDUnitStart(unit) == OS_EOK);
+    return unit;
 }
 
 size_t VTDModelPoolPagesInUse(VTDUnit_t* unit)

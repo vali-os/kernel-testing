@@ -4,7 +4,7 @@
 // x86 line is the GSIV that firmware gives, before any MADT override, and it
 // must have a physical vector: 0 to INTERRUPT_PHYSICAL_END -
 // INTERRUPT_PHYSICAL_BASE - 1. It also checks X86InterruptLineToTableIndex
-// (kernel/include/arch/x86/interrupts.h), which knows that range.
+// (kernel/arch/x86/interrupts/lock/include/x86/interrupt_lines.h), which knows that range.
 // interrupt_gsiv_test.py builds it with
 // FIXED_LINE_SOURCE naming the file, so it can build mutated copies. Only
 // this hook is used. The linker drops the rest of api.c, so its other

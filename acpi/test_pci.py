@@ -76,6 +76,7 @@ _Static_assert(offsetof(struct AcpiPciRoot, DmaStatus) == 12, "DMA status offset
 _Static_assert(offsetof(struct AcpiPciRoot, Dma) == 16, "DMA policy offset");
 _Static_assert(AcpiPciQueryInterrupt == 2, "existing query kinds");
 _Static_assert(AcpiPciQueryMotherboard == 3, "motherboard query kind");
+_Static_assert(AcpiPciQueryNode == 4, "node query kind");
 """)
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     for arch in ("i386", "amd64", "aarch64"):
@@ -103,7 +104,7 @@ _Static_assert(AcpiPciQueryMotherboard == 3, "motherboard query kind");
             command += arm64_modules.include_flags()
             sources += [str(ROOT / ARM64_PCI_DMA)]
         else:
-            sources += [str(ROOT / "kernel/arch/x86/components/acpi-pci.c")]
+            sources += [str(ROOT / "kernel/arch/x86/firmware/acpi/acpi-pci.c")]
         for index, path in enumerate(sources):
             # Match the kernel's ACPICA environment. Its userspace typedefs
             # have a different data model on the Vali targets.
@@ -277,7 +278,26 @@ def run_mutations(output):
         ("motherboard query with a root", "        if (query->RootId != 0) {", "        if (0) {"),
         ("motherboard query falls through", "    if (query->Type == AcpiPciQueryMotherboard) {", "    if (0) {"),
         ("motherboard not read", "    AcpiPciReadMotherboard();\n", ""),
-        ("unknown query kind accepted", "query->Type > AcpiPciQueryMotherboard ||", ""),
+        ("unknown query kind accepted", "query->Type > AcpiPciQueryNode ||", ""),
+    ))
+    mutations += tuple(("node " + name, deviced_roots, "ACPI_PCI_ROOTS_SOURCE", "pci_roots_test.c", before, after)
+                       for name, before, after in (
+        ("hidden device used", "(isUsable == NULL || isUsable(child))", "1"),
+        ("not enabled device used", "    return ACPI_SUCCESS(status) && (value & 3) == 3;", "    return ACPI_SUCCESS(status) && (value & 1);"),
+        ("not present device used", "    return ACPI_SUCCESS(status) && (value & 3) == 3;", "    return ACPI_SUCCESS(status) && (value & 2);"),
+        ("device with a failing _STA used", "    return ACPI_SUCCESS(status) && (value & 3) == 3;", "    return ACPI_FAILURE(status) || (value & 3) == 3;"),
+        ("missing _STA refused", "    if (status == AE_NOT_FOUND) {\n        return 1;", "    if (status == AE_NOT_FOUND) {\n        return 0;"),
+        ("bridge checked with _STA", "&query->Bridges[index], NULL, &bus)", "&query->Bridges[index], __IsUsableNode, &bus)"),
+        ("one of two taken", "            if (match) {\n                return OS_EINVALPARAMS;\n            }\n", ""),
+        ("function number ignored", "(UINT64)address->Device << 16 | address->Function)", "(UINT64)address->Device << 16)"),
+        ("bridges not walked", "__FindFunctionNode(bus, &query->Address", "__FindFunctionNode(root->Handle, &query->Address"),
+        ("answered as a route", "    if (query->Type == AcpiPciQueryNode) {\n        return", "    if (0) {\n        return"),
+        ("pin accepted", "query->Type == AcpiPciQueryNode ? query->Pin != 0 :", "query->Type == AcpiPciQueryNode ? 0 :"),
+        ("entry made for every query", "        if (known->Handle == handle && !strcmp(known->Path, node->Path)) {", "        if (0) {"),
+        ("entry found by its handle alone", "known->Handle == handle && !strcmp(known->Path, node->Path)", "known->Handle == handle"),
+        ("path error ignored", "    if (ACPI_FAILURE(acpiStatus)) {\n        ERROR(\"ACPI PCI: the path", "    if (0) {\n        ERROR(\"ACPI PCI: the path"),
+        ("entry kept after a path error", "        free(node);\n        return OS_EUNKNOWN;", "        return OS_EUNKNOWN;"),
+        ("namespace error as missing", "        if (ACPI_FAILURE(status)) {\n            return OS_EUNKNOWN;", "        if (ACPI_FAILURE(status)) {\n            return OS_ENOENT;"),
     ))
     deviced_motherboard = "services/deviced/firmware/acpi/pci-motherboard.c"
     mutations += tuple(("motherboard " + name, deviced_motherboard, "ACPI_PCI_MOTHERBOARD_SOURCE",

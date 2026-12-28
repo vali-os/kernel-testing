@@ -22,7 +22,7 @@
 #include <firmware/acpi/tables.h>
 #include <arch/acpi.h>
 #if !defined(__aarch64__)
-#include <arch/x86/apic.h>
+#include <x86/apic.h>
 #endif
 #include <machine.h>
 #include <log.h>

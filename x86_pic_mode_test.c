@@ -247,8 +247,15 @@ GetApicInterruptMode(void)
     return g_mode;
 }
 
+// interrupt_gsiv_test.c covers the lines that a Zen CPU treats differently.
+int
+CpuIsAmdZen(void)
+{
+    return 0;
+}
+
 SystemInterruptController_t*
-GetInterruptControllerByLine(
+InterruptControllerLookupByLine(
     _In_ int interruptLine)
 {
     int firstLine = g_lineController.Line.InterruptLineBase;
@@ -260,7 +267,7 @@ GetInterruptControllerByLine(
 }
 
 oserr_t
-CreateInterruptController(
+InterruptControllerCreate(
     _In_     uuid_t                                id,
     _In_     int                                   interruptLineBase,
     _In_     int                                   numberOfInterrupts,
@@ -274,14 +281,6 @@ CreateInterruptController(
     g_lineController.Line.Operations = *operations;
     g_lineController.Line.Context = context;
     return OS_EOK;
-}
-
-int
-InterruptGetLeastLoaded(
-    _In_ int interruptVectors[],
-    _In_ int count)
-{
-    return count > 0 ? interruptVectors[0] : INTERRUPT_NONE;
 }
 
 // No override of the test "conforms to the bus", so the FADT is never needed.
@@ -426,13 +425,12 @@ __TestTableIndex(void)
 // Acknowledges the vector of a PIC line and checks the EOIs.
 static void
 __CheckPicEoi(
-    _In_ int source,
     _In_ int line)
 {
     unsigned int next = 0;
 
     __ResetRecords();
-    ArchInterruptAcknowledge(source, (uint32_t)X86InterruptLineToTableIndex(line));
+    ArchInterruptAcknowledge((uint32_t)X86InterruptLineToTableIndex(line));
     CHECK(g_writeCount == (line >= 8 ? 2 : 1));
     if (line >= 8) {
         CHECK(g_writes[next].Port == MODEL_SECOND_PORT && g_writes[next].Value == MODEL_EOI);
@@ -445,11 +443,10 @@ __CheckPicEoi(
 // Acknowledges a vector that is no line of the PIC. Only the local APIC knows it.
 static void
 __CheckLocalEoi(
-    _In_ int      source,
     _In_ uint32_t tableIndex)
 {
     __ResetRecords();
-    ArchInterruptAcknowledge(source, tableIndex);
+    ArchInterruptAcknowledge(tableIndex);
     CHECK(g_writeCount == 0);
     CHECK(g_localEoiCount == 1 && g_clearedPinCount == 0 && g_fatalCount == 0);
 }
@@ -461,20 +458,14 @@ __TestPicAcknowledge(void)
 
     g_testName = "PIC line EOI";
     for (int line = 0; line < 16; line++) {
-        __CheckPicEoi(line, line);
+        __CheckPicEoi(line);
     }
 
     g_testName = "PIC mode software EOI";
-    __CheckLocalEoi(scheduler.Source, scheduler.TableIndex);
-    __CheckLocalEoi(INTERRUPT_NONE, INTERRUPT_SOFTWARE_BASE);
-    __CheckLocalEoi(16, (uint32_t)X86InterruptLineToTableIndex(16));
-
-    // No handler is on the slot. The PIC still waits for its EOI.
-    g_testName = "PIC line EOI without a handler";
-    for (int line = 0; line < 16; line++) {
-        __CheckPicEoi(INTERRUPT_NONE, line);
-    }
-    puts("x86 PIC mode, EOI: one controller for each vector, whatever the source is passed");
+    __CheckLocalEoi(scheduler.TableIndex);
+    __CheckLocalEoi(INTERRUPT_SOFTWARE_BASE);
+    __CheckLocalEoi((uint32_t)X86InterruptLineToTableIndex(16));
+    puts("x86 PIC mode, EOI: one controller for each vector passed");
 }
 
 // In APIC mode the PIC gets no EOI. An old local APIC shows which GSI
@@ -484,7 +475,6 @@ __TestApicAcknowledge(void)
 {
     InterruptControllerResource_t scheduler = __ReserveScheduler();
     const uint32_t                line20 = (uint32_t)X86InterruptLineToTableIndex(20);
-    const int                     sources[] = { scheduler.Source, INTERRUPT_NONE, 5 };
 
     g_mode = InterruptMode_APIC;
     CHECK(ApicRegisterIoApic(2, 0, 0xfec00000) == OS_EOK);
@@ -494,22 +484,17 @@ __TestApicAcknowledge(void)
     g_testName = "APIC mode line EOI";
     g_localVersion = 0x04;
     __ResetRecords();
-    ArchInterruptAcknowledge(20, line20);
+    ArchInterruptAcknowledge(line20);
     CHECK(g_clearedPinCount == 1 && g_clearedPin == 20);
     CHECK(g_localEoiCount == 1 && g_writeCount == 0 && g_fatalCount == 0);
-    __ResetRecords();
-    ArchInterruptAcknowledge(INTERRUPT_NONE, line20);
-    CHECK(g_clearedPinCount == 1 && g_clearedPin == 20 && g_localEoiCount == 1);
 
     g_testName = "APIC mode software EOI";
-    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
-        __CheckLocalEoi(sources[i], scheduler.TableIndex);
-    }
+    __CheckLocalEoi(scheduler.TableIndex);
 
     g_localVersion = 0x14;
     g_testName = "APIC mode line EOI";
-    __CheckLocalEoi(20, line20);
-    __CheckLocalEoi(5, (uint32_t)X86InterruptLineToTableIndex(5));
+    __CheckLocalEoi(line20);
+    __CheckLocalEoi((uint32_t)X86InterruptLineToTableIndex(5));
     g_mode = InterruptMode_PIC;
     puts("x86 APIC mode, EOI: the GSI comes from the vector, and a software interrupt has none passed");
 }
@@ -619,7 +604,8 @@ __TestOverrides(void)
     X86InterruptApplyOverride(&line, &flags);
     CHECK(line == 9 && flags == descriptor);
     line = -1;
-    CHECK(ArchInterruptResolveGsiv(0, descriptor, &line) == OS_EOK && line == 0);
+    CHECK(ArchInterruptResolveGsiv(0, descriptor, &line, &flags) == OS_EOK && line == 0);
+    CHECK(flags == descriptor);
 
     g_testName = "overrides in APIC mode";
     g_mode = InterruptMode_APIC;
@@ -632,11 +618,43 @@ __TestOverrides(void)
     X86InterruptApplyOverride(&line, &flags);
     CHECK(line == 9 && flags == (descriptor & ~INTERRUPT_ACPICONFORM_POLARITY));
     line = -1;
-    CHECK(ArchInterruptResolveGsiv(0, descriptor, &line) == OS_EOK && line == 2);
+    CHECK(ArchInterruptResolveGsiv(0, descriptor, &line, &flags) == OS_EOK && line == 2);
+    CHECK(flags == (INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED));
 
     g_mode = InterruptMode_PIC;
     free(g_interruptOverrides);
     puts("x86 PIC mode, overrides: applied in APIC mode only passed");
+}
+
+// In PIC mode a legacy descriptor (IRQ or IRQNoFlags) is used as it is, from the
+// reservation to the ELCR. In APIC mode its line becomes edge, active high.
+static void
+__TestLegacyDescriptor(void)
+{
+    const unsigned int            levelLow = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED |
+        INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY | INTERRUPT_ACPICONFORM_ISA_IRQ;
+    InterruptControllerResource_t resource;
+    unsigned int                  flags = levelLow;
+    int                           line = 5;
+
+    g_testName = "legacy descriptor";
+    PicInitialize();
+    g_elcr = 0;
+    __ResetRecords();
+    resource = __ReserveLine(5, levelLow);
+    CHECK(resource.AcpiConform == levelLow && g_warningCount == 0);
+    CHECK(InterruptControllerSetEnabled(&resource, 1) == OS_EOK);
+    CHECK(g_elcr == (1U << 5) && !MODEL_LINE_MASKED(5));
+    CHECK(InterruptControllerSetEnabled(&resource, 0) == OS_EOK);
+
+    g_testName = "legacy descriptor in APIC mode";
+    g_mode = InterruptMode_APIC;
+    X86InterruptApplyOverride(&line, &flags);
+    CHECK(line == 5 && g_warningCount == 1);
+    CHECK(flags == (levelLow & ~(INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY)));
+    g_mode = InterruptMode_PIC;
+    g_elcr = 0;
+    puts("x86 PIC mode, legacy descriptor: its trigger and polarity are used passed");
 }
 
 int
@@ -651,6 +669,7 @@ main(void)
     __TestTableIndex();
     __TestPicAcknowledge();
     __TestLines();
+    __TestLegacyDescriptor();
     __TestOverrides();
     // Last, as it adds an I/O APIC.
     __TestApicAcknowledge();

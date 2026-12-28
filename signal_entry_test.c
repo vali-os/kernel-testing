@@ -25,14 +25,21 @@
  * StdInvokeSignal below. It notes what a handler would see and then destroys the
  * registers. The entry code returns to __after_signal, which stores all registers.
  *
+ * The entry code saves with XSAVE when CPUID shows that the kernel has turned it on, and
+ * with FXSAVE otherwise. The runner assembles CPUID and XGETBV as instructions that raise
+ * SIGILL, and OnTrap below answers them. So one host can play each kind of machine. The
+ * YMM registers are only checked on a host with AVX.
+ *
  * Each rule has a name. A broken rule prints one line, "FAIL <name> ...".
  */
 
+#define _GNU_SOURCE
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 #if defined(__x86_64__)
@@ -61,9 +68,26 @@ enum { DI, SI, BP, SP, BX, DX, CX, AX, R8, R9 };
 #define FX_CONTROL 0
 #define FX_STATUS  2
 #define FX_TAGS    4
+#define FX_POINTERS 8 // the addresses of the last x87 instruction and its operand
 #define FX_MXCSR   24
 #define FX_X87     32
 #define FX_XMM     160
+#define FX_SIZE    512
+
+// Offsets in the area of XSAVE, which starts with the same 512 bytes. The first byte of
+// the header has a bit for each register group that the area holds.
+#define X_HEADER   512
+#define X_YMM      576 // the upper halves of the ymm registers
+#define X_SSE_SIZE 576
+#define X_AVX_SIZE 832
+
+#define GROUP_X87 0x1U
+#define GROUP_SSE 0x2U
+#define GROUP_AVX 0x4U
+
+// The runner puts one of these bytes behind an UD2, in place of the instruction.
+#define TRAP_CPUID  0xA2
+#define TRAP_XGETBV 0xD0
 
 #define CONTROL_NORMAL 0x037F
 #define MXCSR_NORMAL   0x1F80U
@@ -78,11 +102,12 @@ enum { DI, SI, BP, SP, BX, DX, CX, AX, R8, R9 };
 #define WORD_SIZE   sizeof(uintptr_t)
 
 // What the assembly loads and stores. The names are used there.
-uint8_t   t_inFx[512] __attribute__((aligned(16)));
-uint8_t   t_outFx[512] __attribute__((aligned(16)));
-uint8_t   t_junkFx[512] __attribute__((aligned(16)));
-uint8_t   t_hostFx[512] __attribute__((aligned(16)));
-uint8_t   t_handlerFx[512] __attribute__((aligned(16)));
+uint8_t   t_inFx[X_AVX_SIZE] __attribute__((aligned(64)));
+uint8_t   t_outFx[X_AVX_SIZE] __attribute__((aligned(64)));
+uint8_t   t_junkFx[X_AVX_SIZE] __attribute__((aligned(64)));
+uint8_t   t_hostFx[X_AVX_SIZE] __attribute__((aligned(64)));
+uint8_t   t_handlerFx[X_AVX_SIZE] __attribute__((aligned(64)));
+uint32_t  t_hostGroups; // the groups that the host saves with XSAVE, or 0 without it
 uintptr_t t_entry[WORDS];
 uintptr_t t_out[WORDS];
 uintptr_t t_inFlags;
@@ -99,8 +124,29 @@ uint8_t   t_context[CONTEXT_SIZE];
 extern void __run_signal(void);
 extern void __after_signal(void);
 
+// The variable of the entry code that keeps the answer of CPUID. The entry code from before
+// the repair has none.
+extern uint32_t signal_area_size __attribute__((weak));
+
 #define STRING(value)  #value
 #define EXPAND(value)  STRING(value)
+
+// Store and load all registers, with XSAVE when the host has it. They change eax, edx and
+// the flags.
+#if defined(__x86_64__)
+#define AREA(name) #name "(%rip)"
+#define WIDE       "64"
+#else
+#define AREA(name) #name
+#define WIDE       ""
+#endif
+#define WITH_ALL(area, instruction, fxInstruction) \
+    "    mov " AREA(t_hostGroups) ", %eax\n xor %edx, %edx\n test %eax, %eax\n jz 1f\n" \
+    "    " instruction WIDE " " area "\n jmp 2f\n" \
+    "1:  " fxInstruction WIDE " " area "\n" \
+    "2:\n"
+#define SAVE_ALL(name) WITH_ALL(AREA(name), "xsave", "fxsave")
+#define LOAD_ALL(name) WITH_ALL(AREA(name), "xrstor", "fxrstor")
 
 #if defined(__x86_64__)
 __asm__ (
@@ -108,9 +154,9 @@ __asm__ (
     ".globl __run_signal\n"
     "__run_signal:\n"
     "    push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
-    "    fxsave64 t_hostFx(%rip)\n"
+    SAVE_ALL(t_hostFx)
     "    mov %rsp, t_hostSp(%rip)\n"
-    "    fxrstor64 t_inFx(%rip)\n"
+    LOAD_ALL(t_inFx)
     "    pushq t_inFlags(%rip)\n popfq\n"
     // No instruction from here on changes a flag.
     "    mov t_entry+0(%rip), %rdi\n   mov t_entry+8(%rip), %rsi\n"
@@ -135,9 +181,9 @@ __asm__ (
     "    mov %r14, t_out+112(%rip)\n mov %r15, t_out+120(%rip)\n"
     "    mov t_hostSp(%rip), %rsp\n"
     "    pushfq\n popq t_outFlags(%rip)\n"
-    "    fxsave64 t_outFx(%rip)\n"
+    SAVE_ALL(t_outFx)
     "    cld\n"
-    "    fxrstor64 t_hostFx(%rip)\n"
+    LOAD_ALL(t_hostFx)
     "    pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
     "    ret\n"
 
@@ -149,7 +195,7 @@ __asm__ (
     "    pushfq\n popq t_handlerFlags(%rip)\n"
     "    mov %rcx, t_handlerArguments+0(%rip)\n mov %rdx, t_handlerArguments+8(%rip)\n"
     "    mov %r8, t_handlerArguments+16(%rip)\n mov %r9, t_handlerArguments+24(%rip)\n"
-    "    fxsave64 t_handlerFx(%rip)\n"
+    SAVE_ALL(t_handlerFx)
     "    cld\n"
     "    mov %rdi, %r10\n mov %rsi, %r11\n"
     "    mov %rcx, %rsi\n lea t_context(%rip), %rdi\n mov $" EXPAND(CONTEXT_SIZE) ", %ecx\n rep movsb\n"
@@ -159,7 +205,8 @@ __asm__ (
     // A function may write to the 32 bytes above its return address.
     "    movabs $0x4444444444444444, %rax\n"
     "    mov %rax, 8(%rsp)\n mov %rax, 16(%rsp)\n mov %rax, 24(%rsp)\n mov %rax, 32(%rsp)\n"
-    "    fxrstor64 t_junkFx(%rip)\n"
+    LOAD_ALL(t_junkFx)
+    "    movabs $0x4444444444444444, %rax\n"
     "    mov %rax, %rcx\n mov %rax, %rdx\n mov %rax, %r8\n mov %rax, %r9\n mov %rax, %r10\n mov %rax, %r11\n"
     "    pushq t_junkFlags(%rip)\n popfq\n"
     "    ret\n"
@@ -170,9 +217,9 @@ __asm__ (
     ".globl __run_signal\n"
     "__run_signal:\n"
     "    push %ebx\n push %ebp\n push %esi\n push %edi\n"
-    "    fxsave t_hostFx\n"
+    SAVE_ALL(t_hostFx)
     "    mov %esp, t_hostSp\n"
-    "    fxrstor t_inFx\n"
+    LOAD_ALL(t_inFx)
     "    pushl t_inFlags\n popfl\n"
     // No instruction from here on changes a flag.
     "    mov t_entry+0, %edi\n  mov t_entry+4, %esi\n  mov t_entry+8, %ebp\n  mov t_entry+12, %esp\n"
@@ -185,9 +232,9 @@ __asm__ (
     "    mov %ebx, t_out+16\n mov %edx, t_out+20\n mov %ecx, t_out+24\n mov %eax, t_out+28\n"
     "    mov t_hostSp, %esp\n"
     "    pushfl\n popl t_outFlags\n"
-    "    fxsave t_outFx\n"
+    SAVE_ALL(t_outFx)
     "    cld\n"
-    "    fxrstor t_hostFx\n"
+    LOAD_ALL(t_hostFx)
     "    pop %edi\n pop %esi\n pop %ebp\n pop %ebx\n"
     "    ret\n"
 
@@ -201,7 +248,7 @@ __asm__ (
     "    mov 8(%esp), %eax\n  mov %eax, t_handlerArguments+4\n"
     "    mov 12(%esp), %eax\n mov %eax, t_handlerArguments+8\n"
     "    mov 16(%esp), %eax\n mov %eax, t_handlerArguments+12\n"
-    "    fxsave t_handlerFx\n"
+    SAVE_ALL(t_handlerFx)
     "    cld\n"
     "    mov %edi, %eax\n mov %esi, %edx\n"
     "    mov t_entry+12, %esi\n mov $t_context, %edi\n mov $" EXPAND(CONTEXT_SIZE) ", %ecx\n rep movsb\n"
@@ -211,7 +258,8 @@ __asm__ (
     // A function may change its own arguments.
     "    mov $0x44444444, %eax\n"
     "    mov %eax, 4(%esp)\n mov %eax, 8(%esp)\n mov %eax, 12(%esp)\n mov %eax, 16(%esp)\n"
-    "    fxrstor t_junkFx\n"
+    LOAD_ALL(t_junkFx)
+    "    mov $0x44444444, %eax\n"
     "    mov %eax, %ecx\n mov %eax, %edx\n"
     "    pushl t_junkFlags\n popfl\n"
     "    ret\n"
@@ -226,7 +274,17 @@ struct TestCase {
     unsigned int Status;
     int          OwnStack;  // The signal uses the stack of the interrupted code.
     unsigned int Offset;    // Added to the stack pointer of the interrupted code.
+    int          Zero;      // All extended registers have their start values.
 };
+
+// What CPUID and XGETBV answer to the entry code.
+struct Machine {
+    const char*  Name;
+    unsigned int Groups; // XCR0, or 0 when the kernel has not turned XSAVE on
+    unsigned int Size;   // the size of the area in leaf 0xD
+};
+static const struct Machine* g_machine;
+static volatile int          g_cpuidCount;
 
 static uint8_t g_signalStack[STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_userStack[STACK_SIZE] __attribute__((aligned(16)));
@@ -245,8 +303,8 @@ Expect(
         return;
     }
     g_failures++;
-    printf("FAIL %s: seed %u, flags 0x%x, mxcsr 0x%x, control 0x%x, status 0x%x, %s stack, offset %u\n",
-           rule, test->Seed, test->Flags, test->Mxcsr, test->Control, test->Status,
+    printf("FAIL %s: %s, seed %u, flags 0x%x, mxcsr 0x%x, control 0x%x, status 0x%x, %s stack, offset %u\n",
+           rule, g_machine->Name, test->Seed, test->Flags, test->Mxcsr, test->Control, test->Status,
            test->OwnStack ? "own" : "signal", test->Offset);
 }
 
@@ -261,6 +319,74 @@ OnCrash(
     _exit(1);
 }
 
+// Answers the instructions that the runner has replaced. It runs on a stack of its own, and
+// the host puts all registers back afterwards.
+static void
+OnTrap(
+    int        signal,
+    siginfo_t* information,
+    void*      context)
+{
+    greg_t* registers = ((ucontext_t*)context)->uc_mcontext.gregs;
+#if defined(__x86_64__)
+    greg_t *ip = &registers[REG_RIP], *ax = &registers[REG_RAX], *bx = &registers[REG_RBX];
+    greg_t *cx = &registers[REG_RCX], *dx = &registers[REG_RDX];
+#else
+    greg_t *ip = &registers[REG_EIP], *ax = &registers[REG_EAX], *bx = &registers[REG_EBX];
+    greg_t *cx = &registers[REG_ECX], *dx = &registers[REG_EDX];
+#endif
+    const uint8_t* code = (const uint8_t*)(uintptr_t)*ip;
+    unsigned int   leaf = (unsigned int)*ax;
+    unsigned int   subleaf = (unsigned int)*cx;
+
+    (void)information;
+    if (code[0] != 0x0F || code[1] != 0x0B) {
+        OnCrash(signal);
+    }
+    if (code[2] == TRAP_CPUID) {
+        // Registers without a meaning get a value that no code can use by accident.
+        *ax = *bx = *cx = *dx = 0x5B5B5B5B;
+        if (leaf == 1) {
+            *cx = g_machine->Groups != 0 ? 0x5B5B5B5B | (1U << 27) : 0x5B5B5B5B & ~(1U << 27);
+        } else if (leaf == 0xD && subleaf == 0 && g_machine->Groups != 0) {
+            *bx = (greg_t)g_machine->Size;
+        } else {
+            OnCrash(signal);
+        }
+        g_cpuidCount++;
+    } else if (code[2] == TRAP_XGETBV && subleaf == 0 && g_machine->Groups != 0) {
+        *ax = (greg_t)g_machine->Groups;
+        *dx = 0;
+    } else {
+        OnCrash(signal);
+    }
+    *ip += 3;
+}
+
+// XSAVE leaves the bit of a group clear when the group has its start values. This writes
+// them into the area, so that all areas can be compared.
+static void
+WriteStartValues(
+    uint8_t* area)
+{
+    static const uint16_t control = CONTROL_NORMAL;
+
+    if (t_hostGroups == 0) {
+        return;
+    }
+    if (!(area[X_HEADER] & GROUP_X87)) {
+        memset(&area[0], 0, FX_MXCSR);
+        memcpy(&area[FX_CONTROL], &control, sizeof(control));
+        memset(&area[FX_X87], 0, 8 * 16);
+    }
+    if (!(area[X_HEADER] & GROUP_SSE)) {
+        memset(&area[FX_XMM], 0, XMM_COUNT * 16);
+    }
+    if (!(area[X_HEADER] & GROUP_AVX)) {
+        memset(&area[X_YMM], 0, XMM_COUNT * 16);
+    }
+}
+
 static void
 FillFx(
     uint8_t*     area,
@@ -271,7 +397,7 @@ FillFx(
 {
     uint16_t value;
 
-    memset(area, 0, 512);
+    memset(area, 0, X_AVX_SIZE);
     value = (uint16_t)control;
     memcpy(&area[FX_CONTROL], &value, sizeof(value));
     value = (uint16_t)status;
@@ -288,7 +414,10 @@ FillFx(
     }
     for (int i = 0; i < XMM_COUNT * 16; i++) {
         area[FX_XMM + i] = (uint8_t)(seed * 3 + i + 1);
+        // These run downwards, so that no upper half is equal to a lower one.
+        area[X_YMM + i]  = (uint8_t)~(seed * 5 + i + 7);
     }
+    area[X_HEADER] = (uint8_t)t_hostGroups;
 }
 
 static int
@@ -301,6 +430,12 @@ SameX87Registers(void)
     }
     return t_inFx[FX_TAGS] == t_outFx[FX_TAGS] && memcmp(&t_inFx[FX_STATUS], &t_outFx[FX_STATUS], 2) == 0;
 }
+
+#if defined(__x86_64__)
+// The x87 unit keeps the addresses of its last instruction and operand. Only the 64-bit forms of
+// the save and the load keep all 8 bytes of each.
+static const uint64_t g_x87Pointers[2] = { 0x0000234567890040ULL, 0x0000123456789ABCULL };
+#endif
 
 static int
 IsFilledWith(
@@ -330,6 +465,9 @@ RunCase(
     uint8_t*  frameEnd;
     uint16_t  handlerControl;
     uint32_t  handlerMxcsr;
+    int       cpuidCount = g_cpuidCount;
+    int       cpuidWanted = g_machine->Groups != 0 ? 2 : 1;
+    size_t    areaSize = g_machine->Groups != 0 ? g_machine->Size : FX_SIZE;
 
     g_cases++;
     memset(&g_signalStack[0], GUARD, STACK_SIZE);
@@ -344,6 +482,19 @@ RunCase(
     registers[SP] = userSp;
     t_inFlags = FLAG_FIXED | test->Flags;
     FillFx(&t_inFx[0], test->Seed, test->Control, test->Status, test->Mxcsr);
+    if (test->Zero) {
+        t_inFx[FX_TAGS]  = 0;
+        t_inFx[X_HEADER] = 0;
+        memset(&t_inFx[FX_X87], 0, X_HEADER - FX_X87);
+        memset(&t_inFx[X_YMM], 0, XMM_COUNT * 16);
+    }
+
+#if defined(__x86_64__)
+    // An AMD CPU only stores the pointers while an x87 error waits.
+    if (test->Status != 0) {
+        memcpy(&t_inFx[FX_POINTERS], &g_x87Pointers[0], sizeof(g_x87Pointers));
+    }
+#endif
 
     // The work of ArchThreadContextPushInterceptor. The saved stack pointer already
     // has the return address on it.
@@ -386,12 +537,24 @@ RunCase(
     t_junkFlags = FLAG_FIXED | ((test->Flags ^ FLAGS_TESTED) & ~FLAG_DIRECTION);
 
     __run_signal();
+    WriteStartValues(&t_handlerFx[0]);
+    WriteStartValues(&t_outFx[0]);
+
+    // CPUID is asked at the first signal of a program and never again.
+    Expect(g_cpuidCount == (cpuidCount == 0 ? cpuidWanted : cpuidCount), "cpuid", test);
+    Expect((uintptr_t)frame - t_handlerSp >= areaSize, "room", test);
 
     // What the handler saw.
     memcpy(&handlerControl, &t_handlerFx[FX_CONTROL], sizeof(handlerControl));
     memcpy(&handlerMxcsr, &t_handlerFx[FX_MXCSR], sizeof(handlerMxcsr));
     Expect(handlerControl == CONTROL_NORMAL && t_handlerFx[FX_TAGS] == 0, "handler-x87", test);
     Expect(handlerMxcsr == MXCSR_NORMAL, "handler-mxcsr", test);
+    if (g_machine->Groups & GROUP_AVX) {
+        Expect(IsFilledWith(&t_handlerFx[X_YMM], XMM_COUNT * 16, 0), "handler-ymm", test);
+    } else if (t_hostGroups & GROUP_AVX) {
+        // Without AVX the entry code must run no AVX instruction, as it would fault.
+        Expect(memcmp(&t_inFx[X_YMM], &t_handlerFx[X_YMM], XMM_COUNT * 16) == 0, "no-avx", test);
+    }
     Expect((t_handlerFlags & FLAG_DIRECTION) == 0, "handler-direction", test);
     Expect((t_handlerSp + WORD_SIZE) % 16 == 0, "alignment", test);
     Expect(t_handlerArguments[0] == (uintptr_t)frame &&
@@ -401,7 +564,14 @@ RunCase(
 
     // What the interrupted program has afterwards.
     Expect(memcmp(&t_inFx[FX_XMM], &t_outFx[FX_XMM], XMM_COUNT * 16) == 0, "xmm", test);
+    if (g_machine->Groups & GROUP_AVX) {
+        Expect(memcmp(&t_inFx[X_YMM], &t_outFx[X_YMM], XMM_COUNT * 16) == 0, "ymm", test);
+    }
     Expect(SameX87Registers(), "x87", test);
+#if defined(__x86_64__)
+    Expect(test->Status == 0 || memcmp(&g_x87Pointers[0], &t_outFx[FX_POINTERS], sizeof(g_x87Pointers)) == 0,
+           "x87-pointers", test);
+#endif
     Expect(memcmp(&t_inFx[FX_CONTROL], &t_outFx[FX_CONTROL], 2) == 0, "x87-control", test);
     Expect(memcmp(&t_inFx[FX_MXCSR], &t_outFx[FX_MXCSR], 4) == 0, "mxcsr", test);
     Expect((t_outFlags & FLAGS_TESTED) == test->Flags, "flags", test);
@@ -421,29 +591,35 @@ RunCase(
     }
 }
 
-int
-main(void)
+// Reads which groups the kernel of the host has turned on. CPUID leaf 1 shows in bit 27 of ecx
+// whether XGETBV is allowed.
+static unsigned int
+GetHostGroups(void)
+{
+    unsigned int eax = 1, ebx, ecx = 0, edx;
+
+    __asm__ __volatile__ ("cpuid" : "+a" (eax), "=b" (ebx), "+c" (ecx), "=d" (edx));
+    if (!(ecx & (1U << 27))) {
+        return 0;
+    }
+    __asm__ __volatile__ ("xgetbv" : "=a" (eax), "=d" (edx) : "c" (0));
+    return eax & (GROUP_X87 | GROUP_SSE | GROUP_AVX);
+}
+
+// Runs all cases on one kind of machine, as one program that gets many signals.
+static void
+RunMachine(
+    const struct Machine* machine)
 {
     static const unsigned int flags[] = { 0x1, 0x4, 0x10, 0x40, 0x80, 0x800, FLAG_DIRECTION };
-    static uint8_t            crashStack[0x10000];
-    struct TestCase           normal = { 1, 0, MXCSR_NORMAL, CONTROL_NORMAL, 0, 0, 0 };
+    struct TestCase           normal = { 1, 0, MXCSR_NORMAL, CONTROL_NORMAL, 0, 0, 0, 0 };
     struct TestCase           test;
-    struct sigaction          action;
-    stack_t                   stack;
 
-    memset(&stack, 0, sizeof(stack));
-    stack.ss_sp   = &crashStack[0];
-    stack.ss_size = sizeof(crashStack);
-    memset(&action, 0, sizeof(action));
-    action.sa_handler = OnCrash;
-    action.sa_flags   = SA_ONSTACK;
-    if (sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0 ||
-        sigaction(SIGBUS, &action, NULL) != 0 || sigaction(SIGFPE, &action, NULL) != 0 ||
-        sigaction(SIGILL, &action, NULL) != 0) {
-        perror("signal_entry_test: setup");
-        return 2;
+    g_machine    = machine;
+    g_cpuidCount = 0;
+    if (&signal_area_size != NULL) {
+        signal_area_size = 0;
     }
-    setvbuf(stdout, NULL, _IONBF, 0);
 
     RunCase(&normal);
 
@@ -480,7 +656,7 @@ main(void)
 
     // The kernel puts the frame of a signal that another thread sent on the stack of
     // the program, wherever its stack pointer is.
-    for (unsigned int i = 0; i < 16; i++) {
+    for (unsigned int i = 0; i < 64; i++) {
         test = normal;
         test.Seed     = 50 + i;
         test.OwnStack = 1;
@@ -491,6 +667,57 @@ main(void)
         RunCase(&test);
     }
 
-    printf("signal_entry_test: %d bits, %d cases, %d failures\n", (int)(WORD_SIZE * 8), g_cases, g_failures);
+    // Registers that are zero, with the normal control values. XSAVE may leave them out of
+    // the area then, and they must be zero again.
+    test = normal;
+    test.Zero = 1;
+    RunCase(&test);
+}
+
+int
+main(void)
+{
+    static const struct Machine machines[] = {
+        { "FXSAVE", 0, 0 },
+        { "XSAVE without AVX", GROUP_X87 | GROUP_SSE, X_SSE_SIZE },
+        { "XSAVE with AVX", GROUP_X87 | GROUP_SSE | GROUP_AVX, X_AVX_SIZE },
+        { "XSAVE with a larger area", GROUP_X87 | GROUP_SSE | GROUP_AVX, 2496 },
+    };
+    static uint8_t   crashStack[0x10000];
+    int              machineCount = 0;
+    struct sigaction action;
+    struct sigaction trap;
+    stack_t          stack;
+
+    memset(&stack, 0, sizeof(stack));
+    stack.ss_sp   = &crashStack[0];
+    stack.ss_size = sizeof(crashStack);
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = OnCrash;
+    action.sa_flags   = SA_ONSTACK;
+    memset(&trap, 0, sizeof(trap));
+    trap.sa_sigaction = OnTrap;
+    trap.sa_flags     = SA_ONSTACK | SA_SIGINFO;
+    if (sigaltstack(&stack, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0 ||
+        sigaction(SIGBUS, &action, NULL) != 0 || sigaction(SIGFPE, &action, NULL) != 0 ||
+        sigaction(SIGILL, &trap, NULL) != 0) {
+        perror("signal_entry_test: setup");
+        return 2;
+    }
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    t_hostGroups = GetHostGroups();
+    for (size_t i = 0; i < sizeof(machines) / sizeof(machines[0]); i++) {
+        // The host runs the instructions of the machine, so it needs all of its groups.
+        if ((machines[i].Groups & ~t_hostGroups) == 0) {
+            RunMachine(&machines[i]);
+            machineCount++;
+        } else {
+            printf("left out, as the host lacks the registers: %s\n", machines[i].Name);
+        }
+    }
+
+    printf("signal_entry_test: %d bits, %d kinds of machine, %d cases, %d failures\n", (int)(WORD_SIZE * 8),
+           machineCount, g_cases, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

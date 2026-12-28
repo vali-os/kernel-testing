@@ -68,7 +68,7 @@ GetMachine(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_interruptsEnabled;
 
@@ -78,7 +78,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     irqstate_t previous = g_interruptsEnabled;
@@ -123,7 +123,7 @@ SpinlockAcquireIrq(
 {
     CHECK(lock == &g_mutex.BlockQueue.lock);
     CHECK(atomic_load(&lock->Current) == 0);
-    lock->IrqState = InterruptDisable();
+    lock->IrqState = ArchIrqStateDisable();
     atomic_store(&lock->Current, 1);
 }
 
@@ -134,7 +134,7 @@ SpinlockReleaseIrq(
     CHECK(lock == &g_mutex.BlockQueue.lock);
     CHECK(atomic_load(&lock->Current) == 1);
     atomic_store(&lock->Current, 0);
-    InterruptRestoreState(lock->IrqState);
+    ArchIrqStateRestore(lock->IrqState);
 }
 
 oserr_t

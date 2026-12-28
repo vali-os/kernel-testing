@@ -107,8 +107,8 @@ EDU_STALE_MESSAGE = re.compile(r'EDU MSI claim 1: PASS .*the stale message was (
 
 # The EDU driver's last line before it ends with an enabled interrupt, and the
 # kernel's line for the cleanup of a process that held interrupts
-# (InterruptReleaseProcess in kernel/interrupts/group.c). Serial lines start
-# with the time since boot in milliseconds.
+# (InterruptReleaseProcess in kernel/interrupts/group/reap.c). Serial lines
+# start with the time since boot in milliseconds.
 EDU_END_LINE = 'EDU MSI end with interrupts: ending the driver'
 RELEASE_LINE = re.compile(r'InterruptReleaseProcess: process (\d+): released (\d+) groups and (\d+) bus callbacks, '
                           r'disabled (\d+) groups of other processes, (\d+) failures')

@@ -47,11 +47,22 @@ enum InputDeviceState {
 };
 
 /**
+ * @brief The moves of a device since they were last logged: how many events, and their sums.
+ */
+struct InputMoves {
+    uint32_t Events;
+    int32_t  X;
+    int32_t  Y;
+    int32_t  Z;
+};
+
+/**
  * @brief One device.
  * DriverId: The IPC handle of its driver.
  * Types: A bit for each type the driver named, 1 << enum ctt_input_type.
  * Held: The modifier keys that are held on this device (modifiers.h).
  * Asks, NextAskMs: The questions for its types so far, and when the next one is due.
+ * Moves: Only used for a screen (options.h).
  */
 struct InputDevice {
     uuid_t                Id;
@@ -61,6 +72,7 @@ struct InputDevice {
     uint16_t              Held;
     uint32_t              Asks;
     uint64_t              NextAskMs;
+    struct InputMoves     Moves;
 };
 
 /**

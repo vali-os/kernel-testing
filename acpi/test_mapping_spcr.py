@@ -15,8 +15,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
+import x86_modules
 
-GIC_TABLE = arm64_modules.source('interrupts', 'line-table.c')
+GIC_TABLE = arm64_modules.source('interrupts', 'gic-table.c')
 ACPI_READ = arm64_modules.source('firmware-acpi', 'read.c')
 ACPI_TABLES = arm64_modules.source('firmware-acpi', 'tables.c')
 ACPI_MADT = arm64_modules.source('firmware-acpi', 'madt.c')
@@ -50,7 +51,7 @@ flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'librt/libacpi/source/include', 'librt/libfdt/include']:
     flags += ['-I' + str(ROOT / directory)]
-flags += arm64_modules.include_flags()
+flags += arm64_modules.include_flags() + x86_modules.include_flags('console')
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 arm = ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__']
@@ -358,8 +359,8 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('enable bit not cleared', 'g_propertyTable[bit] &= ~LPI_PROPERTY_ENABLE;', ';'),
         ])
         check_mutations('dispatch', INTERRUPTS_CORE, 'dispatch', [
-            ('dispatcher given a remapped index', 'return InterruptHandle(context, (int)line);',
-             'return InterruptHandle(context, (int)(line & 1023U));'),
+            ('dispatcher given a remapped index', 'return InterruptHandle(context, line);',
+             'return InterruptHandle(context, line & 1023U);'),
             ('dispatch without the slot check', 'if (!Arm64GicHasTableSlot(line)) {', 'if (0) {'),
             ('device line without the slot check', '!Arm64GicHasTableSlot((unsigned int)line)', '0'),
             ('no EOI for an ID without a table slot', 'g_gic->Complete(token);', ';'),
@@ -367,12 +368,14 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('fixed line not checked as an SPI', 'line < 0 || !Arm64GicIsSpiId((uint32_t)line)', 'line < 0'),
             ('special IDs not skipped',
              'if (line >= ARM64_GIC_SPECIAL_ID_BASE && line <= ARM64_GIC_SPECIAL_ID_LAST) {', 'if (0) {'),
-            # A software interrupt when every SGI is taken.
-            ('missing SGI looked for as UUID_INVALID', '        if (selected == INTERRUPT_NONE) {', '        if (selected == UUID_INVALID) {'),
-            ('missing SGI answered as out of memory', '            return OS_EBUSY;\n        }\n        *tableIndex = (uuid_t)selected;',
-             '            return OS_EOOM;\n        }\n        *tableIndex = (uuid_t)selected;'),
-            ('output written without a free SGI', '        if (selected == INTERRUPT_NONE) {',
-             '        *tableIndex = (uuid_t)selected;\n        if (selected == INTERRUPT_NONE) {'),
+            # The two hooks that give a table index. The choice between several is shared code
+            # (interrupt_table_test.py).
+            ('refused line leaves an index', '    status = __ValidateDeviceLine(*line);',
+             '    *tableIndexOut = (uint32_t)*line;\n    status = __ValidateDeviceLine(*line);'),
+            ('line without the check translated', '    status = __ValidateDeviceLine(*line);', '    status = OS_EOK;'),
+            ('index counted from the first SPI', '    *tableIndexOut = (uint32_t)*line;', '    *tableIndexOut = (uint32_t)*line - 32;'),
+            ('reserved SGIs handed out', '    *firstIndexOut = ARM64_GIC_ALLOCATABLE_SGI_BASE;', '    *firstIndexOut = 0;'),
+            ('a PPI handed out as an SGI', '    *countOut = ARM64_GIC_ALLOCATABLE_SGI_COUNT;', '    *countOut = ARM64_GIC_PPI_BASE;'),
             # The line controller of the GIC, registered in ArchInterruptInitialize.
             ('GIC line controller skipped',
              '    status = __CreateLineController(g_arm64Platform.Gic.GicId);',
@@ -387,11 +390,12 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
              '    return Arm64BoardInterruptInitialize(0, counts.InterruptCount);'),
             ('disable enables', '    return Arm64GicConfigureLine(resource, enable);',
              '    return Arm64GicConfigureLine(resource, 1);'),
+            # The one range check on the way to the GIC drivers, which check no line in Configure.
+            ('line programmed without the range check', '    status = __ValidateDeviceLine(interrupt->Line);\n    if (status != OS_EOK) {\n'
+             '        return status;\n    }\n\n    // A trigger register', '    // A trigger register'),
             # The one-shot operations (docs/interrupt-oneshot-design.md, O7 and O8).
             ('one-shot accepted for a private line',
-             'if (resource->Line < 0 || !Arm64GicIsSpiId((uint32_t)resource->Line) ||', 'if (resource->Line < 0 ||'),
-            ('one-shot accepted for a line without a slot',
-             ' ||\n        __ValidateDeviceLine(resource->Line) != OS_EOK) {', ') {'),
+             '    if (!Arm64GicIsSpiId((uint32_t)resource->Line)) {', '    if (0) {'),
             ('one-shot accepted for an edge',
              '    if (!(resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE)) {\n        return OS_ENOTSUPPORTED;',
              '    if (0) {\n        return OS_ENOTSUPPORTED;'),
@@ -404,7 +408,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-') as temporary:
             ('missing framebuffer described', '\tif (!video->FrameBuffer) {', '\tif (0) {'),
             ('blue position taken from red', '= (int)video->BluePosition;', '= (int)video->RedPosition;'),
         ])
-        check_mutations('output-x86', 'kernel/arch/x86/components/output.c', 'x86 boot terminal', [
+        check_mutations('output-x86', 'kernel/arch/x86/console/output.c', 'x86 boot terminal', [
             ('text mode dropped', '    __SetTerminalMode(&GetMachine()->BootInformation.Video);', '    ;'),
             ('shared framebuffer ignored', '== OS_EOK) {\n        return;', '!= OS_EOK) {\n        return;'),
         ])

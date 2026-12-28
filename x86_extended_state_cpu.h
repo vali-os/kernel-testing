@@ -1,6 +1,6 @@
 // The made-up x86 CPU of x86_extended_state_test.c.
 //
-// The runner includes this file before kernel/arch/x86/components/cpu.c. The macros
+// The runner includes this file before kernel/arch/x86/cpu/cpu.c and boot/platform-init.c. The macros
 // for the CPUID instruction lead to the made-up CPU, and the two guards keep the
 // cpuid.h of clang and gcc out.
 #ifndef __X86_EXTENDED_STATE_CPU_H__

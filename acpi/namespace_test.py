@@ -147,6 +147,7 @@ ARM64_FLAGS = ['-U__amd64__', '-D__aarch64__']
 # Conform flags (os/types/interrupt.h): present, level, shared, fixed line.
 LEVEL_SHARED_FIXED = 0x1b
 OK, ENOENT, EINVALPARAMS, ETIMEOUT, ENOTSUPPORTED = 0, 3, 4, 6, 8
+EPERMISSIONS, EDEVFAULT = 5, 24
 STARTUP_FAILED = 2
 COHERENT = 2
 DIRECT, TRANSLATED = 1, 2
@@ -713,6 +714,30 @@ def check_load_timeout(run):
     assert run.all('irq') == [f'1,-,1,0,1 {ENOENT} 0 0x0'], run.all('irq')
 
 
+def dsdt_power():
+    """Three PCI functions with an ACPI node: _PS0 counts its runs, there is no _PS0, and
+    _PS0 fails."""
+    def function(name, slot, *terms):
+        return aml.device(name, aml.name('_ADR', aml.integer(slot << 16)), aml.name('CNTR', aml.ZERO),
+                          aml.method('GCNT', 0, aml.return_(aml.name_string('CNTR'))), *terms)
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        pci_root('PCI0', 0, 0, 0x3f,
+                 function('I2C0', 4, aml.method('_PS0', 0, aml.increment(aml.name_string('CNTR')))),
+                 function('I2C1', 5),
+                 function('I2C2', 6, aml.method('_PS0', 0, aml.return_(aml.reference('\\OSYS')))))))
+
+
+def check_power(run):
+    # The bus runs _PS0 once. A driver that asks for it is refused, and it does not run.
+    lines = [line for line in run.text.splitlines() if line.startswith(('power ', 'driver '))]
+    assert lines == ['power \\_SB_.PCI0.I2C0 0', 'driver _PS0 %d 0' % EPERMISSIONS, 'driver GCNT 0 1',
+                     'power \\_SB_.PCI0.I2C1 %d' % ENOENT, 'driver _PS0 %d 0' % EPERMISSIONS, 'driver GCNT 0 0',
+                     'power \\_SB_.PCI0.I2C2 %d' % EDEVFAULT, 'driver _PS0 %d 0' % EPERMISSIONS,
+                     'driver GCNT 0 0'], lines
+    assert len(run.log(r'_PS0 of \\_SB_.PCI0.I2C2 failed', level=3)) == 1, run.logs
+
+
 SCENARIOS = [
     ('pci', dsdt_pci, ['dma=direct'] + PCI_QUERIES, check_pci),
     ('translated', dsdt_pci, ['dma=translated'], check_translated),
@@ -732,6 +757,7 @@ SCENARIOS = [
     ('timeout', dsdt_timeout, ['dma=direct', TIMEOUT_QUERY, TIMEOUT_QUERY, 'wait=3000', TIMEOUT_QUERY,
                                'read=\\_SB.PCI0.PRTC'], check_timeout),
     ('load-timeout', dsdt_load_timeout, ['dma=direct', 'wait=4000', TIMEOUT_QUERY], check_load_timeout),
+    ('power', dsdt_power, ['dma=direct', 'power=4', 'power=5', 'power=6'], check_power),
 ]
 
 # Scenarios that run with LeakSanitizer on, so a request that is never
@@ -1172,6 +1198,12 @@ def run_scenarios(binaries, temporary, check=True):
 # Each mutation puts a plausible mistake into a deviced source and must make
 # a scenario fail: (source, text, replacement, reason).
 MUTATIONS = [
+    ('services/deviced/bus/pci/acpi-query.c', 'DeviceAcpiCallInitialize(&call, "_PS0")', 'DeviceAcpiCallInitialize(&call, "_PS3")',
+     'the power step runs another method'),
+    ('services/deviced/bus/pci/acpi-query.c', '    return AcpiNamespaceEvaluate(handle, path, &call.Request);', '    return OS_EOK;',
+     'the power step runs no method'),
+    ('services/deviced/bus/pci/acpi-query.c', '    status = AcpiEvaluateCheckRequest(path, request);', '    status = OS_EOK;',
+     'a driver of a PCI function may run a power method'),
     (FIRMWARE + 'namespace.c', '    if (ACPI_COMPARE_NAMESEG(&name, METHOD_NAME__INI)) {\n        g_methodFailures.Ini++;',
      '    if (ACPI_COMPARE_NAMESEG(&name, METHOD_NAME__INI)) {\n        g_methodFailures.Other++;',
      '_INI failures are not counted'),

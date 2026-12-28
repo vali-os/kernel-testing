@@ -392,20 +392,65 @@ MUTATIONS = [
      'a batch ends twice'),
     ('session', f'{COMMON}/netadapter.c', '    if (device->Operations->BatchEnd != NULL) {', '    if (true) {',
      'a MAC without the BatchEnd callback is called through a null pointer'),
-    ('session', f'{COMMON}/pools.c', '        if (!pool->Mapped || pool->Description.direction != direction) {',
-     '        if (pool->Description.direction != direction) {', 'an unregistered pool is handed out'),
-    ('session', f'{COMMON}/pools.c', '        if (!pool->Mapped || pool->Description.direction != direction) {',
-     '        (void)direction;\n        if (!pool->Mapped) {', 'the pool of the other direction is handed out'),
-    ('session', f'{COMMON}/pools.c', '            .Offset = pool->BufferOffset,', '            .Offset = 0,',
+    ('session', f'{COMMON}/pools.c', '    if (!pool->Mapped) {\n        return OS_ENOENT;', '    if (false) {\n        return OS_ENOENT;',
+     'a pool that is not mapped is handed out'),
+    ('session', f'{COMMON}/pools.c', '.Pools[receive ? ETHERNET_RX : ETHERNET_TX];', '.Pools[receive ? ETHERNET_TX : ETHERNET_RX];',
+     'the pool of the other direction is handed out'),
+    ('session', f'{COMMON}/pools.c', '        .Offset = pool->BufferOffset,', '        .Offset = 0,',
      'the offset of the pool in its memory is lost'),
-    ('session', f'{COMMON}/pools.c', '            .Handle = pool->Memory.ID,', '            .Handle = UUID_INVALID,',
+    ('session', f'{COMMON}/pools.c', '        .Handle = pool->Memory.ID,', '        .Handle = UUID_INVALID,',
      'the memory handle of the pool is lost'),
     ('session', f'{COMMON}/pools.c', '    *offsetOut = slot->Packet.data_offset;', '    *offsetOut = 0;',
      'the offset of the frame in its slot is lost'),
     ('session', f'{COMMON}/pools.c', '    *slotIndexOut = slot->Packet.id.slot_id;', '    *slotIndexOut = 0;',
      'the slot index of a packet is lost'),
-    ('session', f'{COMMON}/pools.c', '    *memoryOut = (struct EthernetPoolMemory) { 0 };\n\n    // Registration allows',
-     '    // Registration allows', 'a failed pool query leaves its output as it was'),
+    ('session', f'{COMMON}/pools.c', '    *memoryOut = (struct EthernetPoolMemory) { 0 };\n    if (!pool->Mapped) {',
+     '    if (!pool->Mapped) {', 'a failed pool query leaves its output as it was'),
+    ('session', f'{COMMON}/requests.c', '        &device->Common->Link,\n        session->Fault,\n',
+     '        &(struct ctt_netadapter_link){ .sequence = 1 },\n        session->Fault,\n',
+     'the end of a drain does not carry the link'),
+    ('session', f'{COMMON}/requests.c', '        &device->Common->Link,\n        session->Fault,\n',
+     '        ({ static struct ctt_netadapter_link first; if (first.sequence == 0) { first = device->Common->Link; }\n'
+     '           &first; }),\n        session->Fault,\n',
+     'the end of a drain carries an old copy of the link'),
+    ('session', f'{COMMON}/requests.c', '        &device->Common->Link,\n        session->Fault,\n',
+     '        &device->Common->Link,\n        OS_EOK,\n',
+     'the end of a drain does not carry the fault'),
+    ('session', f'{COMMON}/session.c', '    EthernetPoll(device);\n\n    result->Status = EthernetAcknowledge(device, ack);',
+     '    result->Status = EthernetAcknowledge(device, ack);', 'a drain does not poll the MAC'),
+    ('session', f'{COMMON}/session.c',
+     '    if (device->Common->Session.State == ETHERNET_CLOSED || device->Common->Session.Fault != OS_EOK) {',
+     '    if (device->Common->Session.State == ETHERNET_CLOSED) {', 'a later fault replaces the first one'),
+    # What an open sets up, and what is left after one that failed.
+    ('session', f'{COMMON}/session.c', '    if (request->Mtu != ETHERNET_MTU ||\n', '    if (\n',
+     'an open with another MTU succeeds'),
+    ('session', f'{COMMON}/session.c',
+     '    if (request->Mtu != ETHERNET_MTU ||\n        request->Filter != (CTT_NETADAPTER_RX_FILTER_UNICAST | CTT_NETADAPTER_RX_FILTER_BROADCAST)) {',
+     '    if (request->Mtu != ETHERNET_MTU) {', 'an open with another filter succeeds'),
+    ('session', f'{COMMON}/session.c', '        releaseStatus = __ReleaseSession(device);\n', '        releaseStatus = OS_EOK;\n',
+     'an open that failed keeps what it had set up'),
+    ('session', f'{COMMON}/session.c',
+     '        status = EthernetQueuesReset(device);\n        if (status != OS_EOK) {\n            return status;\n        }\n',
+     '        (void)EthernetQueuesReset(device);\n', 'the pools go while the MAC has not stopped'),
+    ('session', f'{COMMON}/session.c', '    if (session->State == ETHERNET_OPENING) {\n        status = __ReleaseSession(device);',
+     '    if (false) {\n        status = __ReleaseSession(device);', 'an open runs over the pools of one that failed'),
+    ('session', f'{COMMON}/session.c', '            session->Fault = status;\n            WARNING(', '            WARNING(',
+     'the MAC is polled after an open that failed'),
+    ('session', f'{COMMON}/session.c', '    return status == OS_EOK ? session->Fault : status;\n', '    return status;\n',
+     'a session opens with a fault'),
+    ('session', f'{COMMON}/session.c', '    if (device->Common->Session.State != ETHERNET_OPENING) {\n        EthernetSendFault',
+     '    if (true) {\n        EthernetSendFault', 'a client without a session gets a fault event'),
+    ('session', f'{COMMON}/netadapter.c',
+     '        if (device->Common->Session.State != ETHERNET_CLOSED &&\n            device->Common->Session.State != ETHERNET_OPENING) {',
+     '        if (device->Common->Session.State != ETHERNET_CLOSED) {', 'a client without a session gets a link event'),
+    ('session', f'{COMMON}/session.c', '        if (!EthernetPoolMatches(device, i, request->Pools[i])) {', '        if (false) {',
+     'a repeated open changes the pools'),
+    ('session', f'{COMMON}/pools.c', '    if (other->Mapped && other->Description', '    if (false && other->Description',
+     'both directions share one buffer'),
+    ('session', f'{COMMON}/session.c', '        session->Outstanding[ETHERNET_RX] < device->Common->Info.min_rx_slots) {', '        false) {',
+     'a session starts without its receive slots'),
+    ('session', f'{COMMON}/session.c', '    if (session->State == ETHERNET_RUNNING) {\n        return OS_EOK;\n    }\n', '',
+     'a repeated start fails'),
 ]
 
 
@@ -491,11 +536,14 @@ def main():
             if compiled.returncode != 0:
                 print(compiled.stderr[-3000:])
                 raise SystemExit(f'mutation "{reason}" does not build')
-            if run(binary).returncode == 0:
+            result = run(binary)
+            if result.returncode == 0:
                 survivors.append(reason)
                 print(f'NOT caught: {reason}', flush=True)
             else:
-                print(f'Rejected: {reason}', flush=True)
+                # The first line names the check that failed.
+                failed = result.stderr.strip().splitlines()
+                print(f'Rejected: {reason} ({failed[0].split("/")[-1] if failed else "no check failed"})', flush=True)
         if survivors:
             raise SystemExit(f'{len(survivors)} of {len(MUTATIONS)} mutations were not caught')
         print(f'usb_cdc_test: all {len(MUTATIONS)} mutations rejected')

@@ -19,8 +19,12 @@
  * images.
  *
  * A signal handler runs between two instructions of a program. The program must
- * not notice that. This test fills the XMM registers, the x87 registers and the
+ * not notice that. This test fills the vector registers, the x87 registers and the
  * CPU flags with known values, takes a signal, and compares them afterwards.
+ *
+ * The vector registers are XMM0 to XMM15, with 16 bytes each. When the kernel has turned
+ * AVX on, they are the lower halves of YMM0 to YMM15, and the test fills and compares all
+ * 32 bytes. The first line of the test says which of the two it checks.
  *
  * Each signal comes at one known instruction, which lies between a compare and
  * the branch that uses its result. The parts of the test differ in that
@@ -35,7 +39,9 @@
  *            repeated.
  *   control  The same signal, but the program has changed the rounding in MXCSR
  *            and in the x87 control word. The handler must see the normal values,
- *            and the program must get its own values back.
+ *            and the program must get its own values back. With AVX the handler must
+ *            also find zeros in the upper halves of the YMM registers. All parts with a
+ *            handler of this file check that.
  *   busy     Like signal, but the sender makes system calls that copy its memory, one
  *            after the other, until the round is over. Such a copy holds the lock that
  *            the kernel needs to write the frame of a signal. The handler must have
@@ -80,6 +86,7 @@
  * as late and repeats it, so that the registers can be checked on such a kernel.
  *
  * Result lines:
+ *   xstate: arguments "<the text>" registers <xmm or ymm>   (the first line)
  *   xstate: PASS <part> signals=<count>
  *   xstate: FAIL <part> <reason>
  *   xstate: thread <n> core <n> rounds=<n> switched=<n>
@@ -157,22 +164,25 @@
 // Carry, parity, adjust, zero, sign and overflow. A compare sets all of them.
 #define __FLAGS_MASK 0x8D5U
 
-#define __XMM_COUNT 16
+#define __VECTOR_COUNT 16
 #define __X87_COUNT 8
 
-// The vector registers of the test: the size of one in bytes, its name in the assembly
-// and the instruction that loads or stores all of it. Wider registers need only other
-// values here.
-#define __VECTOR_SIZE 16
-#define __VECTOR_NAME "xmm"
-#define __VECTOR_MOVE "movdqu"
+// The bytes of a vector register without and with AVX. A probe has room for the larger one.
+#define __XMM_SIZE 16
+#define __YMM_SIZE 32
 
+// Loads or stores one vector register, with the instruction for each of the two sizes.
 #define __TEXT_OF(value) #value
 #define __TEXT(value)    __TEXT_OF(value)
-#define __LOAD_VECTOR(number) \
-    __VECTOR_MOVE " %c[Xmm]+" #number "*" __TEXT(__VECTOR_SIZE) "(%%rdi), %%" __VECTOR_NAME #number "\n"
-#define __STORE_VECTOR(number) \
-    __VECTOR_MOVE " %%" __VECTOR_NAME #number ", %c[XmmAfter]+" #number "*" __TEXT(__VECTOR_SIZE) "(%%rdi)\n"
+#define __LOAD_VECTOR(move, name, number) \
+    move " %c[Vectors]+" #number "*" __TEXT(__YMM_SIZE) "(%%rdi), %%" name #number "\n"
+#define __STORE_VECTOR(move, name, number) \
+    move " %%" name #number ", %c[VectorsAfter]+" #number "*" __TEXT(__YMM_SIZE) "(%%rdi)\n"
+#define __ALL_VECTORS(step, move, name) \
+    step(move, name, 0)  step(move, name, 1)  step(move, name, 2)  step(move, name, 3) \
+    step(move, name, 4)  step(move, name, 5)  step(move, name, 6)  step(move, name, 7) \
+    step(move, name, 8)  step(move, name, 9)  step(move, name, 10) step(move, name, 11) \
+    step(move, name, 12) step(move, name, 13) step(move, name, 14) step(move, name, 15)
 
 // The part threads: its threads, the rounds that each plays at least, and how long a sleep
 // lasts. A thread that spins gives up after this many steps, which is several seconds.
@@ -208,14 +218,14 @@ enum {
  * The members up to Right are loaded before the signal, the rest is stored after it.
  */
 struct __Probe {
-    uint8_t  Xmm[__XMM_COUNT][__VECTOR_SIZE];
+    uint8_t  Vectors[__VECTOR_COUNT][__YMM_SIZE];
     uint8_t  X87[__X87_COUNT][16];
     uint64_t Mxcsr;
     uint64_t ControlWord;
     uint64_t Left;
     uint64_t Right;
 
-    uint8_t  XmmAfter[__XMM_COUNT][__VECTOR_SIZE];
+    uint8_t  VectorsAfter[__VECTOR_COUNT][__YMM_SIZE];
     // The registers are stored from the top of the x87 stack, so in reverse order.
     uint8_t  X87After[__X87_COUNT][16];
     uint64_t MxcsrAfter;
@@ -224,6 +234,7 @@ struct __Probe {
     uint64_t FlagsAfter;
     uint64_t EqualTaken;
     uint64_t MxcsrNormal;
+    uint64_t VectorSize; // __XMM_SIZE or __YMM_SIZE
 };
 
 // Operands of the compare. Together they give each flag both values.
@@ -233,10 +244,14 @@ static const uint64_t g_operands[][2] = {
 };
 #define __OPERAND_COUNT (sizeof(g_operands) / sizeof(g_operands[0]))
 
+// The bytes of a vector register that the kernel saves: __XMM_SIZE, or __YMM_SIZE with AVX.
+static size_t g_vectorSize = __XMM_SIZE;
+
 // What the handler of SIGUSR1 saw, and how often it ran.
 static volatile unsigned int g_handlerRuns;
 static volatile uint32_t     g_handlerMxcsr;
 static volatile uint16_t     g_handlerControl;
+static volatile int          g_handlerUpperUsed; // an upper half of a YMM register was not zero
 
 // What the sender thread is to do. A round sets SEND right before its compare.
 enum __SenderState {
@@ -258,13 +273,20 @@ static int g_allowLate;
 
 // Loads the registers, runs the instruction prepare, compares, runs the
 // instruction that takes the signal, branches on the compare and stores the
-// registers. Nothing between the second compare and the store of the flags changes a flag, and nothing in between uses
-// an extended register. rdi holds the probe during all of it.
+// registers. Nothing between the second compare and the store of the flags changes a flag,
+// and nothing in between uses an extended register. rdi holds the probe during all of it.
+//
+// An AVX instruction faults when the kernel has not turned AVX on, so the size decides
+// which instructions run. The code after the probe uses SSE, which can be slow while the
+// upper halves are in use, so VZEROUPPER clears them at the end.
 #define __RUN_PROBE(prepare, instruction) \
-    __LOAD_VECTOR(0) __LOAD_VECTOR(1) __LOAD_VECTOR(2) __LOAD_VECTOR(3) \
-    __LOAD_VECTOR(4) __LOAD_VECTOR(5) __LOAD_VECTOR(6) __LOAD_VECTOR(7) \
-    __LOAD_VECTOR(8) __LOAD_VECTOR(9) __LOAD_VECTOR(10) __LOAD_VECTOR(11) \
-    __LOAD_VECTOR(12) __LOAD_VECTOR(13) __LOAD_VECTOR(14) __LOAD_VECTOR(15) \
+    "cmpq $" __TEXT(__YMM_SIZE) ", %c[VectorSize](%%rdi)\n" \
+    "jne 5f\n" \
+    __ALL_VECTORS(__LOAD_VECTOR, "vmovdqu", "ymm") \
+    "jmp 6f\n" \
+    "5:\n" \
+    __ALL_VECTORS(__LOAD_VECTOR, "movdqu", "xmm") \
+    "6:\n" \
     "fninit\n" \
     "fldt %c[X87]+0(%%rdi)\n"   "fldt %c[X87]+16(%%rdi)\n" \
     "fldt %c[X87]+32(%%rdi)\n"  "fldt %c[X87]+48(%%rdi)\n" \
@@ -288,10 +310,14 @@ static int g_allowLate;
     "popq %c[FlagsAfter](%%rdi)\n" \
     "stmxcsr %c[MxcsrAfter](%%rdi)\n" \
     "fnstcw %c[ControlWordAfter](%%rdi)\n" \
-    __STORE_VECTOR(0) __STORE_VECTOR(1) __STORE_VECTOR(2) __STORE_VECTOR(3) \
-    __STORE_VECTOR(4) __STORE_VECTOR(5) __STORE_VECTOR(6) __STORE_VECTOR(7) \
-    __STORE_VECTOR(8) __STORE_VECTOR(9) __STORE_VECTOR(10) __STORE_VECTOR(11) \
-    __STORE_VECTOR(12) __STORE_VECTOR(13) __STORE_VECTOR(14) __STORE_VECTOR(15) \
+    "cmpq $" __TEXT(__YMM_SIZE) ", %c[VectorSize](%%rdi)\n" \
+    "jne 7f\n" \
+    __ALL_VECTORS(__STORE_VECTOR, "vmovdqu", "ymm") \
+    "vzeroupper\n" \
+    "jmp 8f\n" \
+    "7:\n" \
+    __ALL_VECTORS(__STORE_VECTOR, "movdqu", "xmm") \
+    "8:\n" \
     "fstpt %c[X87After]+0(%%rdi)\n"   "fstpt %c[X87After]+16(%%rdi)\n" \
     "fstpt %c[X87After]+32(%%rdi)\n"  "fstpt %c[X87After]+48(%%rdi)\n" \
     "fstpt %c[X87After]+64(%%rdi)\n"  "fstpt %c[X87After]+80(%%rdi)\n" \
@@ -300,9 +326,10 @@ static int g_allowLate;
     "ldmxcsr %c[MxcsrNormal](%%rdi)\n"
 
 #define __PROBE_OFFSETS \
-    __OFFSET(Xmm), __OFFSET(X87), __OFFSET(Mxcsr), __OFFSET(ControlWord), __OFFSET(Left), __OFFSET(Right), \
-    __OFFSET(XmmAfter), __OFFSET(X87After), __OFFSET(MxcsrAfter), __OFFSET(ControlWordAfter), \
-    __OFFSET(FlagsBefore), __OFFSET(FlagsAfter), __OFFSET(EqualTaken), __OFFSET(MxcsrNormal)
+    __OFFSET(Vectors), __OFFSET(X87), __OFFSET(Mxcsr), __OFFSET(ControlWord), __OFFSET(Left), __OFFSET(Right), \
+    __OFFSET(VectorsAfter), __OFFSET(X87After), __OFFSET(MxcsrAfter), __OFFSET(ControlWordAfter), \
+    __OFFSET(FlagsBefore), __OFFSET(FlagsAfter), __OFFSET(EqualTaken), __OFFSET(MxcsrNormal), \
+    __OFFSET(VectorSize)
 
 #define __PROBE_CLOBBERS \
     "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", \
@@ -496,6 +523,44 @@ __SenderMain(
     return __EndThread(&g_senderResult, __SendSignals((uuid_t)(uintptr_t)argument));
 }
 
+// Tells whether an upper half of a YMM register is in use. Reads all of them.
+static int
+__IsUpperUsed(void)
+{
+    uint64_t halves[2];
+
+    __asm__ __volatile__ (
+        "vextractf128 $1, %%ymm0, %%xmm0\n"
+#define __ADD_UPPER(number) \
+        "vextractf128 $1, %%ymm" #number ", %%xmm1\n" "vorps %%xmm1, %%xmm0, %%xmm0\n"
+        __ADD_UPPER(1) __ADD_UPPER(2) __ADD_UPPER(3) __ADD_UPPER(4) __ADD_UPPER(5)
+        __ADD_UPPER(6) __ADD_UPPER(7) __ADD_UPPER(8) __ADD_UPPER(9) __ADD_UPPER(10)
+        __ADD_UPPER(11) __ADD_UPPER(12) __ADD_UPPER(13) __ADD_UPPER(14) __ADD_UPPER(15)
+#undef __ADD_UPPER
+        "vmovups %%xmm0, %0\n"
+        : "=m" (halves)
+        :
+        : "xmm0", "xmm1"
+    );
+    return (halves[0] | halves[1]) != 0;
+}
+
+// Fills the upper halves of all YMM registers. A function may change all of them, but it
+// must keep the lower halves of YMM6 to YMM15.
+static void
+__FillUppers(void)
+{
+#define __FILL_UPPER(number) "vinsertf128 $1, %%xmm0, %%ymm" #number ", %%ymm" #number "\n"
+    __asm__ __volatile__ (
+        "pcmpeqd %%xmm0, %%xmm0\n"
+        __FILL_UPPER(0) __FILL_UPPER(1) __FILL_UPPER(2) __FILL_UPPER(3) __FILL_UPPER(4) __FILL_UPPER(5)
+        __FILL_UPPER(6) __FILL_UPPER(7) __FILL_UPPER(8) __FILL_UPPER(9) __FILL_UPPER(10) __FILL_UPPER(11)
+        __FILL_UPPER(12) __FILL_UPPER(13) __FILL_UPPER(14) __FILL_UPPER(15)
+        ::: "xmm0"
+    );
+#undef __FILL_UPPER
+}
+
 // The handler notes the control values it was started with. Then it changes the
 // registers that the calling convention lets a function change, and the control
 // values too, so that anything that is not put back shows up.
@@ -507,6 +572,7 @@ __OnSignal(
     const uint16_t control = 0x0B7F;
     uint32_t       mxcsrSeen;
     uint16_t       controlSeen;
+    int            upperUsed = g_vectorSize == __YMM_SIZE && __IsUpperUsed();
 
     __asm__ __volatile__ (
         "stmxcsr %0\n"
@@ -523,14 +589,20 @@ __OnSignal(
         : "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "st", "st(1)", "st(2)", "st(3)", "st(4)",
           "st(5)", "st(6)", "st(7)", "cc", "memory"
     );
+    if (g_vectorSize == __YMM_SIZE) {
+        __FillUppers();
+    }
     _CRT_UNUSED(signal);
 
-    g_handlerMxcsr   = mxcsrSeen;
-    g_handlerControl = controlSeen;
+    g_handlerMxcsr     = mxcsrSeen;
+    g_handlerControl   = controlSeen;
+    g_handlerUpperUsed = upperUsed;
     g_handlerRuns++;
 }
 
-// Fills a probe with a pattern that is different in every round and register.
+// Fills a probe with a pattern that is different in every round and register. The bytes count
+// upwards in the lower half of a vector register and downwards in the upper half. So no half
+// is equal to another one, and a half that ends up in the wrong place is seen.
 static void
 __PrepareProbe(
     _Out_ struct __Probe* probe,
@@ -539,9 +611,11 @@ __PrepareProbe(
     _In_  uint16_t        control)
 {
     memset(probe, 0, sizeof(struct __Probe));
-    for (int i = 0; i < __XMM_COUNT; i++) {
-        for (int j = 0; j < __VECTOR_SIZE; j++) {
-            probe->Xmm[i][j] = (uint8_t)(round * 7 + i * 16 + j + 1);
+    for (int i = 0; i < __VECTOR_COUNT; i++) {
+        for (size_t j = 0; j < g_vectorSize; j++) {
+            uint8_t value = (uint8_t)(round * 7 + i * 16 + j % __XMM_SIZE + 1);
+
+            probe->Vectors[i][j] = j < __XMM_SIZE ? value : (uint8_t)~value;
         }
     }
 
@@ -558,6 +632,7 @@ __PrepareProbe(
     probe->Mxcsr       = mxcsr;
     probe->ControlWord = control;
     probe->MxcsrNormal = __MXCSR_NORMAL;
+    probe->VectorSize  = g_vectorSize;
     probe->Left        = g_operands[round % __OPERAND_COUNT][0];
     probe->Right       = g_operands[round % __OPERAND_COUNT][1];
 }
@@ -571,15 +646,20 @@ __CheckProbe(
     _In_ const struct __Probe* probe)
 {
     unsigned int xmmLost     = 0;
+    unsigned int upperLost   = 0;
     unsigned int x87Lost     = 0;
     uint64_t     flags       = probe->FlagsBefore & __FLAGS_MASK;
     uint64_t     flagsAfter  = probe->FlagsAfter & __FLAGS_MASK;
     uint64_t     equal       = probe->Left == probe->Right;
     int          differences = 0;
 
-    for (int i = 0; i < __XMM_COUNT; i++) {
-        if (memcmp(probe->Xmm[i], probe->XmmAfter[i], __VECTOR_SIZE) != 0) {
+    for (int i = 0; i < __VECTOR_COUNT; i++) {
+        if (memcmp(probe->Vectors[i], probe->VectorsAfter[i], __XMM_SIZE) != 0) {
             xmmLost |= 1U << i;
+        }
+        if (memcmp(&probe->Vectors[i][__XMM_SIZE], &probe->VectorsAfter[i][__XMM_SIZE],
+                   g_vectorSize - __XMM_SIZE) != 0) {
+            upperLost |= 1U << i;
         }
     }
     for (int i = 0; i < __X87_COUNT; i++) {
@@ -590,6 +670,10 @@ __CheckProbe(
 
     if (xmmLost != 0) {
         ERROR("xstate: FAIL %s round %u: XMM registers changed, mask 0x%x", part, round, xmmLost);
+        differences++;
+    }
+    if (upperLost != 0) {
+        ERROR("xstate: FAIL %s round %u: upper halves of YMM registers changed, mask 0x%x", part, round, upperLost);
         differences++;
     }
     if (x87Lost != 0) {
@@ -802,6 +886,10 @@ __CheckSignal(
               part, round, g_handlerMxcsr, g_handlerControl);
         failed++;
     }
+    if (g_handlerUpperUsed) {
+        ERROR("xstate: FAIL %s round %u: the handler started with upper halves of the program", part, round);
+        failed++;
+    }
     return failed;
 }
 
@@ -934,6 +1022,27 @@ __TestSignal(
     return failed;
 }
 
+// Tells whether the kernel has turned AVX on. CPUID leaf 1 shows in bit 28 of ecx that the CPU
+// has AVX, and in bit 27 that the kernel uses XSAVE. Only then XGETBV may be used. It reads
+// XCR0, where bit 1 stands for the XMM registers and bit 2 for the upper halves of the YMM
+// registers.
+static int
+__IsAvxOn(void)
+{
+    uint32_t needed = (1U << 27) | (1U << 28);
+    uint32_t eax = 1;
+    uint32_t ebx;
+    uint32_t ecx = 0;
+    uint32_t edx;
+
+    __asm__ __volatile__ ("cpuid" : "+a" (eax), "=b" (ebx), "+c" (ecx), "=d" (edx));
+    if ((ecx & needed) != needed) {
+        return 0;
+    }
+    __asm__ __volatile__ ("xgetbv" : "=a" (eax), "=d" (edx) : "c" (0));
+    return (eax & 0x6) == 0x6;
+}
+
 // The number of the core that runs the caller, from CPUID. A thread never changes its core.
 static uint32_t
 __GetCore(void)
@@ -1028,8 +1137,8 @@ __ProbeSpin(
     );
 }
 
-// Fills a probe with the pattern of one thread and round. The first four bytes of each
-// register name the thread, the register and the round, so no two patterns are equal. The
+// Fills a probe with the pattern of one thread and round. The first four bytes of each half
+// of a register name the thread, the half and the round, so no two patterns are equal. The
 // control values also differ between the threads.
 static void
 __PreparePattern(
@@ -1048,12 +1157,12 @@ __PreparePattern(
     control = (uint16_t)(0x007F | precisions[index % 3] | ((index & 3) << 10));
     __PrepareProbe(probe, index * __THREAD_ROUNDS + round, mxcsr, control);
 
-    for (int i = 0; i < __XMM_COUNT; i++) {
-        for (int j = 0; j < __VECTOR_SIZE; j += 16) {
-            probe->Xmm[i][j]     = (uint8_t)index;
-            probe->Xmm[i][j + 1] = (uint8_t)(i + j);
-            probe->Xmm[i][j + 2] = (uint8_t)round;
-            probe->Xmm[i][j + 3] = (uint8_t)(round >> 8);
+    for (int i = 0; i < __VECTOR_COUNT; i++) {
+        for (size_t j = 0; j < g_vectorSize; j += __XMM_SIZE) {
+            probe->Vectors[i][j]     = (uint8_t)index;
+            probe->Vectors[i][j + 1] = (uint8_t)(i + j);
+            probe->Vectors[i][j + 2] = (uint8_t)round;
+            probe->Vectors[i][j + 3] = (uint8_t)(round >> 8);
         }
     }
     for (int i = 0; i < __X87_COUNT; i++) {
@@ -1103,7 +1212,7 @@ __PlayRound(
 
     if (__CheckProbe("threads", thread->Rounds, &probe) != 0) {
         ERROR("xstate: FAIL threads thread %u on core %u after a %s, XMM0 holds the pattern of thread %u",
-              thread->Index, thread->Core, kinds[kind], probe.XmmAfter[0][0]);
+              thread->Index, thread->Core, kinds[kind], probe.VectorsAfter[0][0]);
         return -1;
     }
     if (oserr != OS_EOK) {
@@ -1314,21 +1423,29 @@ __GiveTurn(
 }
 
 // Takes the turn of one thread a number of times. With a step it adds the step to XMM0 in
-// each turn. The step differs between the threads, so a mixed up register shows.
-// sumOut receives XMM0, or 0 without a step.
+// each turn. The step differs between the threads, so a mixed up register shows. With AVX
+// the upper half of YMM0 holds the step, and nothing changes it.
+// sumOut receives XMM0, and upperOut the upper half of YMM0. Both are 0 without a step, and
+// upperOut also without AVX.
 __NO_REGISTERS static oserr_t
 __TakeTurns(
     _In_  int          self,
     _In_  unsigned int rounds,
     _In_  uint64_t     step,
-    _Out_ uint64_t*    sumOut)
+    _Out_ uint64_t*    sumOut,
+    _Out_ uint64_t*    upperOut)
 {
     int      other = self == __TURN_MAIN ? __TURN_PARTNER : __TURN_MAIN;
+    int      wide  = step != 0 && g_vectorSize == __YMM_SIZE;
     uint64_t sum   = 0;
+    uint64_t upper = 0;
     oserr_t  oserr;
 
     if (step != 0) {
         __asm__ __volatile__ ("movq %0, %%xmm1\npxor %%xmm0, %%xmm0\n" :: "r" (step));
+    }
+    if (wide) {
+        __asm__ __volatile__ ("vinsertf128 $1, %xmm1, %ymm0, %ymm0\n");
     }
     for (unsigned int i = 0; i < rounds; i++) {
         oserr = __WaitForTurn(self);
@@ -1354,7 +1471,11 @@ __TakeTurns(
     if (step != 0) {
         __asm__ __volatile__ ("movq %%xmm0, %0\n" : "=r" (sum));
     }
-    *sumOut = sum;
+    if (wide) {
+        __asm__ __volatile__ ("vextractf128 $1, %%ymm0, %%xmm0\nvmovq %%xmm0, %0\nvzeroupper\n" : "=r" (upper));
+    }
+    *sumOut   = sum;
+    *upperOut = upper;
     return OS_EOK;
 }
 
@@ -1366,9 +1487,10 @@ __PlayBatch(
 {
     uint64_t step = withRegisters ? (self == __TURN_MAIN ? 3 : 5) : 0;
     uint64_t sum;
+    uint64_t upper;
     oserr_t  oserr;
 
-    oserr = __TakeTurns(self, __COST_ROUNDS, step, &sum);
+    oserr = __TakeTurns(self, __COST_ROUNDS, step, &sum, &upper);
     if (oserr == OS_EINTERRUPTED) {
         return -1;
     }
@@ -1379,6 +1501,11 @@ __PlayBatch(
     if (sum != step * __COST_ROUNDS) {
         ERROR("xstate: FAIL cost thread %i: XMM0 holds %llu, not %llu", self,
               (unsigned long long)sum, (unsigned long long)(step * __COST_ROUNDS));
+        return -1;
+    }
+    if (g_vectorSize == __YMM_SIZE && upper != step) {
+        ERROR("xstate: FAIL cost thread %i: the upper half of YMM0 holds %llu, not %llu", self,
+              (unsigned long long)upper, (unsigned long long)step);
         return -1;
     }
     return 0;
@@ -1555,7 +1682,8 @@ __TestMain(
     _CRT_UNUSED(argument);
     _CRT_UNUSED(cancellationToken);
 
-    NOTICE("xstate: arguments \"%s\"", XSTATE_ARGUMENTS);
+    g_vectorSize = __IsAvxOn() ? __YMM_SIZE : __XMM_SIZE;
+    NOTICE("xstate: arguments \"%s\" registers %s", XSTATE_ARGUMENTS, g_vectorSize == __YMM_SIZE ? "ymm" : "xmm");
     word = strtok_r(&arguments[0], " ", &context);
     seconds = word != NULL ? strtoul(word, NULL, 10) : 0;
     if (usched_job_sleep_us((uint64_t)seconds * 1000000U) != 0) {

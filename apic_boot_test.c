@@ -6,8 +6,8 @@
 // model is in apic_boot_model.inc.
 //
 // The penalties go to the production interrupt table (kernel/interrupts/core/table.c),
-// and lines are reserved with the production InterruptReserve (lifecycle.c) and
-// ArchInterruptResolve (api.c).
+// and lines are reserved with the production InterruptReserve (lifecycle.c),
+// InterruptSelectRoute (select.c) and ArchInterruptTranslateLine (api.c).
 //
 // Without an argument the test prints every hardware access of five machines.
 // apic_init_test.py compares the output with testing/apic_boot_access.txt. With
@@ -42,6 +42,7 @@
 #define InterruptIncreasePenalty __TableIncreasePenalty
 #define InterruptRegister        __TableRegister
 #include "../kernel/interrupts/core/table.c"
+#include "../kernel/interrupts/core/select.c"
 #include "../kernel/interrupts/core/lifecycle.c"
 #undef InterruptRegister
 #undef InterruptIncreasePenalty
@@ -68,6 +69,10 @@ static int                      g_failAllocation;
 
 // The error and warning lines since the last machine started.
 static char g_errors[2048];
+// The debug lines about the entries that firmware left, one after the other, and
+// their number.
+static char g_entryLines[8192];
+static int  g_entryLineCount;
 
 void*
 kmalloc(
@@ -84,6 +89,15 @@ LogAppendMessage(
     size_t  length = strlen(g_errors);
     va_list arguments;
 
+    if (level == OSSYSLOGLEVEL_DEBUG && strstr(format, "firmware entry") != NULL) {
+        length = strlen(g_entryLines);
+        va_start(arguments, format);
+        vsnprintf(g_entryLines + length, sizeof(g_entryLines) - length, format, arguments);
+        va_end(arguments);
+        strncat(g_entryLines, "\n", sizeof(g_entryLines) - strlen(g_entryLines) - 1);
+        g_entryLineCount++;
+        return;
+    }
     if (level != OSSYSLOGLEVEL_ERROR && level != OSSYSLOGLEVEL_WARNING) {
         return;
     }
@@ -93,7 +107,7 @@ LogAppendMessage(
 }
 
 oserr_t
-CreateInterruptController(
+InterruptControllerCreate(
     _In_     uuid_t                                id,
     _In_     int                                   interruptLineBase,
     _In_     int                                   numberOfInterrupts,
@@ -110,6 +124,26 @@ CreateInterruptController(
         id, interruptLineBase, numberOfInterrupts, *operations, context
     };
     return OS_EOK;
+}
+
+// The interrupt table looks at the walks of each core. No handler ever runs here, and
+// the machine has one core.
+SystemCpuCore_t*
+CpuCoreNext(
+    _In_ SystemCpuCore_t* cpuCore)
+{
+    (void)cpuCore;
+    return NULL;
+}
+
+CpuInterruptWalks_t*
+CpuCoreInterruptWalks(
+    _In_ SystemCpuCore_t* cpuCore)
+{
+    static CpuInterruptWalks_t walks;
+
+    (void)cpuCore;
+    return &walks;
 }
 
 // The rest of what ArchInterruptInitialize calls. The message controller is
@@ -151,6 +185,13 @@ ApicTimerHandler(
 // The operations are only compared here. x86_ioapic_mask_test.c runs them.
 SystemDomain_t*
 GetCurrentDomain(void)
+{
+    abort();
+}
+
+// Only asked for a line from a legacy ACPI descriptor, which no machine here has.
+int
+CpuIsAmdZen(void)
 {
     abort();
 }
@@ -266,8 +307,14 @@ InterruptControllerResolve(
     _In_    unsigned int                   flags,
     _Out_   InterruptControllerResource_t* resource)
 {
+    oserr_t status;
+
     memset(resource, 0, sizeof(*resource));
-    return ArchInterruptResolve(descriptor, flags, &resource->TableIndex);
+    CHECK(!(flags & INTERRUPT_SOFT));
+    status = ArchInterruptTranslateLine(&descriptor->Line, &descriptor->AcpiConform, &resource->TableIndex);
+    resource->Line = descriptor->Line;
+    resource->AcpiConform = descriptor->AcpiConform;
+    return status;
 }
 
 oserr_t
@@ -358,6 +405,8 @@ __ForgetIoApics(void)
     g_createdCount = 0;
     g_createStatus = OS_EOK;
     g_errors[0] = '\0';
+    g_entryLines[0] = '\0';
+    g_entryLineCount = 0;
 }
 
 // An I/O APIC that was mapped has one controller, with its own ID, first GSI and
@@ -473,7 +522,7 @@ __TestRefusals(void)
     __StartMachine("EOI without an I/O APIC", 0x50001);
     __AddIoApic(2, 0, 0xfec00000, 24);
     g_expectFatal = 1;
-    ApicSendEoi(4, 0x84);
+    ApicSendEoi(4);
     CHECK(g_expectFatal == 0);
     CHECK(strstr(g_errors, "I/O APIC 2 at 0xfec00000 (first GSI 0) is not mapped. The EOI of GSI 4 is skipped") != NULL);
     __ForgetIoApics();
@@ -513,7 +562,7 @@ __TestFailedPenalty(void)
     g_penaltyStatus = OS_EINVALPARAMS;
     CHECK(ApicInitialize() == OS_EOK);
     CHECK(strstr(g_errors, "InterruptIncreasePenalty for line 8 of I/O APIC 7 failed") != NULL);
-    CHECK(strstr(g_errors, "InterruptIncreasePenalty for line 13 of I/O APIC 7 failed") != NULL);
+    CHECK(strstr(g_errors, "line 13") == NULL);
     CHECK(g_models[0].Entries[23] == APIC_MASKED && g_interruptsOn);
 }
 
@@ -549,6 +598,27 @@ __ReserveLine(
     status = InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &id);
     CHECK(status != OS_EOK || LOWORD(id) == INTERRUPT_PHYSICAL_BASE + line);
     return status;
+}
+
+// Picks one of count lines, as a reservation with a list does, and returns it.
+// Returns INTERRUPT_NONE when none of them can be reserved. Reserves nothing.
+static int
+__PickLine(
+    _In_ const int* lines,
+    _In_ int        count)
+{
+    InterruptDescriptor_t         descriptor = { .Line = INTERRUPT_NONE, .Pin = INTERRUPT_NONE };
+    InterruptControllerResource_t resource;
+
+    for (int i = 0; i < count; i++) {
+        descriptor.Vectors[i] = lines[i];
+    }
+    descriptor.Vectors[count] = INTERRUPT_NONE;
+    if (InterruptSelectRoute(&descriptor, INTERRUPT_KERNEL | INTERRUPT_VECTOR, &resource) != OS_EOK) {
+        return INTERRUPT_NONE;
+    }
+    CHECK(resource.TableIndex == (uuid_t)(INTERRUPT_PHYSICAL_BASE + descriptor.Line));
+    return descriptor.Line;
 }
 
 // The slot of every table index has a penalty exactly if it is the index of one of
@@ -599,23 +669,23 @@ __TestFreeLines(void)
     CHECK(g_interruptTableFirstLeaf[INTERRUPT_PHYSICAL_END].Penalty == 0);
 }
 
-// The lines of the 8259 and of an SMI are blocked, by number and in a list. No other
-// line is.
+// The line of the 8259 is blocked, by number and in a list. No other line is, also
+// not the one of an SMI.
 static void
 __TestFirmwarePenalties(void)
 {
-    static const int lines[] = { 0, 5 };
+    static const int lines[] = { 0 };
     static const int lastLine[] = { INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE - 1 };
-    int              candidates[] = { INTERRUPT_PHYSICAL_BASE + 5, INTERRUPT_PHYSICAL_BASE + 6 };
+    static const int candidates[] = { 0, 5 };
 
     __StartMachine("8259 on line 0, SMI on line 5", 0x50014);
     __AddIoApic(2, 0, 0xfec00000, 24);
     CHECK(ArchInterruptInitialize() == OS_EOK);
-    __CheckPenalties(lines, 2);
-    CHECK(__ReserveLine(0) == OS_EBUSY && __ReserveLine(5) == OS_EBUSY);
-    CHECK(InterruptGetLeastLoaded(candidates, 2) == INTERRUPT_PHYSICAL_BASE + 6);
-    CHECK(InterruptGetLeastLoaded(candidates, 1) == INTERRUPT_NONE);
-    CHECK(__ReserveLine(6) == OS_EOK);
+    __CheckPenalties(lines, 1);
+    CHECK(__ReserveLine(0) == OS_EBUSY);
+    CHECK(__PickLine(candidates, 2) == 5);
+    CHECK(__PickLine(candidates, 1) == INTERRUPT_NONE);
+    CHECK(__ReserveLine(5) == OS_EOK && __ReserveLine(6) == OS_EOK);
 
     // The last line with a table index.
     __StartMachine("8259 on line 95", 0x50014);
@@ -631,9 +701,67 @@ __TestFirmwarePenalties(void)
     CHECK(ArchInterruptInitialize() == OS_EOK);
     __CheckPenalties(NULL, 0);
     CHECK(strstr(g_errors, "line 96 of I/O APIC 7 has no table index, its penalty is skipped") != NULL);
-    candidates[0] = INTERRUPT_SOFTWARE_BASE;
-    CHECK(InterruptGetLeastLoaded(candidates, 1) == INTERRUPT_SOFTWARE_BASE);
+    CHECK(__FindSoftwareIndex() == INTERRUPT_SOFTWARE_BASE);
     CHECK(g_models[0].Entries[23] == APIC_MASKED && g_interruptsOn);
+    __ForgetIoApics();
+}
+
+// Every delivery mode, masked and not, on an ISA pin. Bits outside the mode are set
+// too. Only an SMI entry stays as firmware wrote it, and only the unmasked ExtINT pin
+// has a blocked line. One line in the log names each entry that is not plain.
+static void
+__TestFirmwareEntries(void)
+{
+    static const int    isaLine[] = { 4 };
+    const uint64_t      rest = 0x0300000000002031ULL;
+    struct ModelIoApic* model;
+    char                expected[200];
+
+    for (uint64_t entry = 0; entry < 16; entry++) {
+        uint64_t    mode = entry & 7;
+        int         masked = entry >= 8;
+        uint64_t    firmware = rest | (mode << 8) | (masked ? APIC_MASKED : 0);
+        int         smi = mode == APIC_MODE_SMI;
+        int         legacy = mode == APIC_MODE_EXTINT && !masked;
+        const char* action = smi ? "left alone as an SMI entry" :
+            legacy ? "masked and blocked as the route of the 8259" : "masked and cleared";
+
+        __StartMachine("one firmware entry", 0x50014);
+        model = __AddIoApic(2, 0, 0xfec00000, 24);
+        for (int pin = 0; pin < 24; pin++) {
+            model->Entries[pin] = APIC_MASKED;
+        }
+        model->Entries[4] = firmware;
+        CHECK(ArchInterruptInitialize() == OS_EOK);
+        CHECK(model->Entries[4] == (smi ? firmware : APIC_MASKED));
+        for (int pin = 0; pin < 24; pin++) {
+            CHECK(pin == 4 || model->Entries[pin] == APIC_MASKED);
+        }
+        __CheckPenalties(isaLine, legacy);
+        CHECK(__ReserveLine(4) == (legacy ? OS_EBUSY : OS_EOK));
+        CHECK(g_errors[0] == '\0');
+
+        // A masked entry with fixed delivery is plain.
+        if (masked && mode == APIC_MODE_FIXED) {
+            CHECK(g_entryLineCount == 0);
+            continue;
+        }
+        snprintf(expected, sizeof(expected), "I/O APIC 2: pin 4 (GSI 4) has firmware entry 0x%016llx, %s\n",
+                 (unsigned long long)firmware, action);
+        CHECK(g_entryLineCount == 1 && !strcmp(g_entryLines, expected));
+    }
+
+    // The line names the pin and the GSI of the second I/O APIC. The 8259 is on pin 0
+    // of the first one, so an ExtINT pin that follows is only cleared.
+    __StartMachine("entries of two I/O APICs", 0x50014);
+    __AddIoApic(2, 0, 0xfec00000, 24);
+    model = __AddIoApic(7, 24, 0xfec01100, 24);
+    g_models[0].Entries[7] = APIC_EXTINT_ROUTE;
+    CHECK(ArchInterruptInitialize() == OS_EOK);
+    CHECK(strstr(g_entryLines, "I/O APIC 2: pin 0 (GSI 0) has firmware entry 0x0000000000000700, masked and blocked") != NULL);
+    CHECK(strstr(g_entryLines, "I/O APIC 2: pin 7 (GSI 7) has firmware entry 0x0000000000000700, masked and cleared") != NULL);
+    CHECK(strstr(g_entryLines, "I/O APIC 7: pin 5 (GSI 29) has firmware entry 0x0000000000000200, left alone") != NULL);
+    CHECK(model->Entries[5] == APIC_DELIVERY_MODE(APIC_MODE_SMI) && g_models[0].Entries[7] == APIC_MASKED);
     __ForgetIoApics();
 }
 
@@ -649,6 +777,7 @@ main(
         __TestBootOrder();
         __TestFreeLines();
         __TestFirmwarePenalties();
+        __TestFirmwareEntries();
         return 0;
     }
     CHECK(argc == 1);

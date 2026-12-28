@@ -1,5 +1,8 @@
 /** Exercise EL0 demand faults and signal-frame validation without privileged instructions. */
-#include "../../kernel/arch/aarch64/exceptions/exceptions.c"
+#ifndef EXCEPTIONS_SOURCE
+#define EXCEPTIONS_SOURCE "../../kernel/arch/aarch64/exceptions/exceptions.c"
+#endif
+#include EXCEPTIONS_SOURCE
 
 static MemorySpace_t g_space;
 static unsigned int g_attributes;
@@ -8,16 +11,23 @@ static oserr_t g_copyStatus;
 static Context_t g_signalFrame;
 
 static void
-__Check(
-    _In_ int condition,
+__Exit(
     _In_ int code)
 {
     register long value __asm__("x0") = code;
     register long number __asm__("x8") = 93;
 
+    __asm__ volatile("svc 0" :: "r"(value), "r"(number) : "memory");
+    __builtin_unreachable();
+}
+
+static void
+__Check(
+    _In_ int condition,
+    _In_ int code)
+{
     if (!condition) {
-        __asm__ volatile("svc 0" :: "r"(value), "r"(number) : "memory");
-        __builtin_unreachable();
+        __Exit(code);
     }
 }
 
@@ -62,14 +72,48 @@ MemorySpaceCopyFromUser(
     return g_copyStatus;
 }
 
+// A page that is committed by the time the handler looks at it. Another thread was first, or
+// a change of its rights is over. The access repeats when the entry allows it, and nothing
+// is committed a second time.
+static void
+__TestCommittedPage(void)
+{
+    Context_t context = {0};
+
+    g_faultCalls = 0;
+    context.FaultAddress = 0x8000001007ULL;
+    context.ErrorCode = (0x24ULL << 26) | 7;
+    g_attributes = MAPPING_USERSPACE | MAPPING_COMMIT;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_MAPPED, 50);
+    context.ErrorCode |= 1ULL << 6;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_MAPPED, 51);
+    __Check(g_faultCalls == 0, 52);
+
+    // The rights still count: a write to a read-only page, a fetch from data, and any access
+    // to a page of the kernel.
+    g_attributes |= MAPPING_READONLY;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_FAULT, 53);
+    context.ErrorCode = (0x20ULL << 26) | 7;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_FAULT, 54);
+    g_attributes |= MAPPING_EXECUTABLE;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_MAPPED, 55);
+    context.ErrorCode = (0x24ULL << 26) | 7;
+    g_attributes = MAPPING_COMMIT;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_FAULT, 56);
+    __Check(g_faultCalls == 0, 57);
+
+    // A permission fault is no missing page. The entry was there and refused the access.
+    g_attributes = MAPPING_USERSPACE | MAPPING_COMMIT;
+    context.ErrorCode = (0x24ULL << 26) | 15;
+    __Check(__ResolvePageFault(&context, 1) == OSPAGEFAULT_RESULT_FAULT, 58);
+}
+
 void
 _start(void)
 {
     Context_t context = {0};
     unsigned int signal;
     unsigned int flags;
-    register long result __asm__("x0") = 0;
-    register long syscallNumber __asm__("x8") = 93;
 
     context.FaultAddress = 0x8000001007ULL;
     context.ErrorCode = (0x24ULL << 26) | 7;
@@ -133,6 +177,6 @@ _start(void)
         flags = (signal << 24) | SIGNAL_FLAG_SEPERATE_STACK | SIGNAL_FLAG_HARDWARE_TRAP;
         __Check(SIGNAL_FLAG_NO(flags | SIGNAL_FLAG_PAGEFAULT) == signal, 41);
     }
-    __asm__ volatile("svc 0" :: "r"(result), "r"(syscallNumber) : "memory");
-    __builtin_unreachable();
+    __TestCommittedPage();
+    __Exit(0);
 }

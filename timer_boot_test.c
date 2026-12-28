@@ -1,5 +1,5 @@
 /* Calibration must never run before selection of the discovered reference. */
-#include "../kernel/arch/x86/components/timers.c"
+#include "../kernel/arch/x86/timer/timers.c"
 #include <stdio.h>
 #include <stdlib.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)

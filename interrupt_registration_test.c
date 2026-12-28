@@ -14,12 +14,15 @@
 #define MAX_SUPPORTED_INTERRUPTS INTERRUPT_TEST_TABLE_SIZE
 #endif
 // interrupt_table_test.py swaps in mutated copies of the resources, core,
-// controller, chain, group, and priv sources.
+// controller, bus handler, group, and priv sources.
 #ifndef RESOURCES_SOURCE
 #define RESOURCES_SOURCE "../kernel/interrupts/resources/resources.c"
 #endif
 #ifndef CORE_TABLE_SOURCE
 #define CORE_TABLE_SOURCE "../kernel/interrupts/core/table.c"
+#endif
+#ifndef CORE_SELECT_SOURCE
+#define CORE_SELECT_SOURCE "../kernel/interrupts/core/select.c"
 #endif
 #ifndef CORE_ONESHOT_SOURCE
 #define CORE_ONESHOT_SOURCE "../kernel/interrupts/core/oneshot.c"
@@ -32,15 +35,16 @@
 #endif
 #include RESOURCES_SOURCE
 #include CORE_TABLE_SOURCE
+#include CORE_SELECT_SOURCE
 #include CORE_ONESHOT_SOURCE
 #include CORE_LIFECYCLE_SOURCE
 #include CORE_DISPATCH_SOURCE
 #include "../librt/libds/sparse_array.c"
-// interrupt_table_test.py also swaps in mutated copies of chain.c.
-#ifndef CHAIN_SOURCE
-#define CHAIN_SOURCE "../kernel/interrupts/chain/chain.c"
+// interrupt_table_test.py also swaps in mutated copies of bus_handler.c.
+#ifndef BUS_HANDLER_SOURCE
+#define BUS_HANDLER_SOURCE "../kernel/interrupts/bus_handler/bus_handler.c"
 #endif
-#include CHAIN_SOURCE
+#include BUS_HANDLER_SOURCE
 // interrupt_table_test.py also swaps in mutated copies of the controller files.
 #ifndef CONTROLLER_LINE_SOURCE
 #define CONTROLLER_LINE_SOURCE "../kernel/interrupts/controller/line.c"
@@ -118,9 +122,11 @@ static int          g_failUnmap;
 static unsigned int g_yields;
 static unsigned int g_handlerCalls;
 static unsigned int g_ackCalls;
+static uint32_t     g_ackIndex;
 static int          g_failCopy;
 static int          g_failCopyOut;
 static void*        g_failCopyAddress;
+static void*        g_failWriteAddress;
 static int          g_failSyscall = -1;
 static uuid_t       g_updateProbe = UUID_INVALID;
 static const uuid_t g_testIndex = 64;
@@ -146,13 +152,27 @@ static unsigned int g_problemDiagnostics;
 static unsigned int g_traceDiagnostics;
 static unsigned int g_allDiagnostics;
 
-static SystemMachine_t g_testMachine;
+// The cores of the machine. The test itself runs on core 0. A case puts any core
+// inside a table walk with __EnterWalk, which models a handler that runs there.
+#define __TEST_CORES 4U
+
+struct SystemCpuCore {
+    CpuInterruptWalks_t   Walks;
+    struct SystemCpuCore* Next;
+};
+
+static struct SystemCpuCore g_testCores[__TEST_CORES] = {
+    { .Next = &g_testCores[1] }, { .Next = &g_testCores[2] }, { .Next = &g_testCores[3] }, { .Next = NULL }
+};
+static struct SystemCpuCore* g_currentCore = &g_testCores[0];
+
+static SystemMachine_t g_testMachine = { .Processor.Cores = &g_testCores[0] };
 
 // Enables or disables an interrupt of the model. The message controllers of the
 // tests and the line controllers (__TestLineSetEnabled) all come here.
 static oserr_t __TestConfigure(const InterruptControllerResource_t* interrupt, int enable);
 
-oserr_t InitializeInterruptTable(void) { return OS_EOK; }
+oserr_t InitializeFastInterruptTable(void) { return OS_EOK; }
 void InitializeInterruptHandlers(void) { }
 static uint32_t
 __TestMessageCapacity(
@@ -221,7 +241,7 @@ ArchInterruptInitialize(void)
     if (g_messageVectors == 0) {
         return OS_EOK;
     }
-    return CreateInterruptMessageController(&source, &backend, &controllerId);
+    return InterruptMessageControllerCreate(&source, &backend, &controllerId);
 }
 void ArchProcessorHalt(void) { abort(); }
 
@@ -305,7 +325,8 @@ kfree(void* allocation)
     free(allocation);
 }
 
-static _Atomic(unsigned int) g_spinlocksHeld;
+// Per thread, as the Windows runner also runs a case with four threads.
+static _Thread_local unsigned int g_spinlocksHeld;
 
 // Set by a test to run each time the interrupt table lock is taken, with the
 // lock held. Models a handler that starts on another CPU at that moment.
@@ -334,6 +355,114 @@ SpinlockReleaseIrq(Spinlock_t* lock)
     if (lock == &g_interruptTableLock && g_tableUnlockAction != NULL) {
         g_tableUnlockAction();
     }
+}
+
+// The kernel mutex, which only the interrupt groups use here. No case has two
+// threads on one group, so a wait can only end when g_mutexWaitAction ends the
+// operation of the other thread that a test has modeled with __HoldGroup.
+// interrupt_group_lock_test.c runs the groups with real threads.
+#define __TEST_THREAD  ((uuid_t)1)
+#define __OTHER_THREAD ((uuid_t)2)
+
+static void                     (*g_mutexWaitAction)(void);
+static _Thread_local unsigned int g_mutexesHeld;
+static _Atomic(unsigned int)      g_liveMutexes;
+static _Atomic(unsigned int)      g_mutexLocks;
+static _Atomic(unsigned int)      g_mutexUnlocks;
+static unsigned int               g_mutexWaits;
+
+void
+MutexConstruct(
+    _In_ Mutex_t*     mutex,
+    _In_ unsigned int configuration)
+{
+    CHECK(configuration == MUTEX_FLAG_PLAIN);
+    atomic_store(&mutex->Owner, UUID_INVALID);
+    g_liveMutexes++;
+}
+
+void
+MutexDestruct(
+    _In_ Mutex_t* mutex)
+{
+    CHECK(atomic_load(&mutex->Owner) == UUID_INVALID);
+    CHECK(g_liveMutexes > 0);
+    g_liveMutexes--;
+}
+
+void
+MutexLock(
+    _In_ Mutex_t* mutex)
+{
+    void (*action)(void) = g_mutexWaitAction;
+
+    // A lock may sleep, so it is taken neither under a spinlock nor in an
+    // interrupt. No thread holds two group mutexes.
+    CHECK(g_spinlocksHeld == 0 && !g_active);
+    CHECK(g_mutexesHeld == 0);
+    if (atomic_load(&mutex->Owner) != UUID_INVALID) {
+        CHECK(atomic_load(&mutex->Owner) == __OTHER_THREAD && action != NULL);
+        g_mutexWaitAction = NULL;
+        g_mutexWaits++;
+        action();
+        CHECK(atomic_load(&mutex->Owner) == UUID_INVALID);
+    }
+    atomic_store(&mutex->Owner, __TEST_THREAD);
+    g_mutexesHeld++;
+    g_mutexLocks++;
+}
+
+void
+MutexUnlock(
+    _In_ Mutex_t* mutex)
+{
+    CHECK(atomic_load(&mutex->Owner) == __TEST_THREAD);
+    CHECK(g_mutexesHeld == 1);
+    atomic_store(&mutex->Owner, UUID_INVALID);
+    g_mutexesHeld--;
+    g_mutexUnlocks++;
+}
+
+// Models an operation of another thread on the group, from its __BeginGroup to
+// its __EndGroup.
+static void
+__HoldGroup(
+    _In_ struct __InterruptGroup* group)
+{
+    CHECK(group != NULL && atomic_load(&group->Lock.Owner) == UUID_INVALID);
+    atomic_store(&group->Lock.Owner, __OTHER_THREAD);
+    group->Users++;
+}
+
+static void
+__LetGroupGo(
+    _In_ struct __InterruptGroup* group)
+{
+    CHECK(atomic_load(&group->Lock.Owner) == __OTHER_THREAD && group->Users > 0);
+    atomic_store(&group->Lock.Owner, UUID_INVALID);
+    group->Users--;
+}
+
+// Runs as g_mutexWaitAction: the other thread ends its operation on g_heldGroup
+// while this thread waits for it.
+static struct __InterruptGroup* g_heldGroup;
+
+static void
+__FinishHeldGroup(void)
+{
+    // The waiting thread is counted too, or the group could be freed under it.
+    CHECK(g_heldGroup->Users == 2);
+    __LetGroupGo(g_heldGroup);
+}
+
+// Holds the group until this thread waits for it.
+static void
+__HoldGroupUntilWait(
+    _In_ struct __InterruptGroup* group)
+{
+    __HoldGroup(group);
+    g_heldGroup = group;
+    g_mutexWaitAction = __FinishHeldGroup;
 }
 
 // libds allocation hooks, used only for interrupt table leaves. A leaf may be
@@ -403,16 +532,46 @@ __TableEntry(
     return slot != NULL ? slot : &g_emptyTableEntry;
 }
 
-uuid_t
-ThreadCurrentHandle(void)
-{
-    return 1;
-}
-
-// Set by a test to model another thread that finishes a group or callback
-// update (Updating) while the cleanup after a process waits for it.
+// Set by a test to model another thread that finishes a callback update
+// (Updating) while the cleanup after a process waits for it.
 static void (*g_yieldAction)(void);
 static unsigned int g_updateYields;
+
+// Starts a table walk on a core, as an interrupt there does.
+static void
+__EnterWalk(
+    _In_ unsigned int core)
+{
+    struct SystemCpuCore* current = g_currentCore;
+
+    g_currentCore = &g_testCores[core];
+    InterruptReadEnter();
+    g_currentCore = current;
+}
+
+static void
+__ExitWalk(
+    _In_ unsigned int core)
+{
+    struct SystemCpuCore* current = g_currentCore;
+
+    g_currentCore = &g_testCores[core];
+    InterruptReadExit();
+    g_currentCore = current;
+}
+
+// The walks in progress on all cores. A walk inside another one counts too.
+static unsigned int
+__CountWalks(void)
+{
+    unsigned int count = 0;
+    unsigned int i;
+
+    for (i = 0; i < __TEST_CORES; i++) {
+        count += atomic_load(&g_testCores[i].Walks.Depth);
+    }
+    return count;
+}
 
 void
 ArchThreadYield(void)
@@ -426,18 +585,32 @@ ArchThreadYield(void)
         return;
     }
 
-    // Model another CPU finishing the reader that disable must wait for.
+    // Model core 1 finishing the walk that disable must wait for.
     CHECK(g_holdReader);
     CHECK(g_liveMappings > 0);
     g_holdReader = 0;
     g_yields++;
-    InterruptReadExit();
+    __ExitWalk(1);
 }
 
 SystemCpuCore_t*
 CpuCoreCurrent(void)
 {
-    return NULL;
+    return g_currentCore;
+}
+
+SystemCpuCore_t*
+CpuCoreNext(
+    SystemCpuCore_t* core)
+{
+    return core->Next;
+}
+
+CpuInterruptWalks_t*
+CpuCoreInterruptWalks(
+    SystemCpuCore_t* core)
+{
+    return &core->Walks;
 }
 
 SystemCpuState_t
@@ -450,11 +623,11 @@ CpuCoreState(
 
 static uuid_t       g_currentSpace = 2;
 static uuid_t       g_processPrincipal;
-static DeviceIo_t   g_completionIo;
-static unsigned int g_completionAcks;
-static unsigned int g_completionReads;
-static unsigned int g_completionHandlerBefore;
-static unsigned int g_completionParentBefore;
+static DeviceIo_t   g_busHandlerIo;
+static unsigned int g_busHandlerAcks;
+static unsigned int g_busHandlerReads;
+static unsigned int g_handlerCallsBefore;
+static unsigned int g_ackCallsBefore;
 static int          g_identityClone;
 
 // Clones the fake has handed out. Unmap must use the returned address and the
@@ -610,7 +783,8 @@ __TestIoMapSyscall(void)
     g_expectedIoUnmap = 0x8000;
     g_expectedIoLength = 0x168;
     CHECK(ScIoSpaceMap(77, 0x128, 64, &mapping) != OS_EOK);
-    CHECK(g_expectedIoUnmap == 0 && g_liveMappings == 0 && mapping == 0);
+    // The failed copy can leave a part of the address behind, which says nothing.
+    CHECK(g_expectedIoUnmap == 0 && g_liveMappings == 0);
     g_failCopyOut = 0;
     CHECK(ScIoSpaceMap(77, 0x128, 64, &mapping) == OS_EOK && mapping == 0x8128);
     CHECK(MemorySpaceUnmap(NULL, mapping - 0x128, 0x168) == OS_EOK);
@@ -625,7 +799,7 @@ CreateKernelSystemDeviceIo(
     if (++g_ioCalls == g_failIo) {
         return OS_EUNKNOWN;
     }
-    *destination = source->Id == 900 ? &g_completionIo : source;
+    *destination = source->Id == 900 ? &g_busHandlerIo : source;
     g_liveIo++;
     return OS_EOK;
 }
@@ -642,18 +816,64 @@ ReleaseKernelSystemDeviceIo(DeviceIo_t* resource)
 // interrupt source override does on x86, or INTERRUPT_NONE to keep the line.
 static int g_resolvedLine = INTERRUPT_NONE;
 
+// With g_modelLines set, each line below __TEST_MODEL_LINES has a slot of its own,
+// as on x86, and line g_overrideSource is routed to g_overrideLine and gets
+// g_overrideFlags. Without it every line has the slot g_testResolveIndex. The
+// slots of the first lines are ones that no other test keeps reserved.
+#define __TEST_MODEL_LINES     96
+#define __TEST_MODEL_LINE_SLOT 72
+static int          g_modelLines;
+static int          g_overrideSource = INTERRUPT_NONE;
+static int          g_overrideLine;
+static unsigned int g_overrideFlags;
+static unsigned int g_translateCalls;
+
 oserr_t
-ArchInterruptResolve(
-    InterruptDescriptor_t* interrupt,
-    unsigned int flags,
-    uuid_t* tableIndex)
+ArchInterruptTranslateLine(
+    int*          line,
+    unsigned int* acpiConform,
+    uint32_t*     tableIndexOut)
 {
-    CHECK(!(flags & INTERRUPT_MSI));
-    if (g_resolvedLine != INTERRUPT_NONE) {
-        interrupt->Line = g_resolvedLine;
+    int          routedLine = *line;
+    unsigned int routedConform = *acpiConform;
+
+    g_translateCalls++;
+    if (g_failResolve) {
+        return OS_EUNKNOWN;
     }
-    *tableIndex = g_testResolveIndex;
-    return g_failResolve ? OS_EUNKNOWN : OS_EOK;
+
+    if (g_modelLines) {
+        if (routedLine == g_overrideSource) {
+            routedLine = g_overrideLine;
+            routedConform = g_overrideFlags;
+        }
+        if (routedLine < 0 || routedLine >= __TEST_MODEL_LINES) {
+            return OS_EINVALPARAMS;
+        }
+        *line = routedLine;
+        *acpiConform = routedConform;
+        *tableIndexOut = (uint32_t)(__TEST_MODEL_LINE_SLOT + routedLine);
+        return OS_EOK;
+    }
+
+    if (g_resolvedLine != INTERRUPT_NONE) {
+        *line = g_resolvedLine;
+    }
+    *tableIndexOut = g_testResolveIndex;
+    return OS_EOK;
+}
+
+// The slots for software interrupts that name none.
+#define __TEST_SOFTWARE_FIRST 8U
+#define __TEST_SOFTWARE_COUNT 4U
+
+void
+ArchInterruptGetSoftwareRange(
+    uint32_t* firstIndexOut,
+    uint32_t* countOut)
+{
+    *firstIndexOut = __TEST_SOFTWARE_FIRST;
+    *countOut = __TEST_SOFTWARE_COUNT;
 }
 
 // Model of the ArchInterruptValidateFixedLine architecture hook. The production
@@ -686,17 +906,22 @@ ArchInterruptValidateFixedLine(
 // force. The production versions live in kernel/arch and are tested on their
 // own by interrupt_gsiv_test.py. GIC: the line is the GSIV, an SPI with a
 // table slot (the test's GIC has g_extendedSlots extended SPIs), and active
-// low is refused. X86 and Refused: an ISA IRQ with an override moves to the
-// override's GSI. The test has one override, IRQ 0 to GSI 2.
+// low is refused. The flags stay as given. X86 and Refused: an ISA IRQ with an
+// override moves to the override's GSI. The test has one override, IRQ 0 to GSI 2,
+// which makes the line edge, active high. A legacy descriptor does the same to a line
+// without an override.
 static unsigned int g_extendedSlots = 1024;
 static unsigned int g_gsivHookCalls;
 
 oserr_t
 ArchInterruptResolveGsiv(
-    uint32_t     gsiv,
-    unsigned int acpiFlags,
-    int*         lineOut)
+    uint32_t      gsiv,
+    unsigned int  acpiFlags,
+    int*          lineOut,
+    unsigned int* acpiFlagsOut)
 {
+    const unsigned int trigger = INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY;
+
     g_gsivHookCalls++;
     if (g_fixedLineRule == TestFixedLineGic) {
         if (!((gsiv >= 32 && gsiv < 1020) || (gsiv >= 4096 && gsiv - 4096 < g_extendedSlots))) {
@@ -706,13 +931,16 @@ ArchInterruptResolveGsiv(
             return OS_ENOTSUPPORTED;
         }
         *lineOut = (int)gsiv;
+        *acpiFlagsOut = acpiFlags;
         return OS_EOK;
     }
     if (gsiv == 0) {
         *lineOut = 2;
+        *acpiFlagsOut = acpiFlags & ~trigger;
         return OS_EOK;
     }
     *lineOut = (int)gsiv;
+    *acpiFlagsOut = (acpiFlags & INTERRUPT_ACPICONFORM_ISA_IRQ) ? (acpiFlags & ~trigger) : acpiFlags;
     return OS_EOK;
 }
 
@@ -766,6 +994,7 @@ __CheckLineCall(
     CHECK(context == &g_testLineContext && resource->Controller->Type == SystemInterruptControllerLine);
     CHECK(!(resource->Flags & (INTERRUPT_SOFT | INTERRUPT_MSI)));
     CHECK(resource->Line >= line->InterruptLineBase && resource->Line - line->InterruptLineBase < line->NumberOfInterruptLines);
+    CHECK(resource->ControllerLine == resource->Line - line->InterruptLineBase);
 }
 
 static oserr_t
@@ -795,7 +1024,7 @@ __CreateLineController(
     int    firstLine,
     int    lineCount)
 {
-    return CreateInterruptController(id, firstLine, lineCount, &g_testLineOperations, &g_testLineContext);
+    return InterruptControllerCreate(id, firstLine, lineCount, &g_testLineOperations, &g_testLineContext);
 }
 
 // The controller of the test lines for the cases that need no particular one.
@@ -837,6 +1066,7 @@ __CheckEmpty(void)
     CHECK(atomic_load(&__TableEntry(g_testIndex)->HoldState) == __HOLD_IDLE);
     CHECK(g_retiredInterrupts == NULL);
     CHECK(g_liveDescriptors == g_registryAllocations + 0 && g_liveMappings == 0 && g_liveIo == 0);
+    CHECK(g_liveMutexes == 0 && g_mutexesHeld == 0 && g_mutexWaitAction == NULL);
 }
 
 static void
@@ -905,6 +1135,9 @@ __TestRegistration(void)
     CHECK(existing != NULL && existing->Owner == 2);
     // Kernel copies keep the page offset that the clone returns, without adding it twice.
     CHECK((uintptr_t)existing->KernelResources.Handler % 4096 == 0x003);
+    // Dispatch calls the mapped copy, never the address in the driver's own space.
+    CHECK(existing->KernelResources.Handler != interrupt.ResourceTable.Handler);
+    CHECK(existing->DispatchHandler == existing->KernelResources.Handler);
     CHECK(existing->KernelResources.MemoryResources[0].Address % 4096 == 0x005);
     CHECK(existing->KernelResources.MemoryResources[0].Length == 128);
     CHECK(existing->KernelResources.MemoryResources[1].Address % 4096 == 0x007);
@@ -921,7 +1154,7 @@ __TestRegistration(void)
     CHECK(id != UUID_INVALID);
     existing = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
     CHECK(existing != NULL && LOWORD(existing->Id) == g_testIndex);
-    CHECK(existing->Routing.Source == 17);
+    CHECK(existing->Routing.Line == 17);
     CHECK(InterruptUnregister(id) == OS_EOK);
     __CheckEmpty();
 
@@ -938,9 +1171,8 @@ Context_t* CpuCoreExitInterrupt(Context_t* context)
     g_active = 0;
     return context;
 }
-void ArchInterruptAcknowledge(int source, uint32_t index)
+void ArchInterruptAcknowledge(uint32_t index)
 {
-    (void)source;
 #ifdef INTERRUPT_MIP_HOST_TEST
     CHECK(index >= 32 && index < MAX_SUPPORTED_INTERRUPTS);
 #else
@@ -948,31 +1180,29 @@ void ArchInterruptAcknowledge(int source, uint32_t index)
     CHECK(index == g_testResolveIndex || index == 200 || (index >= 160 && index < 180) ||
           (index >= 224 && index < 240));
 #endif
-    if (index >= 224 && index < 240) {
-        CHECK(source == INTERRUPT_NONE);
-    }
+    g_ackIndex = index;
     g_ackCalls++;
 }
-static oserr_t __CompletionWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
+static oserr_t __BusHandlerWrite(DeviceIo_t* io, size_t offset, size_t value, size_t width)
 {
-    CHECK(io == &g_completionIo && offset == 24 && value == 0x5a && width == 4);
-    CHECK(g_handlerCalls == g_completionHandlerBefore + 1);
-    CHECK(g_ackCalls == g_completionParentBefore);
-    g_completionAcks++;
+    CHECK(io == &g_busHandlerIo && offset == 24 && value == 0x5a && width == 4);
+    CHECK(g_handlerCalls == g_handlerCallsBefore + 1);
+    CHECK(g_ackCalls == g_ackCallsBefore);
+    g_busHandlerAcks++;
     return OS_EOK;
 }
-static size_t __CompletionRead(DeviceIo_t* io, size_t offset, size_t width)
+static size_t __BusHandlerRead(DeviceIo_t* io, size_t offset, size_t width)
 {
-    CHECK(io == &g_completionIo && offset == 28 && width == 4);
-    CHECK(g_completionAcks == g_completionReads + 1);
-    g_completionReads++;
+    CHECK(io == &g_busHandlerIo && offset == 28 && width == 4);
+    CHECK(g_busHandlerAcks == g_busHandlerReads + 1);
+    g_busHandlerReads++;
     return 0;
 }
 InterruptFunctionTable_t* GetFastInterruptTable(void)
 {
     static InterruptFunctionTable_t functions = {
-        .ReadIoSpace = __CompletionRead,
-        .WriteIoSpace = __CompletionWrite,
+        .ReadIoSpace = __BusHandlerRead,
+        .WriteIoSpace = __BusHandlerWrite,
         .EventSignal = UserEventSignal
     };
     return &functions;
@@ -987,11 +1217,19 @@ __CountHandler(InterruptFunctionTable_t* table, void* context)
     return IRQSTATUS_NOT_HANDLED;
 }
 
-/** Checks the actual userspace-copy boundary while keeping addresses host-local. */
+/**
+ * Checks the actual userspace-copy boundary while keeping addresses host-local. A failed read
+ * clears the kernel buffer, and a failed write leaves its first half, as the real functions do.
+ */
 static oserr_t
 __CopyInterruptUser(void* user, void* kernel, size_t length, bool toUser)
 {
-    if (g_failCopy || user == g_failCopyAddress || (toUser && g_failCopyOut)) {
+    if (toUser && (g_failCopy || g_failCopyOut || user == g_failCopyAddress || user == g_failWriteAddress)) {
+        memcpy(user, kernel, length / 2);
+        return OS_EINVALPARAMS;
+    }
+    if (g_failCopy || user == g_failCopyAddress) {
+        memset(kernel, 0, length);
         return OS_EINVALPARAMS;
     }
     memcpy(toUser ? user : kernel, toUser ? kernel : user, length);
@@ -1030,7 +1268,7 @@ enum __TestSyscall {
     __SC_INTERRUPT_BIND                         = Syscall_InterruptBind(0, 0),
     __SC_INTERRUPT_ENABLE                       = Syscall_InterruptEnable(0),
     __SC_INTERRUPT_DISABLE                      = Syscall_InterruptDisable(0),
-    __SC_INTERRUPT_LINE_SOURCE_RESOLVE          = Syscall_InterruptLineSourceResolve(0, 0),
+    __SC_INTERRUPT_LINE_SOURCE_RESOLVE          = Syscall_InterruptLineSourceResolve(0, 0, 0),
     __SC_INTERRUPT_RELEASE                      = Syscall_InterruptRelease(0),
     __SC_INTERRUPT_GET_MESSAGE                  = Syscall_InterruptGetMessage(0, 0, 0),
     __SC_INTERRUPT_BUS_HANDLER_CREATE           = Syscall_InterruptBusHandlerCreate(0),
@@ -1052,6 +1290,9 @@ syscall3(SCTYPE number, SCTYPE handle, SCTYPE index, SCTYPE output)
         return OS_EUNKNOWN;
     }
     switch (number) {
+        case __SC_INTERRUPT_LINE_SOURCE_RESOLVE:
+            return ScInterruptLineSourceResolve((void*)(uintptr_t)handle, (void*)(uintptr_t)index,
+                                                (void*)(uintptr_t)output);
         case __SC_INTERRUPT_GET_MESSAGE:
             return ScInterruptGetMessage(handle, index, (void*)(uintptr_t)output);
         case __SC_INTERRUPT_BUS_STATUS:
@@ -1068,8 +1309,6 @@ SCTYPE
 syscall2(SCTYPE number, SCTYPE first, SCTYPE second)
 {
     switch (number) {
-        case __SC_INTERRUPT_LINE_SOURCE_RESOLVE:
-            return ScInterruptLineSourceResolve((void*)(uintptr_t)first, (void*)(uintptr_t)second);
         case __SC_INTERRUPT_MESSAGE_CONTROLLER_RESOLVE:
             return ScInterruptMessageControllerResolve((void*)(uintptr_t)first, (void*)(uintptr_t)second);
         case __SC_INTERRUPT_ALLOCATE:
@@ -1147,6 +1386,58 @@ static void __TestFree(void* value)
 #undef free
 #include "../librt/libddk/interrupts/bus.c"
 
+// The flags of the last __ResolveLineSource.
+#define __TEST_NO_CONFORM 0xA5A5U
+static unsigned int g_resolvedConform;
+
+// Resolves a line source through libddk and the system call. A failed call must leave the
+// flags as they were, and a Device Tree identity has none.
+static oserr_t
+__ResolveLineSource(
+    const InterruptLineSourceIdentity_t* identity,
+    uuid_t*                              id)
+{
+    oserr_t status;
+
+    g_resolvedConform = __TEST_NO_CONFORM;
+    status = DeviceInterruptLineSourceResolve(identity, id, &g_resolvedConform);
+    if (status != OS_EOK) {
+        CHECK(g_resolvedConform == __TEST_NO_CONFORM);
+    } else if (identity->Kind == InterruptLineSourceDeviceTree) {
+        CHECK(g_resolvedConform == 0);
+    }
+    return status;
+}
+
+/**
+ * A resolve that fails changes neither of its two answers, also when the failed write has left
+ * its first half. The identity must be one that resolves.
+ */
+static void
+__TestLineSourceKeepsAnswers(
+    const InterruptLineSourceIdentity_t* identity)
+{
+    const uuid_t       oldId = 0x11223344;
+    const unsigned int oldConform = 0x55667788;
+    uuid_t             id = oldId;
+    unsigned int       conform = oldConform;
+
+    CHECK(ScInterruptLineSourceResolve(identity, &id, &conform) == OS_EOK);
+    CHECK(id != oldId && conform != oldConform);
+    for (int i = 0; i < 4; i++) {
+        void* answer = i % 2 == 0 ? (void*)&id : (void*)&conform;
+
+        id = oldId;
+        conform = oldConform;
+        // The address can't be used at all, or it can only be read.
+        g_failCopyAddress = i < 2 ? answer : NULL;
+        g_failWriteAddress = i < 2 ? NULL : answer;
+        CHECK(ScInterruptLineSourceResolve(identity, &id, &conform) == OS_EINVALPARAMS);
+        CHECK(id == oldId && conform == oldConform);
+    }
+    g_failWriteAddress = NULL;
+}
+
 /** Verify reservation, sharing, synchronization and ownership independently of DDK. */
 static void
 __TestLifecycle(void)
@@ -1215,7 +1506,7 @@ __TestLifecycle(void)
     CHECK(InterruptBind(first, &descriptor.ResourceTable, NULL) == OS_EOK);
     g_updateProbe = UUID_INVALID;
     CHECK(InterruptSetEnabled(first, 1) == OS_EOK);
-    InterruptReadEnter();
+    __EnterWalk(1);
     g_holdReader = 1;
     CHECK(InterruptSetEnabled(first, 0) == OS_EOK);
     CHECK(g_yields == 1 && !g_holdReader);
@@ -1242,11 +1533,12 @@ __TestLifecycle(void)
     CHECK(InterruptUnregister(first) == OS_EOK);
     __CheckEmpty();
 
-    // A retained reference and a running reader each prevent early freeing.
+    // A retained reference and a running handler each prevent early freeing.
+    // The handler releases its own reservation, and never waits for itself.
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
     entry = InterruptGet(first);
     CHECK(entry != NULL);
-    InterruptReadEnter();
+    __EnterWalk(0);
     g_active = 1;
     CHECK(InterruptUnregister(first) == OS_EOK);
     CHECK(g_liveDescriptors == g_registryAllocations + 1 && __TableEntry(g_testIndex)->Penalty == 1);
@@ -1254,7 +1546,7 @@ __TestLifecycle(void)
     // A reclaim while a handler runs backs off and changes nothing.
     CHECK(InterruptReclaimRetired() == OS_EBUSY);
     CHECK(__TableEntry(g_testIndex)->Penalty == 1 && g_retiredInterrupts != NULL);
-    InterruptReadExit();
+    __ExitWalk(0);
     g_active = 0;
     // The reclaim runs. The referenced entry stays on the list, but its
     // penalty is released.
@@ -1301,30 +1593,37 @@ __ReserveCountingLine(
     return id;
 }
 
-// Handlers that start on another CPU while a release reclaims. Each one
-// starts as the reclaim takes the table lock, after its first check of the
-// reader count, and finishes at the next ArchThreadYield.
+// Handlers that start on other cores while a release reclaims. One starts each
+// time the release takes the table lock after it has retired its entry: on core 1
+// in InterruptPut, on core 2 as the wait begins, and on core 3 as the entries are
+// freed. The ones on core 1 and 2 finish at the next ArchThreadYield.
 static unsigned int g_lateHandlerStarts;
 
 static void
 __LateHandlerFinishes(void)
 {
-    InterruptReadExit();
+    if (atomic_load(&g_testCores[1].Walks.Depth) != 0) {
+        __ExitWalk(1);
+        g_yieldAction = __LateHandlerFinishes;
+        return;
+    }
+    __ExitWalk(2);
 }
 
 static void
 __LateHandlerStarts(void)
 {
-    if (g_retiredInterrupts == NULL || g_lateHandlerStarts == 0) {
+    if (g_retiredInterrupts == NULL || g_lateHandlerStarts == 3) {
         return;
     }
-    g_lateHandlerStarts--;
-    InterruptReadEnter();
-    g_yieldAction = __LateHandlerFinishes;
+    __EnterWalk(++g_lateHandlerStarts);
+    if (g_lateHandlerStarts == 1) {
+        g_yieldAction = __LateHandlerFinishes;
+    }
 }
 
-// A release outside interrupt context returns only after a reclaim has run,
-// even when a handler starts between its wait and its reclaim. The slot can
+// A release outside interrupt context returns only after its entry was reclaimed,
+// also when another handler starts between its wait and its reclaim. The slot can
 // then be reserved exclusively at once. The reservation itself never waits.
 static void
 __TestReleaseReclaims(void)
@@ -1338,22 +1637,186 @@ __TestReleaseReclaims(void)
     descriptor.ResourceTable.Handler = __CountHandler;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
 
-    // The first start hits the reclaim of InterruptPut, which backs off. The
-    // second hits the reclaim after the release waited for the first one.
+    // InterruptPut backs off for the handler on core 1. The wait then sees the ones
+    // on core 1 and 2. The one on core 3 began after the wait, so it can't use the
+    // entry and does not hold the release back.
     yields = g_updateYields;
-    g_lateHandlerStarts = 2;
     g_tableLockAction = __LateHandlerStarts;
     CHECK(InterruptUnregister(first) == OS_EOK);
     g_tableLockAction = NULL;
     CHECK(g_retiredInterrupts == NULL && __TableEntry(g_testIndex)->Penalty == 0);
     CHECK(g_liveDescriptors == g_registryAllocations);
-    CHECK(g_lateHandlerStarts == 0 && g_yieldAction == NULL);
-    CHECK(atomic_load(&g_interruptReaders) == 0 && g_updateYields == yields + 2);
+    CHECK(g_lateHandlerStarts == 3 && g_yieldAction == NULL && g_updateYields == yields + 2);
+    CHECK(__CountWalks() == 1 && atomic_load(&g_testCores[3].Walks.Depth) == 1);
 
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &second) == OS_EOK);
+    __ExitWalk(3);
     CHECK(InterruptUnregister(second) == OS_EOK);
     __CheckEmpty();
-    puts("Release: a handler that starts before the reclaim is waited for, and the slot is free on return");
+    puts("Release: a handler that runs when the wait begins is waited for, and the slot is free on return");
+}
+
+// The yield count at which a wait takes too long. A wait that needs all cores idle
+// together would never end in the cases below.
+static unsigned int g_lastYield;
+
+// Core 1 and 2 take turns, so one of them is always inside a walk.
+static void
+__SwapWalks(void)
+{
+    unsigned int from = atomic_load(&g_testCores[1].Walks.Depth) != 0 ? 1 : 2;
+
+    CHECK(g_updateYields < g_lastYield);
+    __EnterWalk(3 - from);
+    __ExitWalk(from);
+    CHECK(__CountWalks() == 1);
+    g_yieldAction = __SwapWalks;
+}
+
+// Core 1, 2 and 3 end a walk and start the next one before anybody looks again.
+// Depth of each is 1 every time it is read, and never zero on all cores.
+static void
+__RestartWalks(void)
+{
+    unsigned int i;
+
+    CHECK(g_updateYields < g_lastYield);
+    for (i = 1; i < __TEST_CORES; i++) {
+        __ExitWalk(i);
+        CHECK(__CountWalks() == __TEST_CORES - 2);
+        __EnterWalk(i);
+    }
+    g_yieldAction = __RestartWalks;
+}
+
+// Ends the inner walk of core 1 first, and the outer one at the next yield.
+static void
+__EndNestedWalk(void)
+{
+    __ExitWalk(1);
+    if (atomic_load(&g_testCores[1].Walks.Depth) != 0) {
+        CHECK(atomic_load(&g_testCores[1].Walks.Finished) == 0);
+        g_yieldAction = __EndNestedWalk;
+    }
+}
+
+static uuid_t g_laterRelease;
+
+// A handler on core 1 releases its own reservation, after the wait of another
+// release has passed core 1. Then the walk on core 2 ends, and so does that wait.
+static void
+__ReleaseDuringWait(void)
+{
+    struct SystemCpuCore* current = g_currentCore;
+
+    __EnterWalk(1);
+    g_currentCore = &g_testCores[1];
+    g_active = 1;
+    CHECK(InterruptUnregister(g_laterRelease) == OS_EOK);
+    g_active = 0;
+    g_currentCore = current;
+    __ExitWalk(2);
+}
+
+// What a wait and a reclaim do with the walks of each core.
+static void
+__TestWalksPerCore(void)
+{
+    InterruptDescriptor_t descriptor = {0};
+    SystemInterrupt_t*    entry;
+    uuid_t                first;
+    unsigned int          yields;
+    unsigned int          i;
+
+    descriptor.Line = g_testIndex;
+    descriptor.ResourceTable.Handler = __CountHandler;
+
+    // A walk on any core holds back a reclaim that can't wait. InterruptPut in
+    // interrupt context is such a reclaim, and ArchThreadYield would fail here.
+    for (i = 0; i < __TEST_CORES; i++) {
+        CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+        __EnterWalk(i);
+        g_active = 1;
+        CHECK(InterruptReclaimRetired() == OS_EOK);
+        CHECK(InterruptUnregister(first) == OS_EOK);
+        CHECK(InterruptReclaimRetired() == OS_EBUSY);
+        CHECK(g_retiredInterrupts != NULL && __TableEntry(g_testIndex)->Penalty == 1);
+        __ExitWalk(i);
+        g_active = 0;
+        CHECK(InterruptReclaimRetired() == OS_EOK);
+        __CheckEmpty();
+    }
+
+    // The cores are never idle together. The wait ends all the same, and the slot
+    // is free afterwards.
+    yields = g_updateYields;
+    g_lastYield = yields + 100;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+    __EnterWalk(1);
+    g_yieldAction = __SwapWalks;
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    g_yieldAction = NULL;
+    CHECK(__CountWalks() == 1 && g_updateYields > yields);
+    __CheckEmpty();
+    __ExitWalk(atomic_load(&g_testCores[1].Walks.Depth) != 0 ? 1 : 2);
+
+    // The same when every core is in a walk each time the wait looks. One yield for
+    // each core is enough in both waits of the release.
+    yields = g_updateYields;
+    g_lastYield = yields + 100;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+    for (i = 1; i < __TEST_CORES; i++) {
+        __EnterWalk(i);
+    }
+    g_yieldAction = __RestartWalks;
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    g_yieldAction = NULL;
+    CHECK(__CountWalks() == __TEST_CORES - 1 && g_updateYields == yields + 2 * (__TEST_CORES - 1));
+    __CheckEmpty();
+    for (i = 1; i < __TEST_CORES; i++) {
+        __ExitWalk(i);
+    }
+
+    // A walk inside another one is over when the outer one is.
+    yields = g_updateYields;
+    atomic_store(&g_testCores[1].Walks.Finished, 0);
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+    __EnterWalk(1);
+    __EnterWalk(1);
+    g_yieldAction = __EndNestedWalk;
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    CHECK(g_yieldAction == NULL && g_updateYields == yields + 2 && __CountWalks() == 0);
+    CHECK(atomic_load(&g_testCores[1].Walks.Finished) == 1);
+    __CheckEmpty();
+
+    // The wait of a disable frees what was retired before it, and leaves an entry
+    // that was retired while it waited for core 2.
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &first) == OS_EOK);
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &g_laterRelease) == OS_EOK);
+    __EnterWalk(2);
+    g_active = 1;
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    g_active = 0;
+    CHECK(__TableEntry(g_testIndex)->Penalty == 2);
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &first) == OS_EOK);
+    g_yieldAction = __ReleaseDuringWait;
+    CHECK(InterruptSetEnabled(first, 0) == OS_EOK);
+    CHECK(g_yieldAction == NULL && __CountWalks() == 1);
+    CHECK(g_retiredInterrupts != NULL && g_retiredInterrupts->Id == g_laterRelease);
+    CHECK(g_retiredInterrupts->RetiredLink == NULL && __TableEntry(g_testIndex)->Penalty == 2);
+    __ExitWalk(1);
+    CHECK(InterruptUnregister(first) == OS_EOK);
+    __CheckEmpty();
+
+    // An entry with a reference stays after the reclaim of a release that waited.
+    // Its penalty is gone, and the last InterruptPut frees it.
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE, &first) == OS_EOK);
+    entry = InterruptGet(first);
+    CHECK(entry != NULL && InterruptUnregister(first) == OS_EOK);
+    CHECK(g_retiredInterrupts == entry && entry->Id == first && __TableEntry(g_testIndex)->Penalty == 0);
+    InterruptPut(entry);
+    __CheckEmpty();
+    puts("Walks per core: the wait, the reclaim that can't wait, nesting, order and references passed");
 }
 
 // The interrupt table is a sparse array: the first 256 entries are static,
@@ -1392,7 +1855,7 @@ __TestTableLeaves(void)
     // A leaf that was never created reads as empty: no descriptor, penalty 0,
     // no reservation to find, and dispatch acknowledges with no handler.
     CHECK(sparse_array_lookup(&g_interruptTable, __TEST_LEAF_INDEX) == NULL);
-    CHECK(InterruptGetPenalty((int)__TEST_LEAF_INDEX) == 0);
+    CHECK(InterruptGetPenalty(__TEST_LEAF_INDEX) == 0);
     CHECK(InterruptGet((7U << 16) | __TEST_LEAF_INDEX) == NULL);
     CHECK(InterruptSetEnabled((7U << 16) | __TEST_LEAF_INDEX, 1) == OS_ENOENT);
     g_testResolveIndex = __TEST_LEAF_INDEX;
@@ -1448,16 +1911,16 @@ __TestTableLeaves(void)
         }
 
         // Release in another order. 2047 goes through the retire path: a
-        // running handler keeps its penalty until the reader leaves.
+        // running handler keeps its penalty until the walk is over.
         CHECK(InterruptUnregister(ids[2]) == OS_EOK);
         CHECK(InterruptUnregister(ids[0]) == OS_EOK);
         CHECK(InterruptSetEnabled(ids[4], 0) == OS_EOK);
-        InterruptReadEnter();
+        __EnterWalk(0);
         g_active = 1;
         CHECK(InterruptUnregister(ids[4]) == OS_EOK);
         CHECK(__TableEntry(2047)->Penalty == 1 && atomic_load(&__TableEntry(2047)->Descriptor) == NULL);
         CHECK(g_retiredInterrupts != NULL);
-        InterruptReadExit();
+        __ExitWalk(0);
         g_active = 0;
         CHECK(InterruptReclaimRetired() == OS_EOK);
         CHECK(__TableEntry(2047)->Penalty == 0 && g_retiredInterrupts == NULL);
@@ -1564,7 +2027,7 @@ __TestDiagnostics(void)
     CHECK(InterruptUnregister(id) == OS_EOK);
 
     snprintf(expected, sizeof(expected),
-             "InterruptControllerResolve: ArchInterruptResolve line %u, flags 0x0 failed: %u",
+             "InterruptControllerResolve: ArchInterruptTranslateLine line %u, flags 0x0 failed: %u",
              g_testIndex, OS_EUNKNOWN);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     g_failResolve = 1;
@@ -1598,8 +2061,9 @@ __TestDiagnostics(void)
     CHECK(InterruptBind(id, &descriptor.ResourceTable, NULL) == OS_EOK);
 
     snprintf(expected, sizeof(expected),
-             "InterruptControllerSetEnabled: SetEnabled line controller %u, line %u, enable 1 failed: %u",
-             __TEST_LINE_CONTROLLER, g_testIndex, OS_EUNKNOWN);
+             "InterruptControllerSetEnabled: SetEnabled line controller %u, line %u (controller line %u), "
+             "enable 1 failed: %u",
+             __TEST_LINE_CONTROLLER, g_testIndex, g_testIndex, OS_EUNKNOWN);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     g_failConfigure = 1;
     CHECK(InterruptSetEnabled(id, 1) == OS_EUNKNOWN);
@@ -1699,9 +2163,9 @@ __CheckGroupCalls(
     CHECK(ScInterruptRelease(handle) == expected);
 }
 
-// A process may use only the groups it created. The answers come in the order
-// OS_ENOENT, OS_EPERMISSIONS and OS_EBUSY, and a refused call changes nothing.
-// The kernel may use every group.
+// A process may use only the groups it created. OS_ENOENT comes before
+// OS_EPERMISSIONS, and both come before the wait for a group that another thread
+// works on. A refused call changes nothing. The kernel may use every group.
 static void
 __TestGroupCaller(void)
 {
@@ -1715,6 +2179,8 @@ __TestGroupCaller(void)
     struct __InterruptGroup* kernelGroup;
     InterruptMessage_t       message;
     DeviceInterruptMessage_t copy;
+    unsigned int             locks;
+    unsigned int             waits;
 
     g_identityClone = 1;
     g_messageVectors = 2;
@@ -1729,26 +2195,30 @@ __TestGroupCaller(void)
     kernelGroup = __FindGroup(kernel.Handle);
     CHECK(userGroup->Owner == 2 && kernelGroup->Owner == 2);
 
-    // The group of another process and a kernel group, also while they are busy.
-    // The refused calls neither take nor clear the Updating mark.
-    for (int updating = 0; updating < 2; updating++) {
-        userGroup->Updating = updating;
-        kernelGroup->Updating = updating;
+    // The group of another process and a kernel group, also while another thread
+    // holds them. The refused calls never wait and are not counted.
+    locks = g_mutexLocks;
+    for (uint32_t held = 0; held < 2; held++) {
+        if (held) {
+            __HoldGroup(userGroup);
+            __HoldGroup(kernelGroup);
+        }
         g_currentSpace = 3;
         __CheckGroupCalls(user.Handle, OS_EPERMISSIONS);
         __CheckGroupCalls(kernel.Handle, OS_EPERMISSIONS);
-        CHECK(InterruptGroupUnbind(InterruptGroupCallerProcess, user.Handle) == OS_EPERMISSIONS);
         g_currentSpace = 2;
         __CheckGroupCalls(kernel.Handle, OS_EPERMISSIONS);
-        CHECK(InterruptGroupUnbind(InterruptGroupCallerProcess, kernel.Handle) == OS_EPERMISSIONS);
-        CHECK(userGroup->Updating == updating && kernelGroup->Updating == updating);
+        CHECK(userGroup->Users == held && kernelGroup->Users == held && g_mutexLocks == locks);
     }
+    __LetGroupGo(userGroup);
+    __LetGroupGo(kernelGroup);
 
-    // The process that made the group gets OS_EBUSY, and an unknown handle is not
-    // found, whoever asks.
-    __CheckGroupCalls(user.Handle, OS_EBUSY);
-    userGroup->Updating = 0;
-    kernelGroup->Updating = 0;
+    // The process that made the group waits for the other thread and then gets
+    // its answer. An unknown handle is not found, whoever asks.
+    waits = g_mutexWaits;
+    __HoldGroupUntilWait(userGroup);
+    CHECK(ScInterruptGetMessage(user.Handle, 0, &copy) == OS_EOK);
+    CHECK(g_mutexWaits == waits + 1 && userGroup->Users == 0);
     __CheckGroupCalls(kernel.Handle + (1U << 16U), OS_ENOENT);
     CHECK(__FindGroup(user.Handle) == userGroup && atomic_load(&userGroup->Enabled) && g_liveMappings == 1);
     CHECK(__FindGroup(kernel.Handle) == kernelGroup && !atomic_load(&kernelGroup->Enabled));
@@ -1770,7 +2240,7 @@ __TestGroupCaller(void)
     g_messageVectors = 0;
     g_identityClone = 0;
     __CheckEmpty();
-    puts("Group callers: other processes and kernel groups refused before the busy check in every call passed");
+    puts("Group callers: other processes and kernel groups refused before the wait in every call passed");
 }
 
 static void
@@ -1792,7 +2262,7 @@ __TestDdkDisableRetry(void)
 
     // The group closes dispatch before the controller disable can fail. Enable
     // must finish that incomplete stop and reopen dispatch, even without a bus
-    // provider to set the DDK's pending-cleanup state.
+    // driver to set the DDK's pending-cleanup state.
     g_failConfigure = 1;
     CHECK(DeviceInterruptDisable(&interrupt) == OS_EUNKNOWN);
     CHECK(ScInterruptEnable(interrupt.State->Handle) == OS_EBUSY);
@@ -2020,14 +2490,13 @@ __TestMessageQuery(void)
     g_currentSpace = 2;
     g_failCopyOut = 1;
     CHECK(ScInterruptGetMessage(result.Handle, 0, &message) == OS_EINVALPARAMS);
+    // The kernel can leave a part of the message behind. libddk keeps that from its caller.
+    message = sentinel;
     CHECK(DeviceInterruptGetMessage(&interrupt, 0, &message) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
     g_failSyscall = __SC_INTERRUPT_GET_MESSAGE;
     CHECK(DeviceInterruptGetMessage(&interrupt, 0, &message) == OS_EUNKNOWN);
     g_failSyscall = -1;
-    g_groups->Updating = 1;
-    CHECK(ScInterruptGetMessage(result.Handle, 0, &message) == OS_EBUSY);
-    g_groups->Updating = 0;
     CHECK(memcmp(&message, &sentinel, sizeof(message)) == 0);
     CHECK(interrupt.State->Delivery == InterruptDeliveryStopped && g_liveMappings == 0);
     CHECK(DeviceInterruptDestroy(&interrupt) == OS_EOK);
@@ -2117,7 +2586,6 @@ __TestGroups(void)
     g_failEnableCall = 0;
     CHECK(InterruptGroupSetEnabled(InterruptGroupCallerKernel, result.Handle, 1) == OS_EOK);
     g_dispatchOnConfigure = 0;
-    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, result.Handle) == OS_EBUSY);
     CHECK(InterruptGroupBind(InterruptGroupCallerKernel, result.Handle, 0, &resources) == OS_EBUSY);
     for (uint32_t i = 0; i < result.Count; i++) {
         InterruptHandle(NULL, messages[i].Data);
@@ -2128,7 +2596,7 @@ __TestGroups(void)
         InterruptHandle(NULL, messages[i].Data);
     }
     CHECK(g_handlerCalls == calls + 4);
-    CHECK(InterruptGroupUnbind(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
+    CHECK(InterruptGroupDisable(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_EOK);
     CHECK(InterruptGroupRelease(InterruptGroupCallerKernel, result.Handle) == OS_ENOENT);
     __CheckEmpty();
@@ -2410,7 +2878,7 @@ __TestInterruptHostCapability(void)
 
     g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
     CHECK(DeviceInterruptMessageControllerResolve(&messageQuery, &controller) == OS_EPERMISSIONS);
-    CHECK(DeviceInterruptLineSourceResolve(&lineQuery, &controller) == OS_EPERMISSIONS);
+    CHECK(__ResolveLineSource(&lineQuery, &controller) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusHandlerCreate(&handler) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusHandlerBind(1, &resources) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusHandlerRelease(1) == OS_EPERMISSIONS);
@@ -2458,7 +2926,7 @@ __TestInterruptHostCapability(void)
     CHECK(DeviceInterruptMessageControllerResolve(&messageQuery, &controller) == OS_EOK);
     CHECK(controller == g_testMessageDomain);
     g_failCopy = 1;
-    CHECK(DeviceInterruptLineSourceResolve(&lineQuery, &controller) == OS_EINVALPARAMS);
+    CHECK(__ResolveLineSource(&lineQuery, &controller) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
     g_failCopy = 0;
     CHECK(DeviceInterruptBusHandlerCreate(&handler) == OS_EOK);
@@ -2482,11 +2950,384 @@ __TestInterruptHostCapability(void)
 #include "interrupt_reserve_message.inc"
 #include "interrupt_controller_test.inc"
 
-#include "interrupt_completion_test.inc"
+#include "interrupt_bus_handler_test.inc"
 #include "native_interrupt_test.inc"
 #include "interrupt_cascade_test.inc"
+#include "interrupt_select_test.inc"
 #include "interrupt_event_test.inc"
 #include "interrupt_oneshot_test.inc"
+
+// What the last calls of __RecordHandler and __OtherRecordHandler were given.
+static InterruptFunctionTable_t* g_recordTable;
+static void*                     g_recordContexts[4];
+static unsigned int              g_recordCalls;
+static unsigned int              g_otherRecordCalls;
+static SystemInterrupt_t*        g_recordEntry;
+
+static irqstatus_t
+__RecordHandler(
+    _In_ InterruptFunctionTable_t* table,
+    _In_ void*                     context)
+{
+    CHECK(g_recordCalls < sizeof(g_recordContexts) / sizeof(g_recordContexts[0]));
+    g_recordTable = table;
+    g_recordContexts[g_recordCalls++] = context;
+    return IRQSTATUS_NOT_HANDLED;
+}
+
+static irqstatus_t
+__OtherRecordHandler(
+    _In_ InterruptFunctionTable_t* table,
+    _In_ void*                     context)
+{
+    (void)table;
+    (void)context;
+    g_otherRecordCalls++;
+    return IRQSTATUS_HANDLED;
+}
+
+// The entry holds nothing that a removed handler left behind.
+static void
+__CheckNoHandler(
+    _In_ SystemInterrupt_t* entry)
+{
+    CHECK(entry->DispatchHandler == NULL && entry->DispatchContext == NULL);
+    CHECK(entry->KernelResources.Handler == NULL && entry->KernelResources.HandleResource == UUID_INVALID);
+    CHECK(entry->KernelResources.MemoryResources[0].Address == 0 && entry->BusHandler == NULL);
+}
+
+// Another CPU still walks the slot while the unbind waits for it. That walk may
+// use the pointers until it ends.
+static void
+__FinishWalkDuringUnbind(void)
+{
+    CHECK(g_recordEntry->DispatchHandler == __RecordHandler);
+    CHECK(g_recordEntry->DispatchContext == &g_recordEntry->KernelResources);
+    __ExitWalk(1);
+}
+
+// What dispatch calls for a kernel handler, a driver's mapped handler and the
+// default handler, and that nothing of a binding stays after it was removed.
+static void
+__TestDispatchHandlers(void)
+{
+    InterruptDescriptor_t    descriptor = { .Line = (int)g_testIndex };
+    InterruptResourceTable_t defaults = { .Handler = NULL, .HandleResource = g_eventHandle };
+    InterruptResourceTable_t other = { .Handler = __OtherRecordHandler };
+    SystemInterrupt_t*       kernelEntry;
+    SystemInterrupt_t*       userEntry;
+    uuid_t                   kernelId;
+    uuid_t                   userId;
+    unsigned int             acks = g_ackCalls;
+    unsigned int             signals;
+    int                      marker;
+
+    // An interrupt without a reservation still gets its EOI.
+    g_ackIndex = 0;
+    InterruptHandle(NULL, g_testIndex);
+    CHECK(g_ackCalls == acks + 1 && g_ackIndex == g_testIndex);
+
+    // A kernel handler and a driver's handler on one line. The later reservation
+    // is called first, and each gets its own context.
+    g_identityClone = 1;
+    descriptor.Context = &marker;
+    descriptor.ResourceTable.Handler = __RecordHandler;
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &kernelId) == OS_EOK);
+    kernelEntry = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
+    CHECK(InterruptReserve(&descriptor, 0, &userId) == OS_EOK);
+    userEntry = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
+    CHECK(kernelEntry->Id == kernelId && userEntry->Id == userId);
+    __CheckNoHandler(kernelEntry);
+    __CheckNoHandler(userEntry);
+
+    CHECK(InterruptBind(kernelId, &descriptor.ResourceTable, NULL) == OS_EOK);
+    descriptor.ResourceTable.MemoryResources[0].Address = 0x2005;
+    descriptor.ResourceTable.MemoryResources[0].Length = 128;
+    CHECK(InterruptBind(userId, &descriptor.ResourceTable, NULL) == OS_EOK);
+    CHECK(InterruptSetEnabled(kernelId, 1) == OS_EOK && InterruptSetEnabled(userId, 1) == OS_EOK);
+    InterruptHandle(NULL, g_testIndex);
+    CHECK(g_recordCalls == 2 && g_recordTable == GetFastInterruptTable());
+    CHECK(g_recordContexts[0] == &userEntry->KernelResources && g_recordContexts[1] == &marker);
+    CHECK(g_ackIndex == g_testIndex);
+
+    // Removing the driver's handler waits for a running walk, then clears the
+    // pointers, also when the unmap fails. The kernel handler keeps running.
+    CHECK(InterruptSetEnabled(userId, 0) == OS_EOK);
+    g_recordEntry = userEntry;
+    g_yieldAction = __FinishWalkDuringUnbind;
+    __EnterWalk(1);
+    g_failUnmap = 1;
+    CHECK(InterruptUnbind(userId) == OS_EUNKNOWN);
+    g_failUnmap = 0;
+    CHECK(g_yieldAction == NULL && __CountWalks() == 0);
+    CHECK(userEntry->DispatchHandler == NULL && userEntry->DispatchContext == NULL);
+    CHECK(InterruptUnbind(userId) == OS_EOK);
+    __CheckNoHandler(userEntry);
+    InterruptHandle(NULL, g_testIndex);
+    CHECK(g_recordCalls == 3 && g_recordContexts[2] == &marker);
+
+    // A new binding calls the new handler only.
+    CHECK(InterruptSetEnabled(kernelId, 0) == OS_EOK);
+    CHECK(InterruptUnbind(kernelId) == OS_EOK);
+    __CheckNoHandler(kernelEntry);
+    CHECK(InterruptBind(kernelId, &other, NULL) == OS_EOK);
+    CHECK(InterruptSetEnabled(kernelId, 1) == OS_EOK);
+    InterruptHandle(NULL, g_testIndex);
+    CHECK(g_recordCalls == 3 && g_otherRecordCalls == 1);
+    CHECK(InterruptUnregister(kernelId) == OS_EOK);
+
+    // A release that can't unmap keeps the reservation, but not the pointers.
+    CHECK(InterruptBind(userId, &descriptor.ResourceTable, NULL) == OS_EOK);
+    g_failUnmap = 1;
+    CHECK(InterruptUnregister(userId) == OS_EUNKNOWN);
+    g_failUnmap = 0;
+    CHECK(userEntry->DispatchHandler == NULL && userEntry->DispatchContext == NULL);
+    CHECK(InterruptUnregister(userId) == OS_EOK);
+    __CheckEmpty();
+
+    // The default handler gets the kernel's resource table, which names the event.
+    CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_EXCLUSIVE, &userId) == OS_EOK);
+    userEntry = atomic_load(&__TableEntry(g_testIndex)->Descriptor);
+    CHECK(InterruptBind(userId, &defaults, NULL) == OS_EOK);
+    CHECK(userEntry->DispatchHandler == InterruptDefaultHandler);
+    CHECK(userEntry->DispatchContext == &userEntry->KernelResources);
+    CHECK(InterruptSetEnabled(userId, 1) == OS_EOK);
+    signals = g_eventSignals;
+    atomic_store(&g_eventCounter, 0);
+    InterruptHandle(NULL, g_testIndex);
+    CHECK(g_eventSignals == signals + 1 && g_recordCalls == 3);
+    CHECK(InterruptSetEnabled(userId, 0) == OS_EOK && InterruptUnbind(userId) == OS_EOK);
+    __CheckNoHandler(userEntry);
+    CHECK(InterruptUnregister(userId) == OS_EOK);
+    g_identityClone = 0;
+    __CheckEmpty();
+    puts("Dispatch handlers: the context of each kind of handler, and nothing left after unbind and release passed");
+}
+
+// Runs a call that is refused, and checks its status and its one log line.
+#define CHECK_REFUSED(call, status, text) do { \
+        __CaptureDiagnostics(text, OSSYSLOGLEVEL_WARNING); \
+        CHECK((call) == (status)); \
+        CHECK(g_matchingDiagnostics == 1 && g_problemDiagnostics == 1); \
+        g_captureDiagnostics = 0; \
+    } while (0)
+
+// Runs a call whose answer is expected in normal use, so it logs no problem.
+#define CHECK_SILENT(call, status) do { \
+        __CaptureDiagnostics(NULL, OSSYSLOGLEVEL_WARNING); \
+        CHECK((call) == (status)); \
+        CHECK(g_problemDiagnostics == 0); \
+        g_captureDiagnostics = 0; \
+    } while (0)
+
+// Runs a group call, and checks its status, how often it locked a mutex, that it
+// unlocked every one, and that it is no longer counted on any group.
+#define CHECK_LOCKS(call, status, count) do { \
+        unsigned int before = g_mutexLocks; \
+        CHECK((call) == (status)); \
+        CHECK(g_mutexLocks - before == (count) && g_mutexesHeld == 0 && g_mutexUnlocks == g_mutexLocks); \
+        for (struct __InterruptGroup* it = g_groups; it != NULL; it = it->Next) { \
+            CHECK(it->Users == 0 && it->Listing == __InterruptGroupListed); \
+        } \
+    } while (0)
+
+// Every operation gives back what it took, on success and on every error path.
+static void
+__TestGroupLocks(void)
+{
+    const InterruptGroupRequest_t request = {
+        .ControllerID = g_testMessageDomain, .Minimum = 2, .Optimal = 2, .Kind = InterruptSourceMessage
+    };
+    const InterruptGroupRequest_t line = {
+        .Line = { .Line = (int)g_testIndex, .Pin = INTERRUPT_NONE },
+        .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceLine
+    };
+    const InterruptGroupCaller_t kernel = InterruptGroupCallerKernel;
+    InterruptResourceTable_t    resources = { .Handler = __CountHandler };
+    InterruptBusVector_t        vectors[2] = { { 0 } };
+    InterruptBusAttachRequest_t attach = {
+        .Principal = 2, .Device = 42, .ControllerID = g_testMessageDomain, .Count = 2, .Vectors = vectors
+    };
+    InterruptGroupResult_t      group;
+    InterruptGroupResult_t      lineGroup;
+    InterruptMessage_t          copy;
+
+    g_identityClone = 1;
+    g_messageVectors = 2;
+    CHECK_LOCKS(InterruptGroupCreate(&request, 0, &group), OS_EOK, 0);
+    CHECK_LOCKS(InterruptGroupCreate(&line, 0, &lineGroup), OS_EOK, 0);
+    attach.Allocation = group.Handle;
+
+    // Refused before the lock.
+    CHECK_LOCKS(InterruptGroupRelease(kernel, group.Handle + (9U << 16U)), OS_ENOENT, 0);
+    g_active = 1;
+    CHECK_LOCKS(InterruptGroupRelease(kernel, group.Handle), OS_EINVALPARAMS, 0);
+    CHECK_LOCKS(InterruptGroupSetEnabled(kernel, group.Handle, 1), OS_EINVALPARAMS, 0);
+    g_active = 0;
+
+    // Refused with the lock held.
+    CHECK_LOCKS(InterruptGroupGetMessage(kernel, group.Handle, 2, &copy), OS_EINVALPARAMS, 1);
+    CHECK_LOCKS(InterruptGroupGetMessage(kernel, lineGroup.Handle, 0, &copy), OS_ENOTSUPPORTED, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 2, &resources), OS_EINVALPARAMS, 1);
+    CHECK_LOCKS(InterruptGroupSetEnabled(kernel, group.Handle, 1), OS_EINVALPARAMS, 1);
+    CHECK_LOCKS(InterruptGroupBusStatus(group.Handle, 3, 42), OS_EPERMISSIONS, 1);
+    CHECK_LOCKS(InterruptGroupBusStatus(lineGroup.Handle, 2, 42), OS_ENOTSUPPORTED, 1);
+
+    // Bind, enable and disable.
+    CHECK_LOCKS(InterruptGroupGetMessage(kernel, group.Handle, 0, &copy), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 0, &resources), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBusAttach(&attach), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupDisable(kernel, group.Handle), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBusAttach(&attach), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBusStatus(group.Handle, 2, 42), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 0, &resources), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 1, &resources), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupSetEnabled(kernel, group.Handle, 1), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 0, &resources), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupBusClose(group.Handle, 2, 42), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupRelease(kernel, group.Handle), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupDisable(kernel, group.Handle), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBusClose(group.Handle, 2, 42), OS_EOK, 1);
+    CHECK_LOCKS(InterruptGroupBind(kernel, group.Handle, 0, &resources), OS_EPERMISSIONS, 1);
+
+    // A release that fails keeps the group and ends the operation, for the
+    // owner and for the cleanup after a process.
+    CHECK_LOCKS(InterruptGroupBind(kernel, lineGroup.Handle, 0, &resources), OS_EOK, 1);
+    g_failUnmap = 1;
+    CHECK_LOCKS(InterruptGroupDisable(kernel, lineGroup.Handle), OS_EUNKNOWN, 1);
+    CHECK_LOCKS(InterruptGroupSetEnabled(kernel, lineGroup.Handle, 1), OS_EBUSY, 1);
+    CHECK_LOCKS(InterruptGroupRelease(kernel, lineGroup.Handle), OS_EUNKNOWN, 1);
+    CHECK_LOCKS((InterruptReleaseProcess(2), OS_EOK), OS_EOK, 2);
+    g_failUnmap = 0;
+    CHECK(__FindGroup(lineGroup.Handle) != NULL && __FindGroup(group.Handle) == NULL);
+    __CheckMessageRetired(224);
+    __CheckMessageRetired(225);
+    CHECK_LOCKS(InterruptGroupRelease(kernel, lineGroup.Handle), OS_EOK, 1);
+    g_identityClone = 0;
+    g_messageVectors = 0;
+    __CheckEmpty();
+    puts("Group mutex: every operation unlocks what it locked, on success and on every error path passed");
+}
+
+// The log lines of the group layer. A refusal names what was wrong with it.
+static void
+__TestGroupRefusals(void)
+{
+    const InterruptGroupRequest_t message = {
+        .ControllerID = g_testMessageDomain, .Minimum = 1, .Optimal = 2, .Kind = InterruptSourceMessage
+    };
+    const InterruptGroupRequest_t line = {
+        .Line = { .Line = (int)g_testIndex, .Pin = INTERRUPT_NONE },
+        .Flags = INTERRUPT_EXCLUSIVE, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceLine
+    };
+    InterruptResourceTable_t    resources = { .Handler = __CountHandler };
+    InterruptBusVector_t        vectors[2] = { { 0 } };
+    InterruptBusAttachRequest_t attach = {
+        .Principal = 2, .Device = 42, .ControllerID = g_testMessageDomain, .Count = 1, .Vectors = vectors
+    };
+    InterruptGroupRequest_t     request;
+    InterruptGroupResult_t      messages;
+    InterruptGroupResult_t      single;
+    InterruptGroupResult_t      lines;
+    InterruptGroupResult_t      refused;
+    InterruptMessage_t          copy;
+
+    request = message;
+    request.Minimum = 0;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "invalid minimum 0 with optimal 2");
+    CHECK_REFUSED(InterruptGroupCreate(&message, 2, &refused), OS_EINVALPARAMS, "invalid kernel handlers value 2");
+    request = message;
+    request.Line.Line = 5;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "a message group names line 5");
+    request = message;
+    request.Flags = 0x40000000U;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "unknown flags 0x40000000");
+    request = line;
+    request.Optimal = 2;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "not minimum 1 and optimal 2");
+    request = line;
+    request.ControllerID = 9;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "names controller 9");
+    request = line;
+    request.Line.Line = -4;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_ENOENT, "invalid line -4");
+    request = line;
+    request.Kind = InterruptSourceFixedLine;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EINVALPARAMS, "without the fixed flag");
+
+    CHECK_REFUSED(InterruptGroupCreate(&message, 0, &refused), OS_ENOTSUPPORTED, "has no messages");
+    g_messageVectors = 3;
+    request = message;
+    request.Minimum = request.Optimal = 4;
+    CHECK_REFUSED(InterruptGroupCreate(&request, 0, &refused), OS_EBUSY, "has 3 messages, but the minimum is 4");
+
+    // A message that is taken is skipped without a line. Only a request that ends
+    // with too few of them is refused.
+    CHECK(InterruptGroupCreate(&message, 0, &messages) == OS_EOK && messages.Count == 2);
+    CHECK_SILENT(InterruptGroupCreate(&message, 0, &single), OS_EOK);
+    CHECK(single.Count == 1);
+    CHECK_REFUSED(InterruptGroupCreate(&message, 0, &refused), OS_EBUSY, "has 0 free messages, but the minimum is 1");
+
+    CHECK(InterruptGroupCreate(&line, 0, &lines) == OS_EOK);
+    CHECK_REFUSED(InterruptGroupCreate(&line, 0, &refused), OS_EBUSY, "__ReserveGroup: reserving line 64");
+
+    // Bind and message.
+    CHECK_REFUSED(InterruptGroupBind(InterruptGroupCallerProcess, lines.Handle, 1, &resources), OS_EINVALPARAMS,
+        "has no vector 1, it has 1");
+    CHECK_REFUSED(InterruptGroupGetMessage(InterruptGroupCallerProcess, lines.Handle, 0, &copy), OS_ENOTSUPPORTED,
+        "which has no message");
+    CHECK_REFUSED(InterruptGroupGetMessage(InterruptGroupCallerProcess, messages.Handle, 2, &copy), OS_EINVALPARAMS,
+        "has no vector 2, it has 2");
+    CHECK(InterruptGroupBind(InterruptGroupCallerProcess, lines.Handle, 0, &resources) == OS_EOK);
+    CHECK(InterruptGroupSetEnabled(InterruptGroupCallerProcess, lines.Handle, 1) == OS_EOK);
+    CHECK_REFUSED(InterruptGroupBind(InterruptGroupCallerProcess, lines.Handle, 0, &resources), OS_EBUSY, "is enabled");
+
+    // An unknown handle is a normal answer, and so is a wait for another thread.
+    CHECK_SILENT(InterruptGroupBind(InterruptGroupCallerProcess, lines.Handle + (7U << 16U), 0, &resources), OS_ENOENT);
+    __HoldGroupUntilWait(__FindGroup(messages.Handle));
+    CHECK_SILENT(InterruptGroupGetMessage(InterruptGroupCallerProcess, messages.Handle, 0, &copy), OS_EOK);
+    attach.Allocation = messages.Handle;
+
+    // The bus attachment.
+    attach.Count = 0;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EINVALPARAMS, "invalid count 0");
+    attach.Count = 1;
+    attach.Vectors = NULL;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EINVALPARAMS, "missing vectors");
+    attach.Vectors = vectors;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EINVALPARAMS, "has 2 vectors, the request has 1");
+    attach.Count = 2;
+    attach.Device = UUID_INVALID;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EPERMISSIONS, "invalid process 2 or device 0");
+    attach.Device = 42;
+    attach.Principal = 3;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EPERMISSIONS, "was not created by process 3");
+    attach.Principal = 2;
+    attach.ControllerID = g_testMessageDomain + 9;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EINVALPARAMS, "the request has controller");
+    attach.ControllerID = g_testMessageDomain;
+    vectors[1].Completion = 1234;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_ENOENT, "can't use callback 1234");
+    vectors[1].Completion = UUID_INVALID;
+    CHECK_SILENT(InterruptGroupBusAttach(&attach), OS_EOK);
+    attach.Device = 43;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_EPERMISSIONS, "is attached to device 42");
+    CHECK(InterruptGroupBusClose(messages.Handle, 2, 42) == OS_EOK);
+    attach.Device = 42;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_ENOENT, "is closed");
+    CHECK_REFUSED(InterruptGroupBind(InterruptGroupCallerProcess, messages.Handle, 0, &resources), OS_EPERMISSIONS,
+        "is closed");
+    attach.Allocation = lines.Handle;
+    CHECK_REFUSED(InterruptGroupBusAttach(&attach), OS_ENOTSUPPORTED, "is a legacy line");
+
+    CHECK(InterruptGroupDisable(InterruptGroupCallerProcess, lines.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerProcess, lines.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerProcess, single.Handle) == OS_EOK);
+    CHECK(InterruptGroupRelease(InterruptGroupCallerProcess, messages.Handle) == OS_EOK);
+    g_messageVectors = 0;
+    __CheckEmpty();
+    puts("Group refusals: one line that names the value, and none for the answers of normal use passed");
+}
 
 int main(void)
 {
@@ -2512,6 +3353,7 @@ int main(void)
     __TestRegistration();
     __TestLifecycle();
     __TestReleaseReclaims();
+    __TestWalksPerCore();
     __TestTableLeaves();
     __TestDiagnostics();
     __TestGate();
@@ -2536,7 +3378,7 @@ int main(void)
     __TestPciMsixRetirement();
     __TestLateWrites();
     __TestDiscardFailure();
-    __TestCompletionBindings();
+    __TestBusHandlerBindings();
     __TestGroupAttachment();
     __TestBindBusHandler();
     __TestProcessExit();
@@ -2547,8 +3389,12 @@ int main(void)
     // This creates controller 77 for the test line, and the later cases use it.
     __TestNativeInterrupts();
     __TestCascadeControllers();
+    __TestRouteSelection();
     __TestInterruptEvents();
     __TestOneShotLines();
+    __TestDispatchHandlers();
+    __TestGroupLocks();
+    __TestGroupRefusals();
 #ifdef INTERRUPT_WINDOWS_HOST_TEST
     __TestConcurrentGroups();
 #endif

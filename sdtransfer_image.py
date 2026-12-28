@@ -1,6 +1,7 @@
 """Build an SD test program and a test image that starts it.
 
-Eleven test programs can go into an image, chosen with --program:
+A test program goes into an image, chosen with --program. The ones that need
+an explanation:
 
 - sdtransfer (the default): the SD transfer test in testing/target/sdtransfer.
   It writes a large file, reads it back, compares every sector and logs the
@@ -35,9 +36,15 @@ Eleven test programs can go into an image, chosen with --program:
   canvas of the Vioarr server and measures the frames and the uploads.
   testing/glescompose_build.py links it, and --prebuilt names the result, as
   for gleswindow. Its README explains the numbers.
+- vioarr: the Vioarr window manager, which testing/vioarr_build.py builds.
+  With --vioarr-clients the image also holds the window client test
+  (testing/target/vioarrclient), as two more services. Use the server entry of
+  vioarr_build.py for it. testing/vioarr_client_boot.py builds and boots such an
+  image on QEMU.
 - inputtest: the input board test in testing/target/inputtest. For 60 seconds
-  it logs every event of the keyboard and the mouse, and then what it saw. It
-  takes no arguments. Its README says what the person at the board does.
+  it logs every event of the keyboard and the mouse, and then what it saw.
+  --arguments "1200 screen" gives another time, and lines for a machine whose
+  log is read from the screen. Its README says what the person at the board does.
 - hvsprobe: the read-only board check of the display hardware in
   testing/target/hvsprobe, for a Raspberry Pi build. It is a driver module,
   not a service: it goes into the ramdisk's modules directory, and deviced
@@ -198,10 +205,12 @@ PROGRAMS = {
     # server by testing/glescompose_build.py.
     'glescompose': Program('glescompose', (), prebuilt=True),
     # The Vioarr window manager is built by testing/vioarr_build.py from its own checkout.
+    # --vioarr-clients adds the two programs of the window client test next to it.
     'vioarr': Program('vioarr', (), prebuilt=True),
-    # The input board test takes no arguments. The input client is in no library
-    # of the OS build, so the program compiles it itself.
-    'inputtest': Program('inputtest', ('key_names.c', 'modifiers.c', 'devices.c', 'summary.c', 'inputtest.c'),
+    # The input client is in no library of the OS build, so the program compiles it
+    # itself. The arguments are "<seconds> [screen]" (testing/target/inputtest/options.h).
+    'inputtest': Program('inputtest', ('key_names.c', 'modifiers.c', 'devices.c', 'summary.c', 'options.c',
+                                       'inputtest.c'), 'INPUTTEST_ARGUMENTS',
                          protocol_sources=('ctt_input_service_client.c',)),
     # The read-only board check of the display hardware is a driver module.
     # It takes no arguments and serves the driver contract to deviced.
@@ -247,6 +256,11 @@ PROGRAMS = {
     'netthroughput': Program('netthroughput', ('message.c', 'netthroughput.c')),
 }
 DEFAULT_PROGRAM = 'sdtransfer'
+
+# The window client test, which testing/vioarr_client_build.py builds. Its two programs
+# are services of their own and need the server in the same image.
+VIOARR_CLIENTS = ('vioarrclient', 'vioarrclient2')
+VIOARR_CLIENT_DIRECTORY = ROOT / 'testing/target/vioarrclient'
 
 # The display overlays (boot/rpi/firmware/overlays) and the config.txt
 # section of each. --display-overlay adds them to the image's config.txt.
@@ -425,8 +439,26 @@ def runtime_files(build, program_file, runtime_dirs):
     return added
 
 
+def vioarr_client_files(build, work, clients, runtime_dirs):
+    """The files that put both programs of the window client test into the ramdisk, as
+    (source, path in the ramdisk) pairs for build_initrd: the programs, their manifests and
+    the DLLs that the build does not hold. clients is the output directory of
+    testing/vioarr_client_build.py."""
+    files = []
+    for name in VIOARR_CLIENTS:
+        program = clients / f'{name}.run'
+        if not program.is_file():
+            raise SystemExit(f'{clients} has no {name}.run, see testing/vioarr_client_build.py')
+        dll = work / f'{name}.dll'
+        shutil.copyfile(program, dll)
+        services = Path(RAMDISK_DIRECTORIES[SERVICE])
+        files += [(dll, services / dll.name), (VIOARR_CLIENT_DIRECTORY / f'{name}.yaml', services / f'{name}.yaml')]
+        files += runtime_files(build, dll, runtime_dirs)
+    return files
+
+
 def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_PROGRAM], manifest=None,
-                 extra_files=()):
+                 extra_files=(), compression='aplib'):
     """Copy the build's ramdisk tree, add the program as a service or module,
     and pack it.
 
@@ -436,7 +468,8 @@ def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_P
     <name>.yaml, the name processd and deviced look for next to the DLL. A
     service goes into services, a module into modules. extra_files
     holds (source, path in the ramdisk) pairs of more files to add, for
-    example a program the test starts."""
+    example a program the test starts. compression is the one of mkvafs. It
+    is "none" for a ramdisk with a file that takes too long to compress."""
     tree = work / 'initrd-root'
     shutil.copytree(build / 'deploy/hdd/system', tree, symlinks=True)
     directory = tree / RAMDISK_DIRECTORIES[program.kind]
@@ -449,7 +482,7 @@ def build_initrd(build, work, dll, ramdisk_arch, log, program=PROGRAMS[DEFAULT_P
         shutil.copyfile(source, destination)
     initrd = work / 'initrd.mos'
     with log.open('w') as handle:
-        subprocess.run([str(build / 'tools/host/bin/mkvafs'), '--arch', ramdisk_arch, '--compression', 'aplib',
+        subprocess.run([str(build / 'tools/host/bin/mkvafs'), '--arch', ramdisk_arch, '--compression', compression,
                         '--out', str(initrd), str(tree)],
                        check=True, stdout=handle, stderr=subprocess.STDOUT, timeout=MKVAFS_TIMEOUT)
     return initrd
@@ -524,13 +557,17 @@ def check_output(output, build):
 
 
 def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_DATA_SIZE, keep_work=None,
-                program_name=DEFAULT_PROGRAM, prebuilt=None, runtime_dirs=(), display_overlay=False):
+                program_name=DEFAULT_PROGRAM, prebuilt=None, runtime_dirs=(), display_overlay=False,
+                vioarr_clients=None, compression='aplib', keep_data_partition=False):
     """Build the program and the test image. Returns the manifest that is
     also written to <output>.json. program_name is a key of PROGRAMS. A
     prebuilt program is not compiled here: prebuilt names its file, and
     runtime_dirs the directories to take missing DLLs from (runtime_files).
     display_overlay makes a Raspberry Pi image's config.txt load the
-    vali-display overlays (add_display_overlay)."""
+    vali-display overlays (add_display_overlay). vioarr_clients names the
+    directory with the window client test, which is added next to vioarr.
+    keep_data_partition leaves the vali-data partition in a generic image,
+    for a machine without an SD card."""
     program = PROGRAMS[program_name]
     build = build.resolve()
     output = output.resolve()
@@ -540,6 +577,8 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
                          else f'{program.name} is built from its sources, --prebuilt is only for prebuilt programs')
     if prebuilt is not None and arguments:
         raise SystemExit(f'{program.name} takes no arguments')
+    if vioarr_clients is not None and program.name != 'vioarr':
+        raise SystemExit(f'--vioarr-clients is for the program vioarr and not for {program.name}')
     cache = read_cache(build)
     rpi = cache['VALI_PLATFORM'] == 'rpi'
     arch = cache['VALI_ARCH']
@@ -569,10 +608,12 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             dll = work / f'{program.name}.dll'
             shutil.copyfile(prebuilt, dll)
             extra_files = runtime_files(build, dll, runtime_dirs)
+            if vioarr_clients is not None:
+                extra_files += vioarr_client_files(build, work, Path(vioarr_clients).resolve(), runtime_dirs)
         else:
             dll = build_program(build, work, arguments, logs / 'program.log', program)
         initrd = build_initrd(build, work, dll, ramdisk_arch, logs / 'mkvafs.log', program,
-                              manifest=program.manifest(arguments), extra_files=extra_files)
+                              manifest=program.manifest(arguments), extra_files=extra_files, compression=compression)
         stage = work / 'stage'
         stage.mkdir()
         model = work / 'model.yaml'
@@ -584,7 +625,8 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             model.write_text(rpi_model(model_source.read_text(), data_size))
         else:
             stage_generic(build, stage, initrd)
-            model.write_text(sdhci_card.strip_data_partition(model_source.read_text()))
+            model_text = model_source.read_text()
+            model.write_text(model_text if keep_data_partition else sdhci_card.strip_data_partition(model_text))
         if output.exists():
             output.unlink()
         sdhci_card.run_mkcdk(stage, output, size, model, logs / 'mkcdk.log', mkcdk)
@@ -608,10 +650,16 @@ def build_image(build, output, arguments, mkcdk=None, size=None, data_size=RPI_D
             'program_sha256': sha256(dll),
             'prebuilt': str(Path(prebuilt).resolve()) if prebuilt is not None else None,
             'runtime_files': [{'source': str(source), 'ramdisk': '/' + str(target)} for source, target in extra_files],
+            'vioarr_clients': [{'name': name, 'manifest': f'{name}.yaml', 'sha256': sha256(work / f'{name}.dll')}
+                               for name in VIOARR_CLIENTS] if vioarr_clients is not None else [],
             'initrd_sha256': sha256(initrd),
+            'initrd_compression': compression,
+            # The kernel of a Raspberry Pi image is in the boot payload of the firmware.
+            'kernel_sha256': None if rpi else sha256(stage / 'deploy/hdd/boot/kernel.mos'),
             'display_overlay': display_overlay,
             'model': model_source.name,
-            'vali_data': f'vali-data resized to {data_size}' if rpi else 'removed, the SD card provides /data',
+            'vali_data': f'vali-data resized to {data_size}' if rpi else
+                         'kept' if keep_data_partition else 'removed, the SD card provides /data',
             'mkcdk': mkcdk,
             'mkcdk_version': sdhci_card.mkcdk_version(mkcdk),
         }
@@ -638,10 +686,19 @@ def main():
     parser.add_argument('--runtime-dir', type=Path, action='append', default=[],
                         help='Directory with DLLs a prebuilt program imports, for example the SDK\'s bin directory. '
                              'May be given more than once')
+    parser.add_argument('--vioarr-clients', type=Path,
+                        help='Only for vioarr: output directory of testing/vioarr_client_build.py. The image then '
+                             'also starts the two programs of the window client test')
+    parser.add_argument('--ramdisk-compression', choices=('aplib', 'none'), default='aplib',
+                        help='"none" for a Mesa build with llvmpipe, whose gallium_dri.dll takes too long to '
+                             'compress. Default aplib')
+    parser.add_argument('--keep-data-partition', action='store_true',
+                        help='Generic build only: leave the vali-data partition in, for a machine without an SD card')
     args = parser.parse_args()
     manifest = build_image(args.build, args.output, args.arguments, args.mkcdk, args.size, args.data_size,
                            program_name=args.program, prebuilt=args.prebuilt, runtime_dirs=args.runtime_dir,
-                           display_overlay=args.display_overlay)
+                           display_overlay=args.display_overlay, vioarr_clients=args.vioarr_clients,
+                           compression=args.ramdisk_compression, keep_data_partition=args.keep_data_partition)
     print(json.dumps(manifest, indent=2))
 
 

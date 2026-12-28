@@ -24,6 +24,8 @@ import subprocess
 import sys
 import tempfile
 
+import contract
+
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = Path(__file__).resolve().parent / "screen"
 GENERATOR = ROOT / "librt/libgracht/generator/parser.py"
@@ -85,9 +87,14 @@ MUTATIONS = (
      r"vioarr_screen_renderer\(object\) != NULL"),
     ("screen not registered", "    if (!screen->id) {", "    if (0) {", "parts-fail",
      r"vioarr_screen_create\(&output\) == NULL"),
+    ("registered without the lock", "    vioarr_state_lock();\n    screen->id = ", "    screen->id = ", "life",
+     r"g_stateLocked"),
+    ("taken from the list without the lock", "        vioarr_state_lock();\n        vioarr_objects_remove",
+     "        vioarr_objects_remove", "life", r"g_stateLocked"),
     ("registered before the renderer", "    if (__open_display(screen) || ",
+     "    vioarr_state_lock();\n"
      "    screen->id = vioarr_objects_create_server_object(screen, WM_OBJECT_TYPE_SCREEN);\n"
-     "    if (__open_display(screen) || ",
+     "    vioarr_state_unlock();\n    if (__open_display(screen) || ",
      "life", r"vioarr_screen_renderer\(object\) != NULL"),
     ("nothing released after a failure", "__create_renderer(screen)) {\n        vioarr_screen_destroy(screen);\n",
      "__create_renderer(screen)) {\n", "start-fails", ORDER),
@@ -230,7 +237,7 @@ MUTATIONS = (
     ("no check for a missing session", "    oserr_t status;\n\n    if (!display) {\n        return;\n    }\n",
      "    oserr_t status;\n", "search-fails", r"runtime error|Sanitizer"),
     # the end
-    ("object kept", "        vioarr_objects_remove_object(-1, screen->id);\n", "", "life", ORDER),
+    ("object kept", "        vioarr_objects_remove_server_object(screen->id);\n", "", "life", ORDER),
     ("object removed that never was", "    if (screen->id) {\n", "    if (screen) {\n", "start-fails",
      r"id == SCREEN_ID"),
     ("renderer kept", "    vioarr_renderer_destroy(screen->renderer);\n", "", "life", ORDER),
@@ -337,8 +344,7 @@ def main():
         root = Path(name)
         generated = root / "generated"
         generated.mkdir()
-        run([sys.executable, "-B", GENERATOR, "--service", vioarr / "protocols/vioarr.gr", "--out", generated,
-             "--lang-c", "--server"], cwd=root)
+        contract.generate(vioarr, generated)
         run([sys.executable, "-B", GENERATOR, "--service", ROOT / "protocols/device.gr", "--out", generated,
              "--lang-c", "--client"], cwd=root)
 

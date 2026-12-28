@@ -39,6 +39,7 @@ OUTGOING = '    canFinish = __CanFinishThread(currentThread, state);\n'
 SELECTED = '        canFinish = __CanFinishThread(nextThread, state);\n'
 OLD_TEST = 'state == ThreadState_TERMINATING || state == ThreadState_STOPPED;\n'
 SAVE = '    if (!canFinish) {\n        ArchThreadLeave(currentThread);\n'
+PENDING = '        signalsPending = atomic_load(&currentThread->Signaling.Pending) > 0;\n'
 EXPEDITE = '        if (signalsPending || state == ThreadState_TERMINATING) {\n'
 NEVER_RAN = '    return thread->ContextActive == NULL ||\n'
 TRANSITION = '           (thread->Flags & THREADING_TRANSITION_USERMODE) != 0 ||\n'
@@ -72,10 +73,10 @@ NO_AFTER = (AFTER, '    // Set the return code')
 MUTATIONS = [
     (THREADS, [(STOP, '')], 'ThreadExit does not set STOPPED'),
     (THREADS, [(STOP, ''), (MARK_CHILDREN, STOP + MARK_CHILDREN)], 'STOPPED is set before the children are marked'),
-    (THREADS, [('    MutexUnlock(&thread->SyncObject);\n    InterruptRestoreState(irqState);\n',
+    (THREADS, [('    MutexUnlock(&thread->SyncObject);\n    ArchIrqStateRestore(irqState);\n',
                             '    if (thread->Handle == ThreadCurrentHandle()) {\n'
                             '        atomic_store(&thread->State, ThreadState_STOPPED);\n    }\n'
-                            '    InterruptRestoreState(irqState);\n    MutexUnlock(&thread->SyncObject);\n')],
+                            '    ArchIrqStateRestore(irqState);\n    MutexUnlock(&thread->SyncObject);\n')],
      'STOPPED is set while the thread holds its mutex'),
     (THREADS, [(OUTGOING, '    canFinish = ' + OLD_TEST)], 'the running thread is ended in kernel code'),
     (THREADS, [(SELECTED, '        canFinish = ' + OLD_TEST)], 'a thread from a run queue is ended in kernel code'),
@@ -93,6 +94,8 @@ MUTATIONS = [
                ('    // Set next active thread\n', '    if (currentThread != NULL) {\n        ArchThreadLeave(currentThread);\n    }\n'
                                                    '    // Set next active thread\n')],
      'a thread is saved after the scheduler has queued it'),
+    (THREADS, [(PENDING, PENDING.replace(' > 0', ''))], 'a count of signals below zero breaks a wait'),
+    (THREADS, [(EXPEDITE, '        if (state == ThreadState_TERMINATING) {\n')], 'a queued signal breaks no wait'),
     (THREADS, [(EXPEDITE, '        if (signalsPending) {\n')], 'the wait of a marked thread is not broken at the switch'),
     (THREADS, [(EXPEDITE, '        if (!(currentThread->Flags & THREADING_IDLE)) {\n')], 'the wait of every thread is broken at the switch'),
     (THREADS, [(EXIT_CHECK, EXIT_CHECK.replace('== ThreadState_TERMINATING', '!= ThreadState_STOPPED'))],
@@ -132,7 +135,7 @@ MUTATIONS = [
     (ENTRY, [(YIELD + RETRY_EXIT, RETRY_EXIT + YIELD)], 'a thread that was marked during the yield tries again'),
     (ENTRY, [(RESULT, ''), (SIGNALS, SIGNALS + RESULT)], 'the result is stored after the signals are added'),
     (ENTRY, [(YIELD, YIELD + '        CONTEXT_SC_RET0(context) = OS_EBUSY;\n')], 'a retry changes the result'),
-    (ENTRY, [(SIGNALS, '    irqstate_t irqState = InterruptDisable();\n' + SIGNALS + '    InterruptRestoreState(irqState);\n')],
+    (ENTRY, [(SIGNALS, '    irqstate_t irqState = ArchIrqStateDisable();\n' + SIGNALS + '    ArchIrqStateRestore(irqState);\n')],
      'the signals are added with interrupts off'),
     (ENTRY, [(SIGNALS, '    ArchThreadYield();\n' + SIGNALS)], 'a call without a signal gives the core away'),
     (THREADS, [(SWITCH_SIGNALS, SWITCH_SIGNALS.replace('(void)', 'while (').replace(');', ') == OS_EBUSY) { }'))],

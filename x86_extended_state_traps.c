@@ -2,7 +2,8 @@
 //
 // The assembly routines of the kernel access CR0, CR4 and XCR0. In a normal program
 // each such instruction raises SIGSEGV. The handler here reads the instruction, does
-// the access on the made-up CPU and continues behind it.
+// the access on the made-up CPU and continues behind it. CPUID would run on the host, so
+// the runner assembles it as HLT, which raises SIGSEGV too.
 //
 // This is a file of its own because it needs the signal headers of the host, and the
 // test uses the headers of Vali.
@@ -37,8 +38,17 @@ __OnTrap(
     greg_t*  registers = ((ucontext_t*)context)->uc_mcontext.gregs;
     uint8_t* code = (uint8_t*)registers[INSTRUCTION_POINTER];
     greg_t*  eax = &registers[g_registerOrder[0]];
+    greg_t*  ecx = &registers[g_registerOrder[1]];
     greg_t*  edx = &registers[g_registerOrder[2]];
+    greg_t*  ebx = &registers[g_registerOrder[3]];
+    uint8_t* bare = code; // the instruction without a REX prefix
     uint64_t value;
+
+#if !defined(__i386__)
+    if ((code[0] & 0xF0) == 0x40) {
+        bare++;
+    }
+#endif
 
     if (signal == SIGSEGV && information->si_code == SEGV_MAPERR && (uintptr_t)information->si_addr < 0x1000) {
         ModelRefuse("an access through a null pointer");
@@ -50,6 +60,16 @@ __OnTrap(
         *eax = (greg_t)(uint32_t)value;
         *edx = (greg_t)(value >> 32);
         registers[INSTRUCTION_POINTER] += 2;
+    } else if (signal == SIGSEGV && code[0] == 0xF4) {
+        // HLT, in place of CPUID.
+        uint32_t answer[4];
+
+        ModelCpuid((uint32_t)*eax, (uint32_t)*ecx, &answer[0], &answer[1], &answer[2], &answer[3]);
+        *eax = (greg_t)answer[0];
+        *ebx = (greg_t)answer[1];
+        *ecx = (greg_t)answer[2];
+        *edx = (greg_t)answer[3];
+        registers[INSTRUCTION_POINTER] += 1;
     } else if (signal == SIGSEGV && code[0] == 0x0F && code[1] == 0x01 && code[2] == 0xD1) {
         // XSETBV, the write of XCR0.
         ModelWriteRegister(MODEL_XCR0, ((uint64_t)(uint32_t)*edx << 32) | (uint32_t)*eax);
@@ -72,9 +92,11 @@ __OnTrap(
             ModelWriteRegister(control, (uint64_t)(uintptr_t)*general);
         }
         registers[INSTRUCTION_POINTER] += 3;
-    } else if (signal == SIGSEGV && code[0] == 0x0F && code[1] == 0xAE && ((code[2] >> 3) & 7) == 1) {
-        // FXRSTOR runs on the host. It faults when the area is not aligned or when it
-        // has an invalid MXCSR, as it would in the kernel.
+    } else if (signal == SIGSEGV && bare[0] == 0x0F && bare[1] == 0xAE &&
+               (((bare[2] >> 3) & 7) == 1 || ((bare[2] >> 3) & 7) == 5)) {
+        // FXRSTOR (1) and XRSTOR (5) run on the host. They fault when the area is not aligned or
+        // when it has an invalid MXCSR, as they would in the kernel. XRSTOR also faults on a
+        // wrong header.
         ModelRefuse("the load of a save area");
     } else {
         // An error of the test itself. The runner stops here, also for a mutation.

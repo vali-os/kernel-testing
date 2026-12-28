@@ -90,6 +90,10 @@ manifest modules/serial/i2c/brcmstb/brcmstb-i2c.yaml
   class 0x0, subclass 0x0, capabilities 0x8
   compatible brcm,bcm2711-hdmi-i2c
   compatible brcm,brcmstb-i2c
+manifest modules/serial/i2c/designware/designware-i2c.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x28
+  vendor 0x8086: 0xa368 0xa369 0xa36a 0xa36b
 manifest modules/serial/i2c/qcom-geni/qcom-geni-i2c.yaml
   accepted
   class 0x0, subclass 0x0, capabilities 0x28
@@ -157,6 +161,10 @@ manifest testing/modules/io-map/io-map.yaml
   class 0x0, subclass 0x0, capabilities 0x8
   vendor 0x10ec: 0x8139
 manifest testing/modules/iommu-testdev/iommu-testdev.yaml
+  accepted
+  class 0x0, subclass 0x0, capabilities 0x8
+  vendor 0x1b36: 0x5
+manifest testing/modules/pci-acpi-node/pci-acpi-node.yaml
   accepted
   class 0x0, subclass 0x0, capabilities 0x8
   vendor 0x1b36: 0x5

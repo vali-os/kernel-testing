@@ -6,7 +6,7 @@ firmware_memory_test.c runs FirmwareMemoryMap and FirmwareMemoryUnmap
 (kernel/api/firmware.c) with the real AArch64 classifier
 (kernel/arch/aarch64/acpi/memory.c, common/device.c, common/boot-memory.c)
 and with the real x86 one and its saved memory map
-(kernel/arch/x86/components/memory-map.c), against fake page tables, fake
+(kernel/arch/x86/memory/memory-map.c), against fake page tables, fake
 memory maps and a fake memory space. The x86 build also runs as a 32-bit
 program for i386. The same builds check FirmwareMemoryQuery, which lists the
 memory map. deviceio_mapping_test.c runs the RAM check of
@@ -35,12 +35,13 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'testing'))
 import arm64_modules
+import x86_modules
 
 FIRMWARE = 'kernel/api/firmware.c'
 ARM64_CLASSIFIER = arm64_modules.source('memory', 'firmware-memory.c')
 ARM64_DEVICE = arm64_modules.source('memory', 'device.c')
 ARM64_BOOT_MEMORY = arm64_modules.source('memory', 'boot-memory.c')
-X86_CLASSIFIER = 'kernel/arch/x86/components/memory-map.c'
+X86_CLASSIFIER = 'kernel/arch/x86/memory/memory-map.c'
 DEVICEIO = 'kernel/deviceio.c'
 QUERY = 'kernel/firmware/firmware.c'
 ACPI_PATH = 'kernel/firmware/paths.c'
@@ -56,7 +57,7 @@ FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'librt/libacpi/source/include',
                   'librt/libfdt/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
-FLAGS += arm64_modules.include_flags()
+FLAGS += arm64_modules.include_flags() + x86_modules.include_flags('memory')
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 

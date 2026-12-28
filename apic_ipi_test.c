@@ -17,7 +17,7 @@ static int          g_x2Apic;
 static UInteger64_t g_ipi;
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_irqState;
     g_irqState = 0;
@@ -26,7 +26,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(irqstate_t state)
+ArchIrqStateRestore(irqstate_t state)
 {
     irqstate_t previous = g_irqState;
     CHECK(g_irqState == 0);

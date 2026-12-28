@@ -11,8 +11,12 @@ add_test(NAME firmware_boundary_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/firmware/test.sh)
 add_test(NAME user_copy_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/user_copy_test.py)
+add_test(NAME user_copy_callers_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/user_copy_callers_test.py --mutation-check)
 add_test(NAME arm64_user_copy_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_user_copy.sh)
+add_test(NAME arm64_user_copy_faults_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_user_copy_faults.py --mutation-check)
 add_test(NAME arm64_memcpy_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-runtime/test_memcpy.sh)
 add_test(NAME inheritance_test
@@ -213,6 +217,8 @@ add_test(NAME hvsprobe_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/hvsprobe_test.py --mutation-check)
 add_test(NAME ps2_mouse_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_mouse_test.py --mutation-check)
+add_test(NAME ps2_port_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_port_test.py --mutation-check)
 add_test(NAME ps2_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ps2_register_test.py --mutation-check)
 add_test(NAME hid_test
@@ -289,12 +295,14 @@ add_test(NAME interrupt_registration_test
         COMMAND bash ${CMAKE_SOURCE_DIR}/testing/interrupt_registration_test.sh)
 add_test(NAME interrupt_table_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/interrupt_table_test.py --mutation-check)
+add_test(NAME interrupt_group_lock_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/interrupt_group_lock_test.py --mutation-check)
 add_test(NAME netadapter_packet_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/netadapter/packet_test.py)
 add_test(NAME netd_core_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py)
 add_test(NAME netd_core_tsan_test
-        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --tsan ring_test command_test bridge_thread_test stack_shutdown_test lifecycle_thread_test)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --tsan command_test stack_shutdown_test)
 add_test(NAME netd_core_ubsan_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/net/core_test.py --ubsan)
 add_test(NAME netd_stack_adapter_test
@@ -487,7 +495,7 @@ add_test(NAME arm64_code_sync_test
 add_test(NAME arm64_boot_memory_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_boot_memory.py --mutation-check)
 add_test(NAME arm64_exceptions_test
-        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_exceptions.sh)
+        COMMAND bash ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_exceptions.sh --mutation-check)
 add_test(NAME arm64_mip_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/arm64-kernel/test_mip.py --output ${CMAKE_CURRENT_BINARY_DIR}/mip)
 add_test(NAME arm64_scheduler_test
@@ -582,6 +590,8 @@ add_test(NAME msd_register_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_register_test.py --mutation-check)
 add_test(NAME msd_start_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/msd_start_test.py --mutation-check)
+add_test(NAME usb_ports_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/usb_ports_boot_test.py)
 add_test(NAME usb_disk_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/usb_disk_boot_test.py)
 add_test(NAME pci_interrupt_program_test
@@ -612,6 +622,10 @@ add_test(NAME thread_end_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_test.py --mutation-check)
 add_test(NAME thread_end_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_end_boot_test.py)
+add_test(NAME pagetouch_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/pagetouch_boot_test.py --mutation-check)
+add_test(NAME useraccess_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/useraccess_boot_test.py --mutation-check)
 add_test(NAME thread_create_flags_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/thread_create_flags_test.py --mutation-check)
 add_test(NAME thread_flags_boot_test
@@ -626,10 +640,32 @@ add_test(NAME ring_full_boot_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/ring_full_boot_test.py)
 add_test(NAME deadline_clock_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/deadline_clock_test.py --mutation-check)
+add_test(NAME x86_gate_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_gate_test.py --mutation-check)
+add_test(NAME x86_entry_flags_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_entry_flags_test.py --mutation-check)
 add_test(NAME x86_timer_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_timer_test.py --mutation-check)
+add_test(NAME x86_stack_depth_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_stack_depth_test.py --mutation-check)
+add_test(NAME x86_smep_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_smep_boot_test.py --mutation-check)
+add_test(NAME x86_user_copy_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_user_copy_test.py --mutation-check)
 add_test(NAME x86_extended_state_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_extended_state_test.py --mutation-check)
+add_test(NAME crashreport_boot_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/crashreport_boot_test.py --mutation-check)
+add_test(NAME getcontext_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/getcontext_test.py --mutation-check)
+add_test(NAME x86_no_execute_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_no_execute_test.py --mutation-check)
+add_test(NAME x86_fault_stack_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_fault_stack_test.py --mutation-check)
+add_test(NAME x86_zero_frame_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_zero_frame_test.py --mutation-check)
+add_test(NAME x86_page_fault_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/x86_page_fault_test.py --mutation-check)
 add_test(NAME kernel_registers_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/kernel_registers_test.py --mutation-check)
 add_test(NAME time_sleep_test

@@ -45,6 +45,7 @@ static oserr_t __TestPublicationDma(uuid_t device)
 #define PCI_DEVICE_SOURCE "../../services/deviced/bus/pci/device.c"
 #endif
 #include PCI_DEVICE_SOURCE
+#include "pci_acpi_node_fake.inc"
 #include <firmware/bindings/pci.h>
 #include "../../services/deviced/bus/pci/config.c"
 #include "../../services/deviced/bus/pci/isolation.c"
@@ -1305,6 +1306,98 @@ __TestPciDriverLost(void)
 }
 
 /*
+ * What the PCI bus does for the ACPI node of a function (bus/pci/acpi-node.h). The calls
+ * are counted by pci_acpi_node_fake.inc.
+ */
+
+// The command register that each call must find, and no lock may be held. The driver's
+// end comes before the bus is touched, a prepare after memory decoding is on.
+static void
+__CheckNodeCall(
+    _In_ enum __NodeCall call,
+    _In_ PciDevice_t*    function)
+{
+    CHECK(function != NULL && g_pciLocks == 0 && g_registryLocks == 0);
+    if (call == __NodeCallPrepare) {
+        CHECK(__LostCommand() & PCI_COMMAND_MMIO);
+    } else if (call == __NodeCallStop || call == __NodeCallDriverLost) {
+        CHECK(__LostCommand() & PCI_COMMAND_BUSMASTER);
+    }
+}
+
+static oserr_t
+__SetNodeStage(
+    _In_ PciDevice_t*     function,
+    _In_ enum DeviceStage stage)
+{
+    return g_pciDeviceBusOperations.Control(function, 900, OSIOCTLREQUEST_DEVICE_SET_STAGE, &stage, sizeof(stage));
+}
+
+/**
+ * The stage of a function reaches its node: a stop is asked for before the hardware
+ * changes, and a prepare is told only when it worked. The controller and evaluation
+ * requests go to the node with everything the driver sent, outside the PCI critical
+ * section. The end of a driver ends the controller before the bus mastering goes off.
+ */
+static void
+__TestPciAcpiNode(void)
+{
+    static const struct PciHostOperations operations = {
+        .Read = __ReadLostConfig,
+        .Write = __WriteLostConfig
+    };
+    static const struct PciFunctionHandler locked = { .LockPciSettings = 1 };
+    static const enum OSIOCtlRequest       requests[] = {
+        OSIOCTLREQUEST_CONTROLLER_ENABLE, OSIOCTLREQUEST_CONTROLLER_DISABLE
+    };
+    PciHost_t   host = { .Identification = { .HostId = 31, .BusEnd = 8 }, .Operations = &operations };
+    PciDevice_t function;
+    uint8_t     buffer[4];
+
+    memset(&g_nodeFake, 0, sizeof(g_nodeFake));
+    g_nodeFake.Check = __CheckNodeCall;
+
+    // A refused stop leaves the function as it is.
+    __LostSetUp(&function, &host);
+    g_nodeFake.Status[__NodeCallStop] = OS_EBUSY;
+    CHECK(__SetNodeStage(&function, DeviceStop) == OS_EBUSY);
+    CHECK(__LostCommand() == (PCI_COMMAND_BUSMASTER | PCI_COMMAND_MMIO | PCI_COMMAND_PORTIO));
+    g_nodeFake.Status[__NodeCallStop] = OS_EOK;
+    CHECK(__SetNodeStage(&function, DeviceStop) == OS_EOK);
+    CHECK(!(__LostCommand() & PCI_COMMAND_BUSMASTER));
+    CHECK(g_nodeFake.Calls[__NodeCallStop] == 2 && g_nodeFake.Calls[__NodeCallPrepare] == 0);
+
+    // A prepare that the bus refuses is no prepare.
+    memset(g_lostConfig, 0, sizeof(g_lostConfig));
+    function.Handler = &locked;
+    CHECK(__SetNodeStage(&function, DevicePrepare) == OS_ENOTSUPPORTED);
+    CHECK(g_nodeFake.Calls[__NodeCallPrepare] == 0);
+    function.Handler = NULL;
+    CHECK(__SetNodeStage(&function, DevicePrepare) == OS_EOK && g_nodeFake.Calls[__NodeCallPrepare] == 1);
+    CHECK(__SetNodeStage(&function, DeviceStart) == OS_EOK && g_nodeFake.Calls[__NodeCallPrepare] == 2);
+    CHECK(g_nodeFake.Calls[__NodeCallStop] == 2);
+
+    // The requests, with the answer of the node.
+    g_nodeFake.Status[__NodeCallController] = OS_EEXISTS;
+    for (unsigned int i = 0; i < 2; i++) {
+        CHECK(g_pciDeviceBusOperations.Control(&function, 900 + i, requests[i], &buffer[0], 3 + i) == OS_EEXISTS);
+        CHECK(g_nodeFake.Calls[__NodeCallController] == i + 1 && g_nodeFake.Request == requests[i]);
+        CHECK(g_nodeFake.Principal == 900 + i && g_nodeFake.Buffer == &buffer[0] && g_nodeFake.Length == 3 + i);
+    }
+    g_nodeFake.Buffer = NULL;
+    g_nodeFake.Status[__NodeCallEvaluate] = OS_ENOENT;
+    CHECK(g_pciDeviceBusOperations.Control(&function, 900, OSIOCTLREQUEST_ACPI_EVALUATE, &buffer[0], 2) == OS_ENOENT);
+    CHECK(g_nodeFake.Calls[__NodeCallEvaluate] == 1 && g_nodeFake.Buffer == &buffer[0] && g_nodeFake.Length == 2);
+
+    // The end of the driver.
+    __LostSetUp(&function, &host);
+    __LostRun(&function);
+    CHECK(g_nodeFake.Calls[__NodeCallDriverLost] == 1 && !(__LostCommand() & PCI_COMMAND_BUSMASTER));
+    memset(&g_nodeFake, 0, sizeof(g_nodeFake));
+    printf("PCI requests and cleanup for an ACPI node: passed\n");
+}
+
+/*
  * The DMA stop of a PCI function (__PciStopDma in bus/pci/device.c), which DMA
  * recovery runs when a driver of the function ended with DMA open. The
  * function's configuration space is g_lostConfig.
@@ -1779,6 +1872,7 @@ main(void)
     __TestPciTranslatedRoute();
     __TestPciDmaPath();
     __TestPciDriverLost();
+    __TestPciAcpiNode();
     __TestPciStopDma();
     __TestPciInterruptController();
     __TestPublicationFailures();

@@ -182,7 +182,7 @@ InterruptIncreasePenalty(
 }
 
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
     printf("interrupts on\n");
     g_interruptsOn = 1;
@@ -255,12 +255,6 @@ CpuReadModelRegister(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
-{
-    return 0;
-}
-
-uuid_t
 CpuCoreId(
     _In_ SystemCpuCore_t* core)
 {
@@ -327,10 +321,10 @@ __AddIoApic(
         model->Entries[0] = APIC_EXTINT_ROUTE;
     }
     model->Entries[3] = 0x33;
-    model->Entries[5] = APIC_SMI_ROUTE;
+    model->Entries[5] = APIC_DELIVERY_MODE(APIC_MODE_SMI);
     model->Entries[9] = 0x4000 | 0x39;
     model->Entries[10] = APIC_LEVEL_TRIGGER | 0x4000 | 0x3a;
-    model->Entries[20] = APIC_SMI_ROUTE;
+    model->Entries[20] = APIC_DELIVERY_MODE(APIC_MODE_SMI);
     __RecordIoApic(id, gsiBase, address);
     return model;
 }
@@ -382,8 +376,7 @@ __RunMachines(
     CHECK(ApicInitialize() == OS_EOK);
     checkMachine(2, 24, 24);
 
-    // The 8259 is on pin 0, which is line 24. Line 29 has an SMI, but it is no
-    // ISA line, so only line 24 gets a penalty.
+    // The 8259 is on pin 0, which is line 24, so that line gets the penalty.
     __StartMachine("an I/O APIC at GSI 24 with the 8259", 0x50014);
     __AddIoApic(7, 24, 0xfec01100, 24);
     CHECK(ApicInitialize() == OS_EOK);

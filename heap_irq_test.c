@@ -10,16 +10,16 @@ static int busy, polls, depth;
 static SystemMachine_t machine;
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) {}
 void DebugPanic(int scope, Context_t* context, const char* message, ...) { abort(); }
-irqstate_t InterruptDisable(void) { irqstate_t old = irq; irq = 0; return old; }
-irqstate_t InterruptRestoreState(irqstate_t state) { irqstate_t old = irq; irq = state; return old; }
+irqstate_t ArchIrqStateDisable(void) { irqstate_t old = irq; irq = 0; return old; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { irqstate_t old = irq; irq = state; return old; }
 void MemorySpaceSyncProcessPending(void) { CHECK(!irq); polls++; busy = 0; }
 void MutexLock(Mutex_t* m) { CHECK(0); } // the old heap's sleeping path is forbidden
 oserr_t MutexTryLock(Mutex_t* m) { CHECK(!irq); if (busy) return OS_EBUSY; depth++; return OS_EOK; }
 void MutexUnlock(Mutex_t* m) { CHECK(!irq && depth > 0); depth--; }
 void MutexConstruct(Mutex_t* m, unsigned flags) {}
 void SpinlockConstruct(Spinlock_t* l) { memset(l, 0, sizeof(*l)); }
-void SpinlockAcquireIrq(Spinlock_t* l) { l->IrqState = InterruptDisable(); }
-void SpinlockReleaseIrq(Spinlock_t* l) { InterruptRestoreState(l->IrqState); }
+void SpinlockAcquireIrq(Spinlock_t* l) { l->IrqState = ArchIrqStateDisable(); }
+void SpinlockReleaseIrq(Spinlock_t* l) { ArchIrqStateRestore(l->IrqState); }
 SystemMachine_t* GetMachine(void) { return &machine; }
 uuid_t ArchGetProcessorCoreId(void) { return 0; }
 size_t GetMemorySpacePageSize(void) { return 4096; }

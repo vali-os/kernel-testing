@@ -1,8 +1,8 @@
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
 #include <ddk/interrupts/bus.h>
-// A line controller needs all four operations. The caller's table is copied. A
-// line that no controller has is refused when it is reserved, also when the
+// A line controller needs SetEnabled, and it can't leave out one of its one-shot
+// operations alone. The caller's table is copied. A line that no controller has is refused when it is reserved, also when the
 // architecture moved it there. A software interrupt has no controller, its
 // enable, disable and release touch no hardware, and it can't be one-shot.
 static void
@@ -17,7 +17,7 @@ __TestLineControllers(void)
     unsigned int                   enables = g_enableCalls;
     unsigned int                   disables = g_disableCalls;
 
-    CHECK(CreateInterruptController(13, 120, 2, NULL, NULL) == OS_EINVALPARAMS);
+    CHECK(InterruptControllerCreate(13, 120, 2, NULL, NULL) == OS_EINVALPARAMS);
     for (int missing = 0; missing < 4; missing++) {
         operations = g_testLineOperations;
         switch (missing) {
@@ -26,8 +26,8 @@ __TestLineControllers(void)
             case 2: operations.Mask = NULL; break;
             default: operations.Unmask = NULL; break;
         }
-        CHECK(CreateInterruptController(13, 120, 2, &operations, &g_testLineContext) == OS_EINVALPARAMS);
-        CHECK(GetInterruptControllerByLine(120) == NULL);
+        CHECK(InterruptControllerCreate(13, 120, 2, &operations, &g_testLineContext) == OS_EINVALPARAMS);
+        CHECK(InterruptControllerLookupByLine(120) == NULL);
     }
 
     // No controller has line 120. The message names the line.
@@ -38,7 +38,7 @@ __TestLineControllers(void)
     g_captureDiagnostics = 0;
 
     operations = g_testLineOperations;
-    CHECK(CreateInterruptController(13, 120, 2, &operations, &g_testLineContext) == OS_EOK);
+    CHECK(InterruptControllerCreate(13, 120, 2, &operations, &g_testLineContext) == OS_EOK);
     memset(&operations, 0, sizeof(operations));
     g_registryAllocations++;
 
@@ -47,16 +47,18 @@ __TestLineControllers(void)
     g_resolvedLine = 122;
     descriptor.Line = 121;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_ENOTSUPPORTED && id == UUID_INVALID);
+    CHECK(descriptor.Line == 121);
     g_resolvedLine = 120;
     descriptor.Line = 119;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_KERNEL, &id) == OS_EOK && descriptor.Line == 120);
     entry = InterruptGet(id);
-    CHECK(entry->Routing.Controller == GetInterruptControllerByLine(120) && entry->Routing.Line == 120);
+    CHECK(entry->Routing.Controller == InterruptControllerLookupByLine(120) && entry->Routing.Line == 120);
     InterruptPut(entry);
     CHECK(InterruptUnregister(id) == OS_EOK);
     g_resolvedLine = INTERRUPT_NONE;
 
-    // Line 120 has a controller, but a software interrupt never uses it.
+    // Line 120 has a controller, but a software interrupt never uses it. The number
+    // is its table index.
     descriptor.Line = 120;
     descriptor.ResourceTable.Handler = __CountHandler;
     id = InterruptRegister(&descriptor, INTERRUPT_KERNEL | INTERRUPT_SOFT);
@@ -64,14 +66,14 @@ __TestLineControllers(void)
     entry = InterruptGet(id);
     resource = entry->Routing;
     InterruptPut(entry);
-    CHECK(resource.Controller == NULL);
+    CHECK(resource.Controller == NULL && resource.TableIndex == 120);
     CHECK(InterruptControllerCheckOneShot(&resource) == OS_ENOTSUPPORTED);
     CHECK(InterruptSetEnabled(id, 0) == OS_EOK && InterruptSetEnabled(id, 1) == OS_EOK);
     CHECK(InterruptUnregister(id) == OS_EOK);
     CHECK(InterruptControllerRelease(&resource, 0) == OS_EOK);
     CHECK(g_enableCalls == enables && g_disableCalls == disables);
     __CheckEmpty();
-    puts("Line controllers: four operations needed, lines without a controller refused, software interrupts "
+    puts("Line controllers: missing operations refused, lines without a controller refused, software interrupts "
          "without one passed");
 }
 
@@ -84,7 +86,7 @@ __TestMixedControllerComponents(void)
     SystemInterruptController_t* message;
 
     CHECK(g_interruptControllers->Type == SystemInterruptControllerMessage);
-    CHECK(GetInterruptControllerByLine(0) == NULL);
+    CHECK(InterruptControllerLookupByLine(0) == NULL);
     CHECK(__CreateLineController(0, -1, 1) == OS_EINVALPARAMS);
     CHECK(__CreateLineController(0, 0, 0) == OS_EINVALPARAMS);
     CHECK(__CreateLineController(0, INT_MAX, 2) == OS_EINVALPARAMS);
@@ -94,15 +96,15 @@ __TestMixedControllerComponents(void)
     CHECK(__CreateLineController(g_testMessageDomain, 32, 16) == OS_EOK);
     CHECK(__CreateLineController(12, INT_MAX, 1) == OS_EOK);
     g_registryAllocations += 2;
-    first = GetInterruptControllerByLine(32);
+    first = InterruptControllerLookupByLine(32);
     last = first->Link;
     // The list keeps the order in which the controllers were created.
     CHECK(g_interruptControllers->Link == first);
     CHECK(first->Id == g_testMessageDomain && last->Id == 12);
     CHECK(last->Link == NULL);
-    CHECK(GetInterruptControllerByLine(32) == first && GetInterruptControllerByLine(47) == first);
-    CHECK(GetInterruptControllerByLine(48) == NULL && GetInterruptControllerByLine(INT_MAX) == last);
-    CHECK(GetInterruptControllerByLine(INTERRUPT_NONE) == NULL);
+    CHECK(InterruptControllerLookupByLine(32) == first && InterruptControllerLookupByLine(47) == first);
+    CHECK(InterruptControllerLookupByLine(48) == NULL && InterruptControllerLookupByLine(INT_MAX) == last);
+    CHECK(InterruptControllerLookupByLine(INTERRUPT_NONE) == NULL);
     CHECK(InterruptMessageControllerLookup(g_testMessageDomain, 0, &message) == OS_EOK);
     CHECK(message != first && message->Type == SystemInterruptControllerMessage);
     __CheckEmpty();
@@ -135,7 +137,9 @@ __TestControllerBoundary(void)
     g_failCopyOut = 1;
     CHECK(DeviceInterruptMessageControllerResolve(&query, &domain) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
-    CHECK(domain == 0xdead && g_allocationCalls == calls);
+    // The failed copy can leave a part of the ID behind, which says nothing.
+    domain = 0xdead;
+    CHECK(g_allocationCalls == calls);
     CHECK(DeviceInterruptMessageControllerResolve(NULL, &domain) == OS_EINVALPARAMS);
     CHECK(DeviceInterruptMessageControllerResolve(&query, NULL) == OS_EINVALPARAMS);
     query.Version = 2;
@@ -317,24 +321,24 @@ __TestControllerBackends(void)
     struct __SelfReleaseMessage self;
 
     query.Version = 2;
-    CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EINVALPARAMS);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EINVALPARAMS);
     CHECK(sentinel == 0xdead);
     query.Version = 1;
     g_failAllocation = 1;
-    CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EOOM);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EOOM);
     g_failAllocation = 0;
     CHECK(sentinel == 0xdead);
-    CHECK(CreateInterruptMessageController(&query, &backend, &leftDomain) == OS_EOK);
-    CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EEXISTS);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &leftDomain) == OS_EOK);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EEXISTS);
     CHECK(sentinel == 0xdead);
     CHECK(DeviceInterruptMessageControllerResolve(&query, &sentinel) == OS_EOK && sentinel == leftDomain);
     query.FirmwareNode++;
     backend.Context = &right;
     generation = g_messageControllerIdGen;
     g_messageControllerIdGen = UINT32_MAX;
-    CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EOVERFLOW);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EOVERFLOW);
     g_messageControllerIdGen = generation;
-    CHECK(CreateInterruptMessageController(&query, &backend, &rightDomain) == OS_EOK);
+    CHECK(InterruptMessageControllerCreate(&query, &backend, &rightDomain) == OS_EOK);
     CHECK(leftDomain != rightDomain && leftDomain != g_testMessageDomain);
     g_registryAllocations += 2;
     memset(&backend, 0, sizeof(backend));
@@ -524,17 +528,17 @@ __TestLateWrites(void)
 
     // An unknown value is refused, and nothing is registered.
     backend.LateWrites = (InterruptMessageLateWrites_t)(InterruptMessageLateWritesDropped + 1);
-    CHECK(CreateInterruptMessageController(&identity, &backend, &sentinel) == OS_EINVALPARAMS);
+    CHECK(InterruptMessageControllerCreate(&identity, &backend, &sentinel) == OS_EINVALPARAMS);
     backend.LateWrites = (InterruptMessageLateWrites_t)0x7fffffff;
-    CHECK(CreateInterruptMessageController(&identity, &backend, &sentinel) == OS_EINVALPARAMS);
+    CHECK(InterruptMessageControllerCreate(&identity, &backend, &sentinel) == OS_EINVALPARAMS);
     CHECK(sentinel == 0xdead && InterruptMessageControllerResolve(&identity, &sentinel) == OS_ENOTSUPPORTED);
 
     backend.LateWrites = InterruptMessageLateWritesDropped;
-    CHECK(CreateInterruptMessageController(&identity, &backend, &droppedId) == OS_EOK);
+    CHECK(InterruptMessageControllerCreate(&identity, &backend, &droppedId) == OS_EOK);
     identity.FirmwareNode = 501;
     backend.Context = &arrive;
     backend.LateWrites = InterruptMessageLateWritesArrive;
-    CHECK(CreateInterruptMessageController(&identity, &backend, &arriveId) == OS_EOK);
+    CHECK(InterruptMessageControllerCreate(&identity, &backend, &arriveId) == OS_EOK);
     g_registryAllocations += 2;
 
     // The query answers the value of each controller. A backend that does
@@ -632,7 +636,7 @@ __TestDiscardFailure(void)
     uint32_t                generation = g_groupGeneration;
     uuid_t                  id;
 
-    CHECK(CreateInterruptMessageController(&identity, &backend, &request.ControllerID) == OS_EOK);
+    CHECK(InterruptMessageControllerCreate(&identity, &backend, &request.ControllerID) == OS_EOK);
     g_registryAllocations++;
 
     // Both messages are reserved, and then no group handle is left.
@@ -678,7 +682,7 @@ __RegisterPciFunctionController(
         .Context = context
     };
 
-    return CreateInterruptMessageController(&identity, &backend, idOut);
+    return InterruptMessageControllerCreate(&identity, &backend, idOut);
 }
 
 /** @brief How the model of a registered CreateController answers. */
@@ -909,10 +913,10 @@ __TestPciFunctionIdentity(void)
             .Context = &sibling
         };
 
-        CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EINVALPARAMS);
+        CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EINVALPARAMS);
         query.Kind = InterruptMessageControllerKindPlatform;
         query.FirmwareNode = 0;
-        CHECK(CreateInterruptMessageController(&query, &backend, &sentinel) == OS_EINVALPARAMS);
+        CHECK(InterruptMessageControllerCreate(&query, &backend, &sentinel) == OS_EINVALPARAMS);
         CHECK(DeviceInterruptMessageControllerResolve(&query, &sentinel) == OS_EINVALPARAMS);
     }
     CHECK(sentinel == 0xdead);

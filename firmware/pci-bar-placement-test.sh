@@ -171,7 +171,7 @@ assignment = (
     }
 """),
     ("one-round-only", "    } while (changes != changesBefore);", "    } while (0);"),
-    ("description-not-updated", "    *bar = assigned;\n", ""),
+    ("description-not-updated", "    *bar = *description;\n", ""),
     ("summary-missing", "        PciFirmwareSetupLogSummary(host);\n", ""),
     # The refusal.
     ("refused-where-nothing-may-be-placed", "            status = __SettleMissingBars(root);\n            if (status != OS_EOK) {\n                return status;\n            }\n        }\n",

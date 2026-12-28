@@ -3,7 +3,8 @@
 // a line (docs/acpi-device-bus-design.md, D18):
 //   GSIV_TEST_ARM64  kernel/arch/aarch64/interrupts/interrupt-gsiv.c
 //   GSIV_TEST_X86    kernel/arch/x86/interrupts/gsiv.c, and with it
-//                    ArchInterruptResolve in kernel/arch/x86/interrupts/api.c
+//                    ArchInterruptTranslateLine and ArchInterruptGetSoftwareRange
+//                    in kernel/arch/x86/interrupts/api.c
 // interrupt_gsiv_test.py builds one binary per hook, with GSIV_SOURCE and
 // API_SOURCE naming the files, which lets it build mutated copies. The shared
 // part of the resolve (kernel/interrupts/controller/line.c) is checked by
@@ -15,6 +16,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include GSIV_SOURCE
 #if defined(GSIV_TEST_X86)
@@ -27,23 +29,72 @@
 #define LEVEL   INTERRUPT_ACPICONFORM_TRIGGERMODE
 #define LOW     INTERRUPT_ACPICONFORM_POLARITY
 #define SHARED  INTERRUPT_ACPICONFORM_SHAREABLE
+// The line comes from a legacy descriptor (IRQ or IRQNoFlags).
+#define ISA     INTERRUPT_ACPICONFORM_ISA_IRQ
 
-// The warnings since the start of the test.
-static int g_warnings;
+// The warnings since the start of the test, and the text of the last one.
+static int  g_warnings;
+static char g_warning[200];
 
 void
 LogAppendMessage(
     enum OSSysLogLevel level,
     const char*        format, ...)
 {
-    (void)format;
-    if (level == OSSYSLOGLEVEL_WARNING) {
-        g_warnings++;
+    va_list arguments;
+
+    if (level != OSSYSLOGLEVEL_WARNING) {
+        return;
     }
+    va_start(arguments, format);
+    vsnprintf(g_warning, sizeof(g_warning), format, arguments);
+    va_end(arguments);
+    g_warnings++;
 }
 
-// Resolves one GSIV and checks the answer. The line must stay as it was when
-// the hook refuses. A refusal logs one warning, and an accepted GSIV none.
+// No line has these flags.
+#define UNTOUCHED 0xA5A50000U
+
+// Resolves one GSIV and checks the answer: the line and the flags the line will have.
+// Both must stay as they were when the hook refuses. A refusal logs one warning, and an
+// accepted GSIV none, also when its flags change.
+static void
+__CheckFlags(
+    uint32_t     gsiv,
+    unsigned int flags,
+    oserr_t      expected,
+    int          expectedLine,
+    unsigned int expectedFlags)
+{
+    int          line = -7;
+    unsigned int flagsOut = UNTOUCHED;
+    int          warnings = g_warnings;
+    oserr_t      status;
+
+    status = ArchInterruptResolveGsiv(gsiv, flags, &line, &flagsOut);
+    if (status != expected) {
+        printf("GSIV %u flags 0x%x answered %u, expected %u\n", gsiv, flags, status, expected);
+        exit(1);
+    }
+    CHECK(g_warnings == warnings + (status == OS_EOK ? 0 : 1));
+    if (status != OS_EOK) {
+        CHECK(line == -7 && flagsOut == UNTOUCHED);
+        return;
+    }
+    if (line != expectedLine || flagsOut != expectedFlags) {
+        printf("GSIV %u flags 0x%x gave line %d flags 0x%x, expected line %d flags 0x%x\n",
+               gsiv, flags, line, flagsOut, expectedLine, expectedFlags);
+        exit(1);
+    }
+
+    // The device manager reserves with the returned flags, so they must be accepted for
+    // the same GSIV and must not change again.
+    status = ArchInterruptResolveGsiv(gsiv, flagsOut, &line, &flagsOut);
+    CHECK(status == OS_EOK && line == expectedLine && flagsOut == expectedFlags);
+    CHECK(g_warnings == warnings);
+}
+
+// Resolves a GSIV whose line keeps the flags of the descriptor.
 static void
 __Check(
     uint32_t     gsiv,
@@ -51,24 +102,7 @@ __Check(
     oserr_t      expected,
     int          expectedLine)
 {
-    int     line = -7;
-    int     warnings = g_warnings;
-    oserr_t status;
-
-    status = ArchInterruptResolveGsiv(gsiv, flags, &line);
-    if (status != expected) {
-        printf("GSIV %u flags 0x%x answered %u, expected %u\n", gsiv, flags, status, expected);
-        exit(1);
-    }
-    CHECK(g_warnings == warnings + (status == OS_EOK ? 0 : 1));
-    if (status != OS_EOK) {
-        CHECK(line == -7);
-        return;
-    }
-    if (line != expectedLine) {
-        printf("GSIV %u flags 0x%x gave line %d, expected line %d\n", gsiv, flags, line, expectedLine);
-        exit(1);
-    }
+    __CheckFlags(gsiv, flags, expected, expectedLine, flags);
 }
 
 #if defined(GSIV_TEST_ARM64)
@@ -118,13 +152,19 @@ main(void)
     __Check(164, FIXED | LEVEL | LOW, OS_ENOTSUPPORTED, 0);
     __Check(164, FIXED | LOW, OS_ENOTSUPPORTED, 0);
     __Check(4147, FIXED | LOW | SHARED, OS_ENOTSUPPORTED, 0);
-    puts("GSIV on AArch64: SPIs and extended SPIs, table slots, active low refused passed");
+
+    // There are no ISA IRQs. The flag is refused for an SPI and for a number that an
+    // ISA IRQ can have.
+    __Check(164, FIXED | ISA, OS_EINVALPARAMS, 0);
+    __Check(164, FIXED | LEVEL | LOW | ISA, OS_EINVALPARAMS, 0);
+    __Check(4, FIXED | ISA, OS_EINVALPARAMS, 0);
+    puts("GSIV on AArch64: SPIs and extended SPIs, table slots, active low and ISA IRQs refused passed");
     return 0;
 }
 
 #elif defined(GSIV_TEST_X86)
 
-static struct __X86InterruptOverride g_overrides[4];
+static struct __X86InterruptOverride g_overrides[5];
 
 void*
 kmalloc(
@@ -150,89 +190,55 @@ GetApicInterruptMode(void)
     return g_interruptMode;
 }
 
-// The candidates of the last call, and the position of the one to pick. A line
-// that firmware fixes to a device is never picked from a list.
-static int g_candidates[16];
-static int g_candidateCount;
-static int g_leastLoadedCalls;
-static int g_pickCandidate;
+// Whether the boot CPU has AMD Zen cores.
+static int g_zen;
 
 int
-InterruptGetLeastLoaded(
-    int interruptVectors[],
-    int count)
+CpuIsAmdZen(void)
 {
-    CHECK(count >= 0 && count <= 16);
-    g_leastLoadedCalls++;
-    g_candidateCount = count;
-    for (int i = 0; i < count; i++) {
-        g_candidates[i] = interruptVectors[i];
-    }
-    return g_pickCandidate < count ? interruptVectors[g_pickCandidate] : INTERRUPT_NONE;
+    return g_zen;
 }
 
-// Reserves one of count candidate lines, 40 and up, as the HPET does. Every
-// candidate must be offered with its vector, and only those. The last one is
-// picked.
-static void
-__CheckCandidates(
-    int count)
-{
-    InterruptDescriptor_t descriptor = { .Line = INTERRUPT_NONE, .Pin = INTERRUPT_NONE };
-    uuid_t                tableIndex = 0xdead;
-    int                   calls = g_leastLoadedCalls;
-
-    for (int i = 0; i < INTERRUPT_MAXVECTORS; i++) {
-        // An entry after the end of the list must not be read.
-        descriptor.Vectors[i] = i < count ? 40 + i : (i == count ? INTERRUPT_NONE : 70);
-    }
-    g_pickCandidate = count > 0 ? count - 1 : 0;
-    if (count == 0) {
-        CHECK(ArchInterruptResolve(&descriptor, INTERRUPT_VECTOR, &tableIndex) == OS_EBUSY);
-        CHECK(tableIndex == 0xdead);
-    } else {
-        CHECK(ArchInterruptResolve(&descriptor, INTERRUPT_VECTOR, &tableIndex) == OS_EOK);
-        CHECK(descriptor.Line == 40 + count - 1);
-        CHECK(tableIndex == INTERRUPT_PHYSICAL_BASE + (uuid_t)descriptor.Line);
-    }
-    CHECK(g_leastLoadedCalls == calls + 1 && g_candidateCount == count);
-    for (int i = 0; i < count; i++) {
-        CHECK(g_candidates[i] == INTERRUPT_PHYSICAL_BASE + 40 + i);
-    }
-
-    // Every candidate is taken.
-    g_pickCandidate = INTERRUPT_MAXVECTORS;
-    tableIndex = 0xdead;
-    CHECK(ArchInterruptResolve(&descriptor, INTERRUPT_VECTOR, &tableIndex) == OS_EBUSY && tableIndex == 0xdead);
-}
-
-// A line without a table index is left out of the candidates, and is refused when it
-// is named.
+// A line without a table index is refused, and so is one that an override moves to
+// such a line. Nothing of the caller changes then.
 static void
 __CheckLinesWithoutIndex(void)
 {
-    const int             lines = INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE;
-    InterruptDescriptor_t descriptor = {
-        .Line = INTERRUPT_NONE, .Pin = INTERRUPT_NONE, .Vectors = { lines, 41, -5, lines - 1, INTERRUPT_NONE }
-    };
-    uuid_t                tableIndex = 0xdead;
+    const int    lines = INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE;
+    const int    refused[] = { lines, INTERRUPT_NONE, -5, 7 };
+    int          line = lines - 1;
+    unsigned int conform = FIXED | LOW;
+    uint32_t     tableIndex = 0xdead;
 
-    g_pickCandidate = 1;
-    CHECK(ArchInterruptResolve(&descriptor, INTERRUPT_VECTOR, &tableIndex) == OS_EOK);
-    CHECK(g_candidateCount == 2 && g_candidates[0] == INTERRUPT_PHYSICAL_BASE + 41);
-    CHECK(g_candidates[1] == INTERRUPT_PHYSICAL_END - 1);
-    CHECK(descriptor.Line == lines - 1 && tableIndex == INTERRUPT_PHYSICAL_END - 1);
+    CHECK(ArchInterruptTranslateLine(&line, &conform, &tableIndex) == OS_EOK);
+    CHECK(line == lines - 1 && conform == (FIXED | LOW) && tableIndex == INTERRUPT_PHYSICAL_END - 1);
 
     tableIndex = 0xdead;
-    descriptor.Line = lines;
-    CHECK(ArchInterruptResolve(&descriptor, 0, &tableIndex) == OS_EINVALPARAMS && tableIndex == 0xdead);
-    descriptor.Line = -5;
-    CHECK(ArchInterruptResolve(&descriptor, 0, &tableIndex) == OS_EINVALPARAMS && tableIndex == 0xdead);
+    for (size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+        line = refused[i];
+        CHECK(ArchInterruptTranslateLine(&line, &conform, &tableIndex) == OS_EINVALPARAMS);
+        CHECK(line == refused[i] && conform == (FIXED | LOW) && tableIndex == 0xdead);
+    }
 }
 
-// Resolves the GSIV, then reserves the same number as InterruptReserve does.
-// Both must give the same line. The reservation also applies the trigger and
-// the polarity of the override. Fixed and shared stay as given.
+// The kernel hands out the vectors after the ones of the lines, and none of those that
+// the architecture uses itself.
+static void
+__CheckSoftwareRange(void)
+{
+    uint32_t first = 0xdead;
+    uint32_t count = 0xdead;
+
+    ArchInterruptGetSoftwareRange(&first, &count);
+    CHECK(first == INTERRUPT_SOFTWARE_BASE && first >= INTERRUPT_PHYSICAL_END);
+    CHECK(count == 16 && first + count == INTERRUPT_SOFTWARE_END);
+    CHECK(INTERRUPT_SCHEDULER < first && INTERRUPT_LVTERROR < first);
+}
+
+// Resolves the GSIV, then translates the same number as a reservation does.
+// Both must give the same line and the same flags, with the trigger and the
+// polarity of the override. Fixed and shared stay as given. A reservation with the
+// flags of the resolve is checked too. It gives them again and logs nothing.
 static void
 __CheckReserved(
     uint32_t     gsiv,
@@ -240,17 +246,28 @@ __CheckReserved(
     int          expectedLine,
     unsigned int expectedFlags)
 {
-    InterruptDescriptor_t descriptor = { .Line = (int)gsiv, .Pin = INTERRUPT_NONE, .AcpiConform = flags };
-    uuid_t                tableIndex = UUID_INVALID;
+    int          line = (int)gsiv;
+    unsigned int conform = flags;
+    uint32_t     tableIndex = 0;
+    int          resolvedLine = -7;
+    unsigned int resolved = UNTOUCHED;
+    int          warnings;
 
-    __Check(gsiv, flags, OS_EOK, expectedLine);
-    CHECK(ArchInterruptResolve(&descriptor, 0, &tableIndex) == OS_EOK);
-    if (descriptor.Line != expectedLine || descriptor.AcpiConform != expectedFlags) {
+    __CheckFlags(gsiv, flags, OS_EOK, expectedLine, expectedFlags);
+    CHECK(ArchInterruptResolveGsiv(gsiv, flags, &resolvedLine, &resolved) == OS_EOK);
+    CHECK(ArchInterruptTranslateLine(&line, &conform, &tableIndex) == OS_EOK);
+    CHECK(line == resolvedLine && conform == resolved);
+    if (line != expectedLine || conform != expectedFlags) {
         printf("IRQ %u flags 0x%x was reserved as line %d flags 0x%x, expected line %d flags 0x%x\n",
-               gsiv, flags, descriptor.Line, descriptor.AcpiConform, expectedLine, expectedFlags);
+               gsiv, flags, line, conform, expectedLine, expectedFlags);
         exit(1);
     }
-    CHECK(tableIndex == INTERRUPT_PHYSICAL_BASE + (uuid_t)expectedLine);
+    CHECK(tableIndex == INTERRUPT_PHYSICAL_BASE + (uint32_t)expectedLine);
+
+    line = (int)gsiv;
+    warnings = g_warnings;
+    CHECK(ArchInterruptTranslateLine(&line, &resolved, &tableIndex) == OS_EOK);
+    CHECK(line == expectedLine && resolved == expectedFlags && g_warnings == warnings);
 }
 
 // The PIC only has edge, active high and level, active low. The hook refuses the
@@ -271,6 +288,155 @@ __CheckPicTriggers(void)
     g_interruptMode = InterruptMode_APIC;
 }
 
+// Reserves a line whose trigger and polarity the kernel replaces. One warning must name
+// the IRQ and what its descriptor says.
+static void
+__CheckReplaced(
+    uint32_t     gsiv,
+    unsigned int flags,
+    const char*  descriptor)
+{
+    char text[100];
+    int  warnings = g_warnings;
+
+    __CheckReserved(gsiv, flags, (int)gsiv, flags & ~(LEVEL | LOW));
+    CHECK(g_warnings == warnings + 1);
+    snprintf(text, sizeof(text), "IRQ %u says %s, but edge, active high is used", gsiv, descriptor);
+    CHECK(strstr(g_warning, text) != NULL);
+}
+
+// Reserves a line that keeps its flags. Nothing is logged then.
+static void
+__CheckKept(
+    uint32_t     gsiv,
+    unsigned int flags)
+{
+    int warnings = g_warnings;
+
+    __CheckReserved(gsiv, flags, (int)gsiv, flags);
+    CHECK(g_warnings == warnings);
+}
+
+// The rule for a legacy descriptor (IRQ or IRQNoFlags). The table of overrides has
+// entries for the IRQs 0, 5, 7 and 9.
+static void
+__CheckLegacyDescriptors(void)
+{
+    int warnings;
+
+    // Without an override the line is edge, active high, the default of the ISA bus.
+    // The other flags stay.
+    __CheckReplaced(4, FIXED | ISA | LEVEL | LOW, "level, active low");
+    __CheckReplaced(4, FIXED | ISA | LEVEL | SHARED, "level, active high");
+    __CheckReplaced(15, FIXED | ISA | LOW, "edge, active low");
+    __CheckReplaced(1, FIXED | ISA | LOW, "edge, active low");
+    __CheckReplaced(12, FIXED | ISA | LEVEL | LOW, "level, active low");
+    g_interruptMode = InterruptMode_APICX2;
+    __CheckReplaced(4, FIXED | ISA | LEVEL | LOW, "level, active low");
+    g_interruptMode = InterruptMode_APIC;
+
+    // A descriptor that says the same already changes nothing.
+    __CheckKept(4, FIXED | ISA);
+    __CheckKept(12, FIXED | ISA | SHARED);
+
+    // An Interrupt() descriptor is used as it is, also for the number of an ISA IRQ.
+    __CheckKept(4, FIXED | LEVEL | LOW);
+    __CheckKept(1, FIXED | LOW);
+
+    // An override gives the line, the trigger and the polarity. It logs nothing.
+    warnings = g_warnings;
+    __CheckReserved(5, FIXED | ISA | LOW, 21, FIXED | ISA | LEVEL);
+    __CheckReserved(9, FIXED | ISA, 9, FIXED | ISA | LEVEL | LOW);
+    __CheckReserved(0, FIXED | ISA | LEVEL | LOW, 2, FIXED | ISA);
+    CHECK(g_warnings == warnings);
+
+    // The PIC gets what the descriptor says. The hook still refuses the triggers that it
+    // does not have.
+    g_interruptMode = InterruptMode_PIC;
+    __CheckKept(4, FIXED | ISA | LEVEL | LOW);
+    __CheckKept(9, FIXED | ISA | LEVEL | LOW);
+    __Check(4, FIXED | ISA | LEVEL, OS_ENOTSUPPORTED, 0);
+    __Check(4, FIXED | ISA | LOW, OS_ENOTSUPPORTED, 0);
+    g_interruptMode = InterruptMode_APIC;
+
+    // ISA IRQs end at 15.
+    __Check(15, FIXED | ISA, OS_EOK, 15);
+    __Check(16, FIXED | ISA, OS_EINVALPARAMS, 0);
+    __Check(23, FIXED | ISA | LEVEL | LOW, OS_EINVALPARAMS, 0);
+    __Check(16, FIXED, OS_EOK, 16);
+}
+
+// An AMD Zen CPU keeps the descriptor of the PS/2 lines, IRQ 1 and IRQ 12, and of no
+// other one. An override still wins.
+static void
+__CheckZen(void)
+{
+    g_zen = 1;
+    __CheckKept(1, FIXED | ISA | LOW);
+    __CheckKept(12, FIXED | ISA | LEVEL | LOW);
+    __CheckReplaced(3, FIXED | ISA | LOW, "edge, active low");
+    __CheckReplaced(4, FIXED | ISA | LEVEL | LOW, "level, active low");
+
+    // The override of IRQ 5 goes to IRQ 1, and then to IRQ 12.
+    g_overrides[2].SourceLine = 1;
+    __CheckReserved(1, FIXED | ISA | LOW, 21, FIXED | ISA | LEVEL);
+    __CheckReplaced(5, FIXED | ISA | LOW, "edge, active low");
+    g_overrides[2].SourceLine = 12;
+    __CheckReserved(12, FIXED | ISA | LOW, 21, FIXED | ISA | LEVEL);
+    g_overrides[2].SourceLine = 5;
+    g_zen = 0;
+}
+
+// Resolves the GSIVs 0 to 23 with every set of flags, in every mode and on both kinds of
+// CPU. An accepted GSIV must give what X86InterruptApplyOverride gives, and the returned
+// flags must give themselves again. A resolve logs nothing when it accepts.
+static void
+__CheckEveryResolve(void)
+{
+    const InterruptMode_t modes[] = { InterruptMode_APIC, InterruptMode_APICX2, InterruptMode_PIC };
+    unsigned int          accepted = 0;
+    unsigned int          flags;
+    unsigned int          resolved;
+    unsigned int          reserved;
+    int                   resolvedLine;
+    int                   reservedLine;
+    int                   warnings;
+
+    for (size_t mode = 0; mode < sizeof(modes) / sizeof(modes[0]); mode++) {
+        for (uint32_t i = 0; i < 2 * 24 * 16; i++) {
+            const uint32_t gsiv = (i / 16) % 24;
+
+            g_interruptMode = modes[mode];
+            g_zen = (int)(i / (24 * 16));
+            flags = FIXED | ((i & 1) ? LEVEL : 0) | ((i & 2) ? LOW : 0) | ((i & 4) ? SHARED : 0) | ((i & 8) ? ISA : 0);
+            warnings = g_warnings;
+            if (ArchInterruptResolveGsiv(gsiv, flags, &resolvedLine, &resolved) != OS_EOK) {
+                continue;
+            }
+            accepted++;
+            CHECK(g_warnings == warnings);
+
+            reservedLine = (int)gsiv;
+            reserved = flags;
+            X86InterruptApplyOverride(&reservedLine, &reserved);
+            CHECK(reservedLine == resolvedLine && reserved == resolved);
+
+            warnings = g_warnings;
+            reservedLine = (int)gsiv;
+            X86InterruptApplyOverride(&reservedLine, &reserved);
+            CHECK(reservedLine == resolvedLine && reserved == resolved && g_warnings == warnings);
+            CHECK(ArchInterruptResolveGsiv(gsiv, resolved, &resolvedLine, &reserved) == OS_EOK);
+            CHECK(reservedLine == resolvedLine && reserved == resolved && g_warnings == warnings);
+        }
+    }
+    g_interruptMode = InterruptMode_APIC;
+    g_zen = 0;
+
+    // With an I/O APIC only the ISA flag above IRQ 15 is refused: 24 * 16 - 8 * 8 = 320 are
+    // accepted. The PIC refuses half of them. Two CPUs, and two modes with an I/O APIC.
+    CHECK(accepted == 2 * (2 * 320 + 160));
+}
+
 int
 main(void)
 {
@@ -279,13 +445,17 @@ main(void)
     __Check(0, FIXED, OS_EOK, 0);
 
     // The MADT of a PC: IRQ 0 goes to GSI 2 edge high, IRQ 9 (the SCI) is
-    // level low. One entry is unused (SourceLine -1).
+    // level low. One entry is unused (SourceLine -1). The last one names a line
+    // without a table index.
     g_overrides[0] = (struct __X86InterruptOverride) { .SourceLine = 0, .DestinationLine = 2, .OverrideFlags = 0 };
     g_overrides[1] = (struct __X86InterruptOverride) { .SourceLine = 9, .DestinationLine = 9, .OverrideFlags = LEVEL | LOW };
     g_overrides[2] = (struct __X86InterruptOverride) { .SourceLine = 5, .DestinationLine = 21, .OverrideFlags = LEVEL };
     g_overrides[3] = (struct __X86InterruptOverride) { .SourceLine = -1, .DestinationLine = 0, .OverrideFlags = 0 };
+    g_overrides[4] = (struct __X86InterruptOverride) {
+        .SourceLine = 7, .DestinationLine = INTERRUPT_PHYSICAL_END - INTERRUPT_PHYSICAL_BASE, .OverrideFlags = LEVEL
+    };
     g_interruptOverrides = g_overrides;
-    g_interruptOverrideCount = 4;
+    g_interruptOverrideCount = 5;
 
     // The override gives the pin, and the reservation its trigger and
     // polarity.
@@ -322,20 +492,17 @@ main(void)
         CHECK(line == 4 && flags == 0);
     }
     __CheckPicTriggers();
+    __CheckLegacyDescriptors();
+    __CheckZen();
+    __CheckEveryResolve();
 
-    CHECK(g_leastLoadedCalls == 0);
-
-    // A full list has no INTERRUPT_NONE at its end.
-    __CheckCandidates(INTERRUPT_MAXVECTORS);
-    __CheckCandidates(INTERRUPT_MAXVECTORS - 1);
-    __CheckCandidates(3);
-    __CheckCandidates(0);
     __CheckLinesWithoutIndex();
+    __CheckSoftwareRange();
 
     // Lines are int in the kernel.
     __Check(0x80000000U, FIXED, OS_EINVALPARAMS, 0);
     __Check(0x7FFFFFFFU, FIXED, OS_EOK, 0x7FFFFFFF);
-    puts("GSIV on x86: identity, MADT overrides, the same line when it is reserved, every trigger with an I/O APIC, two with the PIC, candidate lines passed");
+    puts("GSIV on x86: identity, MADT overrides, the same line and flags when it is reserved, every trigger with an I/O APIC, two with the PIC, legacy descriptors, lines without a table index, software interrupts passed");
     return 0;
 }
 

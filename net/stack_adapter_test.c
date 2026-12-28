@@ -122,10 +122,12 @@ TestCoreNextDeadline(
 }
 
 // The worker reads the statistics of the stack exactly when it looks at its latency, so
-// the looks are counted here. The last report is kept.
+// the looks are counted here. The last report is kept, and so is the last line about
+// ports that were still open when the worker left.
 static atomic_uint     g_latencyChecks;
 static pthread_mutex_t g_reportLock = PTHREAD_MUTEX_INITIALIZER;
 static char            g_latencyReport[512];
+static char            g_openPortsReport[512];
 
 static void
 TestCoreGetStats(
@@ -137,18 +139,23 @@ TestCoreGetStats(
 }
 
 static void
-KeepLatencyReport(
+KeepReport(
     const char* format,
     ...)
 {
     va_list arguments;
+    char*   report;
 
-    if (strstr(format, "worker latency") == NULL) {
+    if (strstr(format, "worker latency") != NULL) {
+        report = g_latencyReport;
+    } else if (strstr(format, "have not closed") != NULL) {
+        report = g_openPortsReport;
+    } else {
         return;
     }
     va_start(arguments, format);
     pthread_mutex_lock(&g_reportLock);
-    vsnprintf(g_latencyReport, sizeof(g_latencyReport), format, arguments);
+    vsnprintf(report, sizeof(g_latencyReport), format, arguments);
     pthread_mutex_unlock(&g_reportLock);
     va_end(arguments);
 }
@@ -157,7 +164,7 @@ KeepLatencyReport(
 #define NetCoreGetStats        TestCoreGetStats
 #pragma push_macro("WARNING")
 #undef WARNING
-#define WARNING(...) (KeepLatencyReport(__VA_ARGS__), NetTestLog("WARN", __VA_ARGS__))
+#define WARNING(...) (KeepReport(__VA_ARGS__), NetTestLog("WARN", __VA_ARGS__))
 #include "runtime/worker.c"
 #pragma pop_macro("WARNING")
 #undef NetCoreGetStats
@@ -211,6 +218,9 @@ HostTimedWait(pthread_cond_t* condition, pthread_mutex_t* mutex, const struct ti
 // A device whose driver never answers.
 #define SILENT_DEVICE 11
 #define SILENT_DRIVER 3
+
+// A second device with a controller model of its own.
+#define SECOND_DEVICE 13
 
 /**
  * Operating system boundary.
@@ -662,12 +672,27 @@ CollectEvents(struct ioset_event* events, int count)
     return found;
 }
 
+// Tells if the bridge has a report, a frame or a transmit result that the stack has not
+// taken. Runs on the worker.
+static bool
+StackHasReports(void)
+{
+    NetBridge_t* bridge = NetCoreGetBridge(g_runtime.Core);
+
+    return NetBridgeLifecycleHasWork(bridge) || NetBridgeRxHasWork(bridge) ||
+           bridge->TxAdapterResults.Head != NET_SLOT_NONE;
+}
+
 int ioset_wait(int set, struct ioset_event* events, int count, struct timespec* until)
 {
     uint64_t end = until != NULL ? (uint64_t)until->tv_sec * NSEC_PER_SEC + (uint64_t)until->tv_nsec : 0;
     int      result;
 
     CHECK(set == MOCK_SET);
+    // No hook wakes the worker, so it must not sleep on what a hook stored. Hooks also
+    // run after the pass, when the worker visits the ports. A test that sets the
+    // deadline of the stack takes that check away.
+    CHECK(!t_isWorker || end == 1 || atomic_load(&g_stackDeadline) != 0 || !StackHasReports());
     atomic_fetch_add(&g_waits, 1);
     // One nanosecond is long over, so such a wait does not sleep.
     atomic_fetch_add(&g_sleeps, end != 1 ? 1 : 0);
@@ -765,6 +790,19 @@ __wrap_NetIfconfigDhcpOnLinkUp(struct NetIfconfigDhcp* dhcp, const NetInterfaceR
 static struct Fake          g_model;
 static struct AdapterEntry* g_entry;
 
+// The model of SECOND_DEVICE. Only the tests of a stop use it.
+static struct Fake g_secondModel;
+
+// What the drivers do with a request to close. The worker sends it to the models in
+// every test. The fields belong to the worker, like the models.
+static struct {
+    // The requests to close that DEVICE and SECOND_DEVICE got.
+    uint32_t Requests[2];
+    // The driver of DEVICE keeps the last request and does not answer it.
+    bool                HoldAnswer;
+    NetAdapterRequest_t Held;
+} g_close;
+
 // Tells if the worker steps the controller model. If not, the test does (Pump). It
 // belongs to the worker, like the model.
 static bool g_workerServesModel;
@@ -780,22 +818,37 @@ AdvanceModel(uint64_t now)
 }
 
 static void
-StepModel(void* unused)
+StepModel(void* context)
 {
+    struct Fake* model = context;
+
     CHECK(!g_workerServesModel);
     AdvanceModel(__MonotonicNanoseconds() / NSEC_PER_MSEC);
+
+    // The worker ends the session in a stop, and the events that were left mean nothing
+    // then. The close itself is a matter of the worker (SendToModel).
+    if (model == &g_model && (g_entry->Adapter != model->Adapter || model->Adapter->Intent.CloseRequested)) {
+        model->Events = 0;
+        return;
+    }
 
     // The step hands requests to the driver and delivers its events and replies, so
     // hooks run inside it, as they do inside the registry.
     t_isInRegistry = true;
-    Step(&g_model);
+    Step(model);
     t_isInRegistry = false;
+
+    // In production the step is a driver message, which ends the wait of the worker.
+    // Here it runs inside the wait, and the hooks it calls wake nobody.
+    if (t_isWorker) {
+        SetReady(MOCK_WAKE, true);
+    }
 }
 
 static void
 Pump(void)
 {
-    OnWorker(StepModel, NULL);
+    OnWorker(StepModel, &g_model);
 }
 
 // Tells if the model has an event for the worker.
@@ -815,8 +868,30 @@ ReadModelMessage(struct AdapterEntry* entry, uint64_t now)
 }
 
 // The transmit batches that the worker sent, and the frames of the last one.
-static uint32_t g_txBatches;
-static uint32_t g_txBatchFrames;
+static uint32_t                     g_txBatches;
+static uint32_t                     g_txBatchFrames;
+static struct ctt_netadapter_packet g_lastTxPacket;
+
+// Gives the driver of a session that closes its requests, which is the one to close.
+static void
+SendCloseToModel(struct Fake* model, uint32_t device, uint64_t now)
+{
+    NetAdapterRequest_t request;
+
+    if (model->Now < now) {
+        model->Now = now;
+    }
+    if (!Next(model, &request)) {
+        return;
+    }
+    CHECK(request.Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID);
+    g_close.Requests[device]++;
+    if (device == 0 && g_close.HoldAnswer) {
+        g_close.Held = request;
+        return;
+    }
+    Handle(model, &request);
+}
 
 // Sends the requests of one visit. The model answers a control request at once, and
 // everything else with an event. A driver that is not the model gets its requests
@@ -831,7 +906,11 @@ SendToModel(struct AdapterEntry* entry, uint64_t now)
         (void)NetAdapterNextRequest(entry->Adapter, now, &silentRequest);
         return false;
     }
-    if (!g_workerServesModel) {
+    if (entry->Adapter->Intent.CloseRequested) {
+        SendCloseToModel(entry->Device == DEVICE ? &g_model : &g_secondModel, entry->Device == DEVICE ? 0 : 1, now);
+        return false;
+    }
+    if (!g_workerServesModel || entry->Device != DEVICE) {
         return false;
     }
     AdvanceModel(now);
@@ -840,6 +919,7 @@ SendToModel(struct AdapterEntry* entry, uint64_t now)
             return false;
         }
         if (request.Operation == SERVICE_CTT_NETADAPTER_SUBMIT_TX_BATCH_ID) {
+            g_lastTxPacket = request.Packets[0];
             g_txBatches++;
             g_txBatchFrames = request.Count;
         }
@@ -912,28 +992,49 @@ Nap(void)
         }                                                                       \
     } while (0)
 
+// Announces a device and steps its model until the port runs. No worker may run.
+static struct AdapterEntry*
+BringPortUp(struct Fake* model, uuid_t device)
+{
+    struct AdapterEntry* entry;
+    int                  members = CountMembers();
+    uint32_t             steps = 0;
+
+    CHECK(!atomic_load(&g_workerRuns));
+    NetworkAdapterRegistryDiscover(device, DRIVER);
+    entry = NetworkAdapterRegistryFindPort(device, PORT);
+    CHECK(entry != NULL);
+    __AttachPendingPort(entry, 1000);
+    CHECK(entry->Adapter != NULL && entry->InstanceId != 0 && CountMembers() == members + 1);
+
+    // The controller model has eight slots per direction.
+    entry->Adapter->Config.TxSlots = 8;
+    entry->Adapter->Config.RxSlots = 8;
+    // The tests of a stop and of the interface query leave the model alone for up
+    // to a second. No request may run out of attempts in that time.
+    entry->Adapter->Config.RetryMilliseconds = 500;
+    entry->Adapter->Config.PollMilliseconds = 30;
+    entry->Adapter->Config.IdlePollMilliseconds = 30;
+    memset(model, 0, sizeof(*model));
+    model->Adapter = entry->Adapter;
+    if (device == DEVICE) {
+        g_entry = entry;
+    }
+
+    while (Snapshot(model).State != NET_ADAPTER_RUNNING || model->RxCount != 8 || model->Events != 0) {
+        StepModel(model);
+        Nap();
+        CHECK(++steps < 5000);
+    }
+    return entry;
+}
+
+// Brings the port of DEVICE up. A stop closes the port, so each run of the stack after
+// the first one needs this again.
 static void
 BringAdapterUp(void)
 {
-    NetworkAdapterRegistryDiscover(DEVICE, DRIVER);
-    g_entry = NetworkAdapterRegistryFindPort(DEVICE, PORT);
-    CHECK(g_entry != NULL);
-    __AttachPendingPort(g_entry, 1000);
-    CHECK(g_entry->Adapter != NULL && g_entry->InstanceId != 0 && CountMembers() == 2);
-
-    // The controller model has eight slots per direction.
-    g_entry->Adapter->Config.TxSlots = 8;
-    g_entry->Adapter->Config.RxSlots = 8;
-    // The tests of a stop and of the interface query leave the model alone for up
-    // to a second. No request may run out of attempts in that time.
-    g_entry->Adapter->Config.RetryMilliseconds = 500;
-    g_entry->Adapter->Config.PollMilliseconds = 30;
-    g_entry->Adapter->Config.IdlePollMilliseconds = 30;
-    memset(&g_model, 0, sizeof(g_model));
-    g_model.Adapter = g_entry->Adapter;
-
-    PUMP_UNTIL(ModelSnapshot().State == NET_ADAPTER_RUNNING);
-    PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
+    (void)BringPortUp(&g_model, DEVICE);
 }
 
 /**
@@ -1159,6 +1260,18 @@ FloodRelease(void* context, uuid_t device, uint32_t port, uint64_t instance, Net
     return OS_EOK;
 }
 
+// The number of frames that wait for the stack.
+static uint32_t
+CountWaiting(NetBridge_t* bridge)
+{
+    uint32_t count = 0;
+
+    for (uint32_t index = bridge->RxReady.Head; index != NET_SLOT_NONE; index = bridge->RxLinks[index].Next) {
+        count++;
+    }
+    return count;
+}
+
 static void
 OfferFrames(uint32_t count)
 {
@@ -1173,7 +1286,7 @@ OfferFrames(uint32_t count)
             g_framesAccepted++;
         }
     }
-    waiting = NetRingGetCount(&bridge->RxReady);
+    waiting = CountWaiting(bridge);
     if (waiting > g_mostWaiting) {
         g_mostWaiting = waiting;
     }
@@ -1241,14 +1354,14 @@ TestReceiveGate(void)
     OfferFrames(88);
     CHECK(source.HasWork(source.Context, 0));
     source.RunOne(source.Context, 0);
-    CHECK(g_framesAccepted == 127 && NetRingGetCount(&bridge->RxReady) == 127);
+    CHECK(g_framesAccepted == 127 && CountWaiting(bridge) == 127);
     CHECK(!source.HasWork(source.Context, 0));
 
     for (uint32_t i = 0; i < 38; i++) {
         OK(NetBridgeRxNext(bridge, &rx));
         NetBridgeRxDrop(bridge, &rx);
     }
-    CHECK(NetRingGetCount(&bridge->RxReady) == 89 && !source.HasWork(source.Context, 0));
+    CHECK(CountWaiting(bridge) == 89 && !source.HasWork(source.Context, 0));
     OK(NetBridgeRxNext(bridge, &rx));
     NetBridgeRxDrop(bridge, &rx);
     CHECK(source.HasWork(source.Context, 0));
@@ -1408,10 +1521,14 @@ TestEarlierDeadlineWins(void)
     atomic_store(&g_stackDeadline, 0);
 }
 
-// Starts the runtime and connects it to the adapters, with the function of main.c.
+// Starts the runtime and connects it to the adapters, with the function of main.c. The
+// port runs before that. The stop of an earlier run has closed it.
 static void
 StartRuntime(void)
 {
+    if (g_entry->State != ADAPTER_ENTRY_ATTACHED) {
+        BringAdapterUp();
+    }
     OK(__StartPacketStack());
 }
 
@@ -1456,14 +1573,21 @@ TestTransmitReachesTheDriver(void)
 static atomic_bool g_offerPaused;
 static oserr_t     g_stopStatus;
 
-// Keeps a receive hook inside the bridge until a stop has begun. The hook runs on the
-// worker.
-static void
-PauseOffer(void)
+// Stands in for the receive hook of the bridge. It keeps the frame until a stop was asked
+// for and gives it to the bridge then. The hook runs on the worker.
+static bool
+PausedOffer(void* context, uuid_t device, uint32_t port, uint64_t instance, const NetAdapterRxPacket_t* packet)
 {
     CHECK(t_isWorker);
     atomic_store(&g_offerPaused, true);
     WAIT_UNTIL(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING);
+    return NetBridgeOfferRx(context, device, port, instance, packet);
+}
+
+static void
+InstallPausedOffer(void* unused)
+{
+    g_hooks.ReceivePacket = PausedOffer;
 }
 
 static void*
@@ -1480,6 +1604,18 @@ StopDuringOffer(void* unused)
     return StopRuntime(NULL);
 }
 
+// The port of DEVICE is closed and has left the event set, and its driver was asked once.
+// The controller model answers the request to close in every test that uses this.
+static void
+CheckPortIsClosed(void)
+{
+    CHECK(!atomic_load(&g_workerRuns));
+    CHECK(g_entry->State == ADAPTER_ENTRY_CLOSED && g_entry->Adapter == NULL);
+    CHECK(g_close.Requests[0] == 1 && g_close.Requests[1] == 0 && CountMembers() == 1);
+    CHECK(g_openPortsReport[0] == 0);
+    memset(&g_close, 0, sizeof(g_close));
+}
+
 // Continues a stop that returned status until it is finished. One call gives up after
 // __STOP_TIMEOUT_NANOSECONDS, and on a busy host the worker can need longer than that
 // for its last passes.
@@ -1492,7 +1628,7 @@ FinishStop(oserr_t status)
     return status;
 }
 
-// A receive hook is inside the bridge when a stop begins. The worker runs the hook and
+// A receive hook runs when a stop is asked for. The worker runs the hook and
 // the shutdown, so the shutdown cannot begin before the hook is done. The frame is in
 // the bridge then, and the stop ends only after its buffer has gone back to the
 // adapter.
@@ -1501,28 +1637,18 @@ TestStopReturnsAFrameThatJustArrived(void)
 {
     pthread_t stop;
 
-    NetBridgeTestOfferPause = PauseOffer;
+    OnWorker(InstallPausedOffer, NULL);
     CHECK(pthread_create(&stop, NULL, StopDuringOffer, NULL) == 0);
     ReceiveFrame();
     PUMP_UNTIL(atomic_load(&g_offerPaused));
     CHECK(pthread_join(stop, NULL) == 0);
-    NetBridgeTestOfferPause = NULL;
     OK(FinishStop(g_stopStatus));
 
-    // The hooks are gone, and the buffer was given back.
+    // The hooks are gone, and the buffer was given back. A session whose packet is still
+    // held cannot be destroyed, and its port would not be closed.
     CHECK(g_hooks.State == NULL && g_hooks.ReceivePacket == NULL && g_hooks.Transmitted == NULL && g_hooks.Link == NULL);
-    PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
+    CheckPortIsClosed();
     CHECK(NetworkRuntimeStop() == OS_ENOENT);
-}
-
-static void
-TestFramesAfterStopAreDroppedByTheAdapter(void)
-{
-    // Nobody listens now. The adapter drops the frame, keeps running and posts
-    // the buffer again. It does not call a hook that is gone.
-    ReceiveFrame();
-    PUMP_UNTIL(g_model.RxCount == 8 && !g_model.Events);
-    CHECK(ModelSnapshot().State == NET_ADAPTER_RUNNING);
 }
 
 // The driver takes one request and does not answer yet.
@@ -1543,7 +1669,7 @@ TestStopWaitsForTransmitInFlight(void)
     oserr_t  status = OS_EBUSY;
     uint32_t tries;
 
-    // A second start works, and learns the adapter again.
+    // A second start works, and learns the adapter that was announced again.
     StartRuntime();
     WaitForInterface();
     completions = g_model.Highest;
@@ -1567,7 +1693,7 @@ TestStopWaitsForTransmitInFlight(void)
         CHECK(status == OS_EOK || status == OS_EBUSY);
     }
     CHECK(status == OS_EOK && g_hooks.State == NULL);
-    PUMP_UNTIL(!g_model.Events && g_model.RxCount == 8);
+    CheckPortIsClosed();
 }
 
 static oserr_t
@@ -1595,10 +1721,11 @@ TestStopKeepsTheCoreItCannotFree(void)
         CHECK(++tries <= 10);
     } while (g_refuseDestroy);
     CHECK(g_runtime.Core != NULL && g_hooks.State == NULL);
-    CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_UNHOOKED);
+    CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_WORKER_JOINED);
     CHECK(NetworkRuntimeStart(true) == OS_EEXISTS);
     OK(NetworkRuntimeStop());
     CHECK(g_runtime.Core == NULL && NetworkRuntimeStop() == OS_ENOENT);
+    CheckPortIsClosed();
 }
 
 // The tests of the worker loop below turn the end of a wait off, so nothing but
@@ -1712,6 +1839,36 @@ TestFramesOfAPassLeaveTogether(void)
         CHECK(++tries < 5000);
     }
     CHECK(ReadOnWorker(&g_txBatches) == batches + 1 && ReadOnWorker(&g_txBatchFrames) == 2);
+}
+
+// Stands in for the State hook of the bridge and keeps the newest report back, so no
+// lifecycle work keeps the worker awake.
+static struct { uint64_t Instance; NetAdapterStatus_t Status; bool IsSet; } g_heldState;
+
+static void
+HoldState(void* context, uuid_t device, uint32_t port, uint64_t instance, const NetAdapterStatus_t* status)
+{
+    g_heldState.Instance = instance;
+    g_heldState.Status = *status;
+    g_heldState.IsSet = true;
+}
+
+static void
+InstallHeldState(void* unused)
+{
+    g_heldState.IsSet = false;
+    g_hooks.State = HoldState;
+}
+
+// Gives the bridge its hook back, and the report that was kept. The hook runs inside the
+// wait here, so the wait is ended.
+static void
+ReleaseHeldState(void* unused)
+{
+    CHECK(g_heldState.IsSet);
+    g_hooks.State = NetBridgeOnState;
+    NetBridgeOnState(g_hooks.Context, DEVICE, PORT, g_heldState.Instance, &g_heldState.Status);
+    SetReady(MOCK_WAKE, true);
 }
 
 // Reports a device the way deviced does. The handlers of main.c hand the event to
@@ -1922,7 +2079,7 @@ TestStopServesTheDrivers(void)
     CHECK(pthread_join(stop, NULL) == 0);
     OK(FinishStop(g_stopStatus));
     SetWorkerServesModel(false);
-    PUMP_UNTIL(!g_model.Events && g_model.RxCount == 8);
+    CheckPortIsClosed();
 }
 
 // Runs the tests of the worker loop in a run of the stack of their own.
@@ -1939,6 +2096,42 @@ TestWorkerLoop(void)
     TestLoopSleepsUntilTheDeadline();
     TestLongestEndOfAPassIsReported();
     TestStopServesTheDrivers();
+}
+
+static oserr_t
+SendFrameAndCloseThePort(NetCore_t* core, void* context)
+{
+    oserr_t status = SendFrame(core, NULL);
+
+    return status != OS_EOK ? status : NetworkAdapterRegistryClose(DEVICE, PORT);
+}
+
+// A port is closed in the pass that sent a frame. The visit after the pass closes the
+// session, which cancels the frame and reports its result, when the worker has already
+// found no more work. The worker must still not sleep on the result (see ioset_wait).
+// The port stays closed, so this is a run of the stack of its own.
+static void
+TestResultAfterThePassIsDelivered(void)
+{
+    NetCommand_t     close = { .Type = NET_COMMAND_CALL, .Function = SendFrameAndCloseThePort };
+    NetBridgeStats_t before;
+    uint32_t         batches;
+
+    StartRuntime();
+    WaitForInterface();
+    SetWorkerServesModel(true);
+    WaitForSleep();
+    before = BridgeStats();
+    batches = ReadOnWorker(&g_txBatches);
+    OnWorker(InstallHeldState, NULL);
+    OK(RunCommand(&close));
+    WaitForSleep();
+    CHECK(BridgeStats().TxResults == before.TxResults + 1 && ReadOnWorker(&g_txBatches) == batches);
+    CHECK(PortState(DEVICE) == ADAPTER_ENTRY_CLOSED && CountMembers() == 1);
+    OnWorker(ReleaseHeldState, NULL);
+    SetWorkerServesModel(false);
+    OK(FinishStop(NetworkRuntimeStop()));
+    CheckPortIsClosed();
 }
 
 // Exercise registry removal through the installed runtime hook. Looking up the
@@ -1966,7 +2159,389 @@ TestRegistryRemovalReachesCore(void)
     } while (true);
     WAIT_UNTIL(PortState(DEVICE) == ADAPTER_ENTRY_FREE);
     CHECK(CountMembers() == 1);
+
+    // The driver of a removed device has ended, so nobody is asked to close.
     OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_close.Requests[0] == 0 && g_openPortsReport[0] == 0);
+}
+
+/**
+ * The close of the ports at the end of a stop.
+ */
+
+// Gives a port up that a test left with a session, as the removal of its device does.
+// No worker runs.
+static void
+ForgetPort(uuid_t device)
+{
+    NetworkAdapterRegistryRemove(device);
+    NetworkAdapterRegistryEndPass(__MonotonicNanoseconds());
+    CHECK(__FindEntry(device, PORT) == NULL);
+}
+
+static void
+CheckReportOfOpenPorts(const char* ports)
+{
+    const char* list = strstr(g_openPortsReport, "(device/port):");
+
+    CHECK(list != NULL && strcmp(list + strlen("(device/port):"), ports) == 0);
+    g_openPortsReport[0] = 0;
+}
+
+static void
+HoldCloseAnswer(void* unused)
+{
+    g_close.HoldAnswer = true;
+}
+
+static void
+AnswerHeldClose(void* unused)
+{
+    CHECK(g_close.Held.Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID);
+    t_isInRegistry = true;
+    Handle(&g_model, &g_close.Held);
+    t_isInRegistry = false;
+    NetworkAdapterRegistryMarkPort(g_entry);
+    SetReady(MOCK_WAKE, true);
+}
+
+static void
+SetRetryMilliseconds(void* milliseconds)
+{
+    g_entry->Adapter->Config.RetryMilliseconds = *(uint32_t*)milliseconds;
+}
+
+// Every port with a session is closed, and each driver is asked once.
+static void
+TestStopClosesEveryPort(void)
+{
+    struct AdapterEntry* second;
+
+    BringAdapterUp();
+    second = BringPortUp(&g_secondModel, SECOND_DEVICE);
+    CHECK(CountMembers() == 3);
+    StartRuntime();
+    WaitForInterface();
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(second->State == ADAPTER_ENTRY_CLOSED && second->Adapter == NULL);
+    CHECK(g_close.Requests[1] == 1);
+    g_close.Requests[1] = 0;
+    CheckPortIsClosed();
+    ForgetPort(SECOND_DEVICE);
+}
+
+// A stop without a port has nothing to close.
+static void
+TestStopWithoutPorts(void)
+{
+    ForgetPort(DEVICE);
+    OK(NetworkRuntimeStart(true));
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(CountMembers() == 1 && g_close.Requests[0] == 0 && g_openPortsReport[0] == 0);
+    CheckRuntimeIsStopped();
+}
+
+// The port is closing already when the stop begins. Its driver is not asked again, and
+// the worker stays until it has answered.
+static void
+TestStopWaitsForAClosingPort(void)
+{
+    uint32_t  retry = 1000000;
+    pthread_t stop;
+
+    StartRuntime();
+    WaitForInterface();
+    OnWorker(HoldCloseAnswer, NULL);
+    OnWorker(SetRetryMilliseconds, &retry);
+    OK(NetTestRegistryClose(DEVICE, PORT));
+    WAIT_UNTIL(ReadOnWorker(&g_close.Requests[0]) == 1);
+
+    CHECK(pthread_create(&stop, NULL, StopRuntime, NULL) == 0);
+    WAIT_UNTIL(atomic_load(&g_runtime.State) != NETWORK_RUNTIME_RUNNING &&
+               atomic_load(&g_runtime.State) != NETWORK_RUNTIME_STOPPING);
+    for (int i = 0; i < 100; i++) {
+        Nap();
+        CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_CLOSING);
+    }
+    OnWorker(AnswerHeldClose, NULL);
+    CHECK(pthread_join(stop, NULL) == 0);
+    OK(FinishStop(g_stopStatus));
+    CheckPortIsClosed();
+}
+
+// The driver never answers. The session asks three times and is quarantined, and the
+// worker leaves then. It asks no more on top of that, and logs no open port.
+static void
+TestStopLeavesAQuarantinedPort(void)
+{
+    uint32_t retry = 100;
+
+    StartRuntime();
+    WaitForInterface();
+    OnWorker(HoldCloseAnswer, NULL);
+    OnWorker(SetRetryMilliseconds, &retry);
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_entry->Adapter != NULL && g_entry->Adapter->State == NET_ADAPTER_QUARANTINED);
+    CHECK(g_close.Requests[0] == 3 && g_openPortsReport[0] == 0);
+    memset(&g_close, 0, sizeof(g_close));
+
+    // The next run finds the port as it is, and its stop does not ask the driver again.
+    OK(__StartPacketStack());
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_entry->Adapter->State == NET_ADAPTER_QUARANTINED);
+    CHECK(g_close.Requests[0] == 0 && g_openPortsReport[0] == 0);
+    ForgetPort(DEVICE);
+}
+
+// The time for the close is over before the session gives its driver up. The worker
+// leaves and names the port.
+static void
+TestStopHasATimeLimit(void)
+{
+    uint32_t retry = 1000000;
+    uint64_t start;
+
+    StartRuntime();
+    WaitForInterface();
+    OnWorker(HoldCloseAnswer, NULL);
+    OnWorker(SetRetryMilliseconds, &retry);
+    start = HostMilliseconds();
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(HostMilliseconds() - start >= CLOSE_TIMEOUT_MILLISECONDS);
+    CHECK(g_entry->State == ADAPTER_ENTRY_CLOSING && g_close.Requests[0] == 1);
+    CheckReportOfOpenPorts(" 10/0");
+
+    // Without a clock no time is ever over. The worker does not wait then.
+    CHECK(!__IsDoneWithPorts(1, 2) && g_openPortsReport[0] == 0);
+    CHECK(__IsDoneWithPorts(2, 2));
+    CheckReportOfOpenPorts(" 10/0");
+    CHECK(__IsDoneWithPorts(0, 2));
+    CheckReportOfOpenPorts(" 10/0");
+
+    // The session is still there, and the worker of the next run goes on with it.
+    OK(__StartPacketStack());
+    OnWorker(AnswerHeldClose, NULL);
+    WAIT_UNTIL(PortState(DEVICE) == ADAPTER_ENTRY_CLOSED);
+    OK(FinishStop(NetworkRuntimeStop()));
+    CheckPortIsClosed();
+}
+
+static void
+QuarantineSilentPort(void* unused)
+{
+    struct AdapterEntry* entry = __FindEntry(SILENT_DEVICE, 0);
+
+    entry->Adapter->Info.port_count = 2;
+    t_isInRegistry = true;
+    NetAdapterQuarantine(entry->Adapter, OS_ETIMEOUT);
+    t_isInRegistry = false;
+    NetworkAdapterRegistryMarkPort(entry);
+    SetReady(MOCK_WAKE, true);
+}
+
+static void
+StoreSecondSilentPort(void* isAttached)
+{
+    struct AdapterEntry* entry = __FindEntry(SILENT_DEVICE, 1);
+
+    *(bool*)isAttached = entry != NULL && entry->State == ADAPTER_ENTRY_ATTACHED;
+    if (*(bool*)isAttached) {
+        // The request that waits for its answer gets no other attempt.
+        entry->Adapter->Config.RetryLimit = 1;
+        entry->Adapter->Control.Deadline = 0;
+    }
+}
+
+static void
+StoreSecondSilentPortState(void* stateOut)
+{
+    *(enum AdapterEntryState*)stateOut = __FindEntry(SILENT_DEVICE, 1)->State;
+}
+
+static void
+MarkSilentPort(void* unused)
+{
+    NetworkAdapterRegistryMarkPort(__FindEntry(SILENT_DEVICE, 0));
+    SetReady(MOCK_WAKE, true);
+}
+
+static enum AdapterEntryState
+SecondSilentPortState(void)
+{
+    enum AdapterEntryState state;
+
+    OnWorker(StoreSecondSilentPortState, &state);
+    return state;
+}
+
+// Port 0 of a device was quarantined before the stop. Its driver gets no request, but the
+// port is closed, or its next visit would add port 1 again after that one was closed.
+// Another port keeps the worker there for the visit.
+static void
+TestStopClosesAQuarantinedPort(void)
+{
+    uint32_t  retry = 1000000;
+    bool      isAttached = false;
+    unsigned  waits;
+    pthread_t stop;
+
+    StartRuntime();
+    WaitForInterface();
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_ATTACHED);
+    OnWorker(QuarantineSilentPort, NULL);
+    WAIT_UNTIL((OnWorker(StoreSecondSilentPort, &isAttached), isAttached));
+    OnWorker(HoldCloseAnswer, NULL);
+    OnWorker(SetRetryMilliseconds, &retry);
+
+    CHECK(pthread_create(&stop, NULL, StopRuntime, NULL) == 0);
+    WAIT_UNTIL(SecondSilentPortState() == ADAPTER_ENTRY_CLOSED);
+    waits = atomic_load(&g_waits);
+    OnWorker(MarkSilentPort, NULL);
+    WAIT_UNTIL(atomic_load(&g_waits) - waits >= 2);
+    CHECK(SecondSilentPortState() == ADAPTER_ENTRY_CLOSED);
+    OnWorker(AnswerHeldClose, NULL);
+    CHECK(pthread_join(stop, NULL) == 0);
+    OK(FinishStop(g_stopStatus));
+    CHECK(__FindEntry(SILENT_DEVICE, 1)->State == ADAPTER_ENTRY_CLOSED && CountMembers() == 2);
+    CHECK(__FindEntry(SILENT_DEVICE, 0)->State == ADAPTER_ENTRY_CLOSING);
+    CHECK(__FindEntry(SILENT_DEVICE, 0)->Adapter->State == NET_ADAPTER_QUARANTINED);
+    ForgetPort(SILENT_DEVICE);
+    CheckPortIsClosed();
+}
+
+// A driver that waits to attach gets no session any more.
+static void
+TestStopDropsAWaitingDriver(void)
+{
+    StartRuntime();
+    WaitForInterface();
+    pthread_mutex_lock(&g_mockLock);
+    g_failSetAdd = true;
+    pthread_mutex_unlock(&g_mockLock);
+    AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
+    WAIT_UNTIL(ReadEntry(SILENT_DEVICE).AttachAfter != 0);
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_WAITING_FOR_DRIVER);
+    OK(FinishStop(NetworkRuntimeStop()));
+    g_failSetAdd = false;
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+    CheckPortIsClosed();
+}
+
+static NetAdapterTxPacket_t g_keptPacket;
+
+static void
+KeepTransmitSlot(void* unused)
+{
+    OK(NetworkAdapterRegistryTxAcquire(DEVICE, PORT, g_entry->InstanceId, &g_keptPacket));
+}
+
+// The driver has closed the session, and a packet that somebody holds keeps its memory.
+// The driver needs nobody any more, so the worker leaves without a warning.
+static void
+TestStopLeavesAHeldPacket(void)
+{
+    StartRuntime();
+    WaitForInterface();
+    OnWorker(KeepTransmitSlot, NULL);
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_entry->State == ADAPTER_ENTRY_CLOSING && g_entry->Adapter->State == NET_ADAPTER_CLOSED);
+    CHECK(g_openPortsReport[0] == 0);
+    OK(NetworkAdapterRegistryTxCancel(DEVICE, PORT, g_entry->InstanceId, &g_keptPacket));
+    NetworkAdapterRegistryEndPass(__MonotonicNanoseconds());
+    CheckPortIsClosed();
+}
+
+static oserr_t
+FaultBridge(NetCore_t* core, void* context)
+{
+    NetBridgeFault(NetCoreGetBridge(core), "made by the test");
+    return OS_EOK;
+}
+
+static void
+HoldTransmits(void* unused)
+{
+    g_model.HoldTx = true;
+}
+
+static void
+CompleteHeldTransmit(void* unused)
+{
+    g_model.HoldTx = false;
+    Record(&g_model, &g_lastTxPacket, false, false);
+}
+
+// The bridge is faulted and still has a frame with the adapter. The stop gives up and logs
+// the fault. The worker stays with the hooks and the open port, and it still serves the
+// driver. The result of the frame then lets the next stop finish.
+static void
+TestStopOfAFaultedBridgeServesTheDriver(void)
+{
+    NetCommand_t fault = { .Type = NET_COMMAND_CALL, .Function = FaultBridge };
+    uint64_t     start;
+    uint32_t     batches;
+    unsigned     errors;
+
+    StartRuntime();
+    WaitForInterface();
+    OnWorker(HoldTransmits, NULL);
+    SetWorkerServesModel(true);
+    batches = ReadOnWorker(&g_txBatches);
+    SubmitFrame();
+    WAIT_UNTIL(ReadOnWorker(&g_txBatches) == batches + 1);
+    OK(RunCommand(&fault));
+
+    errors = atomic_load(&NetTestErrorLines);
+    start = HostMilliseconds();
+    CHECK(NetworkRuntimeStop() == OS_EBUSY && HostMilliseconds() - start < 5000);
+    CHECK(atomic_load(&NetTestErrorLines) == errors + 1);
+    CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING && g_hooks.Transmitted != NULL);
+    CHECK(PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED && ReadOnWorker(&g_close.Requests[0]) == 0);
+
+    // The driver reports a received frame. The bridge refuses it, and the driver gets the
+    // buffer back.
+    ReceiveFrame();
+    CHECK(ReadOnWorker(&g_model.RxCount) == 7);
+    SignalClient(g_entry->Endpoint);
+    WAIT_UNTIL(ReadOnWorker(&g_model.RxCount) == 8);
+    CHECK(atomic_load(&g_runtime.State) == NETWORK_RUNTIME_STOPPING);
+
+    OnWorker(CompleteHeldTransmit, NULL);
+    SignalClient(g_entry->Endpoint);
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_runtime.Core == NULL && g_hooks.State == NULL);
+    SetWorkerServesModel(false);
+    CheckPortIsClosed();
+}
+
+// A faulted bridge that holds nothing does not keep the stack.
+static void
+TestStopOfAFaultedIdleBridge(void)
+{
+    NetCommand_t fault = { .Type = NET_COMMAND_CALL, .Function = FaultBridge };
+
+    StartRuntime();
+    WaitForInterface();
+    OK(RunCommand(&fault));
+    OK(FinishStop(NetworkRuntimeStop()));
+    CHECK(g_runtime.Core == NULL);
+    CheckPortIsClosed();
+}
+
+static void
+TestStopClosesThePorts(void)
+{
+    TestStopClosesEveryPort();
+    TestStopWithoutPorts();
+    TestStopWaitsForAClosingPort();
+    TestStopLeavesAQuarantinedPort();
+    TestStopHasATimeLimit();
+    TestStopClosesAQuarantinedPort();
+    TestStopDropsAWaitingDriver();
+    TestStopLeavesAHeldPacket();
+    TestStopOfAFaultedBridgeServesTheDriver();
+    TestStopOfAFaultedIdleBridge();
 }
 
 /**
@@ -2178,6 +2753,7 @@ TestInterfaceQueries(void)
     TestQueryGivesUp();
     TestQueryAnsweredAtTheDeadline();
     OK(FinishStop(NetworkRuntimeStop()));
+    CheckPortIsClosed();
 }
 
 /**
@@ -2290,7 +2866,8 @@ TestDeviceEventWithFullQueue(void)
     CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE && PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
 }
 
-// A stack that has stopped refuses every event.
+// A stack that has stopped refuses every event. The port keeps the state in which the
+// stop left it.
 static void
 TestDeviceEventWithoutStack(void)
 {
@@ -2300,7 +2877,8 @@ TestDeviceEventWithoutStack(void)
     AnnounceDevice(SILENT_DEVICE, SILENT_DRIVER);
     AnnounceRemoval(DEVICE);
     CHECK(atomic_load(&NetTestErrorLines) == errors + 2);
-    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE && PortState(DEVICE) == ADAPTER_ENTRY_ATTACHED);
+    CHECK(PortState(SILENT_DEVICE) == ADAPTER_ENTRY_FREE);
+    CheckPortIsClosed();
 }
 
 static void
@@ -2359,7 +2937,6 @@ TestSuiteCallsRunOnTheWorker(void)
 
     memset(&received, 0, sizeof(received));
     CHECK(NetTestRegistryRxRelease(DEVICE, PORT, g_entry->InstanceId, &received) != OS_EOK);
-    CHECK(NetTestRegistrySetRunning(SILENT_DEVICE, PORT, true) == OS_ENOENT);
     CHECK(NetTestRegistryClose(SILENT_DEVICE, PORT) == OS_ENOENT);
 }
 
@@ -2388,11 +2965,12 @@ TestSuiteCallGivesUp(void)
 static void
 TestSuiteCalls(void)
 {
+    BringAdapterUp();
     OK(NetworkRuntimeStart(false));
     TestSuiteCallsRunOnTheWorker();
     TestSuiteCallGivesUp();
     OK(FinishStop(NetworkRuntimeStop()));
-    PUMP_UNTIL(!g_model.Events && g_model.RxCount == 8);
+    CheckPortIsClosed();
 }
 
 int
@@ -2423,13 +3001,14 @@ main(void)
     TestTransmitReachesTheDriver();
     TestStopReturnsAFrameThatJustArrived();
     TestQueryNeedsRunningRuntime();
-    TestFramesAfterStopAreDroppedByTheAdapter();
     TestStopWaitsForTransmitInFlight();
     TestStopKeepsTheCoreItCannotFree();
     TestInterfaceQueries();
     TestDeviceEvents();
     TestSuiteCalls();
     TestWorkerLoop();
+    TestResultAfterThePassIsDelivered();
+    TestStopClosesThePorts();
     TestRegistryRemovalReachesCore();
     CheckRuntimeIsStopped();
     printf("stack_adapter_test: ok\n");

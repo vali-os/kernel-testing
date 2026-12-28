@@ -23,8 +23,9 @@
  *   screen to place-<number>.ppm in the working directory.
  * - Shared memory comes from the heap. An attachment is a mapping of its own, which must be gone
  *   before the memory is.
- * - gracht. No client is connected, so an event to one is refused. A protocol may not be
- *   registered at all.
+ * - gracht and the handle service of the kernel (session_host.h). Only the real entry may register the
+ *   protocols, and only after the screen works. One client opens a session there, and gets the handle
+ *   of the server. An event to another client is refused.
  * - The display session, which screen_test.py checks.
  *
  * A third program has no scene. Its entry is in this file. It lets the engine end while a surface
@@ -40,6 +41,9 @@
 #include <ddk/service.h>
 #include <errno.h>
 #include <gracht/server.h>
+#include <os/convert/grants.h>
+#include <os/grants.h>
+#include <os/memory.h>
 #include <os/shm.h>
 #include <os/syslog.h>
 #include <os/usched/cond.h>
@@ -59,16 +63,28 @@
 #include "vioarr_objects.h"
 #include "vioarr_screen.h"
 #include "vioarr_server.h"
+#include "vioarr_state.h"
 #include "vioarr_surface.h"
 #include "screen/vioarr_display_vali.h"
+#include "../vioarr_request.h"
+#include "../vioarr_sessions.h"
+#include "wm_core_service_server.h"
+#include "token_host.h"
 
 #define ENTRY_JOB 11U
 #define DRAW_JOB  12U
+#define CLEANUP_JOB 13U
 
 #define LEAST_DRAW_STACK (8U * 1024U * 1024U)
 #define PLACE_US         10000000U
 #define PLACES           2
+#define MEMORY_ID        100
+#define POOL_ID          200
 #define NEVER            (-1)
+#define SERVER_HANDLE    4242U
+#define PROTOCOLS        8
+#define CLIENT           70001
+#define PRINCIPAL        1234U
 
 /** What ends a run early. */
 enum Fault {
@@ -98,8 +114,11 @@ struct TestCase {
 };
 
 struct Memory {
-    void*  Bytes;
-    int    Attachments;
+    void*               Bytes;
+    size_t              Size;
+    GrantTokenOptions_t Options; // of the token that the server used
+    int                 Attachments;
+    int                 IsReleased; // the program has given its own handle back
 };
 
 static const struct TestCase* g_case;
@@ -134,6 +153,11 @@ static int               g_entryWaits;
 // the memory of the surfaces without a wait.
 static int g_drawIsSlow;
 
+// The draw job waits for a request, and has seen this many notifications.
+static int          g_drawWaits;
+static unsigned int g_drawNotifies;
+static int          g_drawEnded;
+
 // A surface is destroyed while the show of a lost window goes on.
 static enum LostShow {
     LOST_SHOW_NONE,
@@ -141,6 +165,11 @@ static enum LostShow {
     LOST_SHOW_STARTED,
     LOST_SHOW_ENDS
 } g_lostShow;
+
+// The protocols that are registered now, and the jobs of the sessions that nobody joined.
+static int       g_protocols;
+static int       g_cleanupJobs;
+static pthread_t g_cleanupThread;
 
 // The entry of the server, which the runtime calls.
 void ServiceInitialize(struct ServiceStartupOptions* options);
@@ -162,6 +191,9 @@ Fail(const char* format, ...)
     _Exit(1);
 }
 #define CHECK(condition) do { if (!(condition)) { Fail("line %i: %s", __LINE__, #condition); } } while (0)
+
+#define HOST_LOCKS_HELD g_holdsEngineLock
+#include "session_host.h"
 
 static void
 Step(const char* name)
@@ -273,16 +305,38 @@ usched_cnd_timedwait(struct usched_cnd* condition, struct usched_mtx* mutex, con
     }
     g_holdsEngineLock = 0;
     SetEntryWaits(1);
+    if (g_isDrawJob) {
+        g_drawWaits = 1;
+        g_drawNotifies = notifies;
+        pthread_cond_broadcast(&g_changed);
+    }
     while (g_notifies == notifies) {
         pthread_cond_wait(&g_changed, &g_lock);
     }
     SetEntryWaits(0);
+    if (g_isDrawJob) {
+        g_drawWaits = 0;
+    }
 
     while (g_isDrawJob && g_drawIsSlow && !g_entryWaits && g_memory.Attachments != 0) {
         pthread_cond_wait(&g_changed, &g_lock);
     }
     g_holdsEngineLock = 1;
     return 0;
+}
+
+/**
+ * Makes the draw job slow from its next request on. A draw job that is still on its way to its wait
+ * would take that request without a wait, so it must have arrived there, or have ended. The caller
+ * holds the lock.
+ */
+static void
+SlowDrawJob(void)
+{
+    while (!g_drawEnded && (!g_drawWaits || g_notifies != g_drawNotifies)) {
+        pthread_cond_wait(&g_changed, &g_lock);
+    }
+    g_drawIsSlow = 1;
 }
 
 int
@@ -302,8 +356,13 @@ RunJob(void* argument)
 
     // the job of an entry never returns
     free(job);
-    g_isDrawJob = parameter != &g_runtimeServer;
+    g_isDrawJob = pthread_equal(pthread_self(), g_drawThread);
     entry(parameter, NULL);
+
+    pthread_mutex_lock(&g_lock);
+    g_drawEnded = g_isDrawJob;
+    pthread_cond_broadcast(&g_changed);
+    pthread_mutex_unlock(&g_lock);
     return NULL;
 }
 
@@ -321,6 +380,12 @@ StartThread(pthread_t* thread, usched_task_fn entry, void* argument)
 uuid_t
 usched_job_queue(usched_task_fn entry, void* argument)
 {
+    if (argument == NULL) {
+        CHECK(g_cleanupJobs == 0);
+        g_cleanupJobs++;
+        StartThread(&g_cleanupThread, entry, argument);
+        return CLEANUP_JOB;
+    }
     CHECK(argument == &g_runtimeServer);
     StartThread(&g_entryThread, entry, argument);
     return ENTRY_JOB;
@@ -345,6 +410,11 @@ int
 usched_job_join(uuid_t job, int* exitCode)
 {
     (void)exitCode;
+    if (job == CLEANUP_JOB) {
+        CHECK(pthread_join(g_cleanupThread, NULL) == 0);
+        g_cleanupJobs--;
+        return 0;
+    }
     CHECK(job == DRAW_JOB && !g_holdsEngineLock);
     pthread_mutex_lock(&g_lock);
     SetEntryWaits(1);
@@ -383,8 +453,10 @@ usched_job_sleep_us(uint64_t microseconds)
     }
     pthread_mutex_lock(&g_lock);
     g_sleeps++;
-    g_drawIsSlow = g_sleeps == PLACES;
     WritePicture(g_sleeps);
+    if (g_sleeps == PLACES) {
+        SlowDrawJob();
+    }
     pthread_mutex_unlock(&g_lock);
     return 0;
 }
@@ -410,37 +482,64 @@ SHMCreate(SHM_t* shm, OSHandle_t* handleOut)
 {
     SHMHandle_t* handle;
 
-    CHECK(shm->Size != 0 && shm->Flags == SHM_COMMIT && shm->Access == (SHM_ACCESS_READ | SHM_ACCESS_WRITE));
+    CHECK(shm->Size != 0 && shm->Flags == (SHM_COMMIT | SHM_CLEAN) && shm->Access == (SHM_ACCESS_READ | SHM_ACCESS_WRITE));
     if (g_case->Fault == FAULT_MEMORY) {
         return OS_EOOM;
     }
     CHECK(g_memory.Bytes == NULL);
     handle = calloc(1, sizeof(*handle));
-    g_memory.Bytes = malloc(shm->Size);
+    g_memory.Bytes = calloc(1, shm->Size);
+    g_memory.Size = shm->Size;
     CHECK(handle != NULL && g_memory.Bytes != NULL);
 
-    // the memory of a new buffer holds anything
-    memset(g_memory.Bytes, 0xA5, shm->Size);
-    handle->ID     = 100;
+    handle->ID     = MEMORY_ID;
     handle->Buffer = g_memory.Bytes;
     handle->Length = shm->Size;
     *handleOut = (OSHandle_t) { .ID = handle->ID, .Type = OSHANDLE_SHM, .Payload = handle };
     return OS_EOK;
 }
 
+size_t
+MemoryPageSize(void)
+{
+    return HOST_PAGE_SIZE;
+}
+
 oserr_t
-SHMAttach(uuid_t id, OSHandle_t* handleOut)
+OSGrantTokenCreate(uuid_t id, const GrantTokenOptions_t* options, GrantToken_t* tokenOut)
+{
+    if (options->ResourceType == GrantTokenResourceTypeProvider) {
+        return HostHandleTokenCreate(id, options, tokenOut);
+    }
+    CHECK(id == MEMORY_ID && g_memory.Bytes != NULL);
+    return HostTokenCreate(id, g_memory.Size, options, tokenOut);
+}
+
+oserr_t
+OSGrantTokenRevoke(uuid_t control)
+{
+    return HostHandleTokenRevoke(control);
+}
+
+oserr_t
+SHMAttachToken(const GrantToken_t* token, OSHandle_t* handleOut)
 {
     SHMHandle_t* handle;
+    uuid_t       memory;
+    oserr_t      status = HostTokenImport(token, &memory);
 
-    CHECK(id == 100 && g_memory.Bytes != NULL);
+    if (status != OS_EOK) {
+        return status;
+    }
+    CHECK(memory == MEMORY_ID && token->Options.Data.SHM.Offset == 0);
     if (g_case->Fault == FAULT_ATTACH) {
         return OS_EPERMISSIONS;
     }
     handle = calloc(1, sizeof(*handle));
     CHECK(handle != NULL);
-    handle->ID = id;
-    *handleOut = (OSHandle_t) { .ID = id, .Type = OSHANDLE_SHM, .Payload = handle };
+    handle->ID = POOL_ID;
+    *handleOut = (OSHandle_t) { .ID = POOL_ID, .Type = OSHANDLE_SHM, .Payload = handle };
+    g_memory.Options = token->Options;
     g_memory.Attachments++;
     return OS_EOK;
 }
@@ -449,8 +548,12 @@ oserr_t
 SHMMap(OSHandle_t* handle, size_t offset, size_t length, unsigned int flags)
 {
     SHMHandle_t* attachment = handle->Payload;
+    oserr_t      status = HostTokenCheckMap(&g_memory.Options, offset, length, flags);
 
-    CHECK(attachment->Buffer == NULL && offset == 0 && flags == SHM_ACCESS_READ);
+    CHECK(attachment->Buffer == NULL && offset == 0);
+    if (status != OS_EOK) {
+        return status;
+    }
     if (g_case->Fault == FAULT_MAP) {
         return OS_EOOM;
     }
@@ -475,18 +578,24 @@ oserr_t
 SHMRelease(OSHandle_t* handle)
 {
     CHECK(handle->Payload != NULL);
-    if (g_memory.Attachments != 0) {
+    if (handle->ID == POOL_ID) {
         Step("pool");
+        // a slow draw job goes on when the pool is gone, so this comes first
+        if (g_textures != 0) {
+            Fail("the draw job still has %i textures when their pool is freed", g_textures);
+        }
         pthread_mutex_lock(&g_lock);
         g_memory.Attachments--;
         pthread_cond_broadcast(&g_changed);
         pthread_mutex_unlock(&g_lock);
-        if (g_textures != 0) {
-            Fail("the draw job still has %i textures when their pool is freed", g_textures);
-        }
     }
     else {
         Step("memory");
+        g_memory.IsReleased = 1;
+    }
+
+    // a pool that is left keeps the memory
+    if (g_memory.IsReleased && g_memory.Attachments == 0) {
         free(g_memory.Bytes);
         g_memory.Bytes = NULL;
     }
@@ -495,22 +604,60 @@ SHMRelease(OSHandle_t* handle)
     return OS_EOK;
 }
 
-oserr_t
-OsErrToErrNo(oserr_t status)
+int
+OsErrToErrNoCode(oserr_t status)
 {
-    errno = EIO;
-    return status;
+    (void)status;
+    return EIO;
 }
 
 // ---------------------------------------------------------------------------------------------
-// gracht. Nobody is connected.
+// gracht. One client opens a session of the real entry, and nobody else is connected.
+
+oserr_t
+OSHandleRelease(struct OSHandle* handle)
+{
+    return HostRelease(handle);
+}
 
 int
 gracht_server_register_protocol(gracht_server_t* server, gracht_protocol_t* protocol)
 {
-    (void)server;
+#if defined(TEST_ENTRY) || defined(TEST_QUEUE)
     Fail("the protocol %u was registered", protocol->id);
-    return -1;
+#endif
+    CHECK((void*)server == &g_runtimeServer);
+    if (vioarr_engine_x_maximum() == 0) {
+        Fail("the protocol %s was registered before the screen works", protocol->name);
+    }
+    pthread_mutex_lock(&g_lock);
+    g_protocols++;
+    pthread_cond_broadcast(&g_changed);
+    pthread_mutex_unlock(&g_lock);
+    return 0;
+}
+
+void
+gracht_server_unregister_protocol(gracht_server_t* server, gracht_protocol_t* protocol)
+{
+    (void)protocol;
+    CHECK((void*)server == &g_runtimeServer);
+    pthread_mutex_lock(&g_lock);
+    g_protocols--;
+    pthread_mutex_unlock(&g_lock);
+}
+
+int
+gracht_server_register_client(const struct gracht_message* message)
+{
+    CHECK((void*)message->server == &g_runtimeServer && message->client == CLIENT);
+    return 0;
+}
+
+const struct gracht_security_context*
+gracht_server_get_security_context(const struct gracht_message* message)
+{
+    return message->security.source != GRACHT_SECURITY_NONE && message->security.principal != 0 ? &message->security : NULL;
 }
 
 int
@@ -530,9 +677,25 @@ gracht_server_send_event(gracht_server_t* server, gracht_conn_t client, gracht_b
 {
     (void)buffer;
     (void)flags;
-    CHECK((void*)server == &g_runtimeServer && client == -1);
+    CHECK((void*)server == &g_runtimeServer);
+    if (client == CLIENT) {
+        return 0;
+    }
+    CHECK(client == -1);
     errno = ENOENT;
     return -1;
+}
+
+int
+gracht_server_respond(struct gracht_message* message, gracht_buffer_t* buffer)
+{
+    // the status and the handle of the server follow the header of the message
+    uint32_t answer[2];
+
+    CHECK(message->client == CLIENT && buffer->index >= GRACHT_MESSAGE_HEADER_SIZE + sizeof(answer));
+    memcpy(&answer[0], &buffer->data[GRACHT_MESSAGE_HEADER_SIZE], sizeof(answer));
+    CHECK(answer[0] == OS_EOK && answer[1] == SERVER_HANDLE);
+    return 0;
 }
 
 int
@@ -706,8 +869,8 @@ __wrap_vioarr_screen_destroy(vioarr_screen_t* screen)
 }
 
 // ---------------------------------------------------------------------------------------------
-// The buffers. A surface has a reference to its buffer. The leak check does not see a surface that
-// is only reachable from the window list, so the references are counted.
+// The buffers. The entry has each buffer that it made, and a surface uses its buffer until the picture is
+// in the texture. Both are counted, as the leak check does not see what the window list still has.
 
 int __real_vioarr_buffer_create(uint32_t id, vioarr_memory_pool_t* pool, int index, int width, int height, int stride,
     enum wm_pixel_format format, unsigned int flags, vioarr_buffer_t** bufferOut);
@@ -722,22 +885,31 @@ __wrap_vioarr_buffer_create(uint32_t id, vioarr_memory_pool_t* pool, int index, 
     return status;
 }
 
-int __real_vioarr_buffer_acquire(vioarr_buffer_t* buffer);
+void __real_vioarr_buffer_begin_use(vioarr_buffer_t* buffer);
 
-int
-__wrap_vioarr_buffer_acquire(vioarr_buffer_t* buffer)
+void
+__wrap_vioarr_buffer_begin_use(vioarr_buffer_t* buffer)
 {
-    g_buffers += buffer != NULL;
-    return __real_vioarr_buffer_acquire(buffer);
+    g_buffers++;
+    __real_vioarr_buffer_begin_use(buffer);
 }
 
-int __real_vioarr_buffer_destroy(vioarr_buffer_t* buffer);
+void __real_vioarr_buffer_end_use(vioarr_buffer_t* buffer, int client);
 
-int
+void
+__wrap_vioarr_buffer_end_use(vioarr_buffer_t* buffer, int client)
+{
+    g_buffers--;
+    __real_vioarr_buffer_end_use(buffer, client);
+}
+
+void __real_vioarr_buffer_destroy(vioarr_buffer_t* buffer);
+
+void
 __wrap_vioarr_buffer_destroy(vioarr_buffer_t* buffer)
 {
     g_buffers -= buffer != NULL;
-    return __real_vioarr_buffer_destroy(buffer);
+    __real_vioarr_buffer_destroy(buffer);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -875,7 +1047,9 @@ DestroyDuringLostShow(vioarr_surface_t* surface)
     }
     pthread_mutex_unlock(&g_lock);
 
+    vioarr_state_lock();
     vioarr_surface_destroy(surface);
+    vioarr_state_unlock();
     pthread_mutex_lock(&g_lock);
     g_lostShow = LOST_SHOW_ENDS;
     pthread_cond_broadcast(&g_changed);
@@ -888,37 +1062,51 @@ static void
 DestroyBeforeStop(vioarr_surface_t* surface)
 {
     pthread_mutex_lock(&g_lock);
-    g_drawIsSlow = 1;
+    SlowDrawJob();
     pthread_mutex_unlock(&g_lock);
+    vioarr_state_lock();
     vioarr_surface_destroy(surface);
+    vioarr_state_unlock();
 }
 
 /** The entry that ends the server while a surface waits for the draw job. */
 static void
 QueueJob(void* argument, void* cancellationToken)
 {
-    SHM_t                 shm = {
-        .Flags = SHM_COMMIT, .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE, .Size = SURFACE_BYTES
+    SHM_t                  shm = {
+        .Flags = SHM_COMMIT | SHM_CLEAN, .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE, .Size = SURFACE_BYTES
     };
-    OSHandle_t            memory;
-    vioarr_memory_pool_t* pool;
-    vioarr_buffer_t*      buffer;
-    vioarr_surface_t*     surface;
+    GrantTokenOptions_t    options = {
+        .ResourceType = GrantTokenResourceTypeSHM, .TargetType = GrantTokenTargetTypeAny,
+        .TargetGlobalHandleID = UUID_INVALID, .Scope = GrantTokenScopeRead,
+        .Data.SHM.Length = SURFACE_BYTES, .Flags = GrantTokenFlagsSingleUse
+    };
+    OSHandle_t             memory;
+    GrantToken_t           token;
+    struct sys_grant_token wireToken;
+    vioarr_memory_pool_t*  pool;
+    vioarr_buffer_t*       buffer;
+    vioarr_surface_t*      surface;
 
     (void)cancellationToken;
     CHECK(vioarr_server_start(argument) == 0);
     CHECK(SHMCreate(&shm, &memory) == OS_EOK);
-    CHECK(vioarr_memory_create_pool(-1, 1, memory.ID, SURFACE_BYTES, &pool) == 0);
-    CHECK(vioarr_objects_create_client_object(-1, 1, pool, WM_OBJECT_TYPE_MEMORY_POOL) != 0);
+    CHECK(OSGrantTokenCreate(memory.ID, &options, &token) == OS_EOK);
+    CHECK(__ToSysGrantToken(&token, &wireToken) == OS_EOK);
+
+    vioarr_state_lock();
+    CHECK(vioarr_memory_create_pool(&wireToken, NULL, &pool) == 0);
     CHECK(vioarr_buffer_create(2, pool, 0, SURFACE_SIZE, SURFACE_SIZE, SURFACE_SIZE * 4, WM_PIXEL_FORMAT_X8R8G8B8, 0,
         &buffer) == 0);
-    CHECK(vioarr_surface_create(-1, 3, vioarr_objects_get_object(-1, 0x80000000U), 0, 0, SURFACE_SIZE, SURFACE_SIZE,
+    CHECK(vioarr_surface_create(-1, 3, vioarr_objects_find_server_object(0x80000000U,
+        WM_OBJECT_TYPE_SCREEN), 0, 0, SURFACE_SIZE, SURFACE_SIZE,
         &surface) == 0);
     vioarr_surface_set_buffer(surface, buffer);
     vioarr_surface_commit(surface);
     vioarr_manager_register_surface(surface);
+    vioarr_state_unlock();
     CHECK(vioarr_engine_sync() == 0);
-    CHECK(g_textures == 1 && g_buffers == 2);
+    CHECK(g_textures == 1 && g_buffers == 1);
 
     if (g_case->LostAfter != NEVER) {
         DestroyDuringLostShow(surface);
@@ -942,33 +1130,41 @@ ServiceInitialize(struct ServiceStartupOptions* options)
     CHECK(usched_job_queue(QueueJob, options->Server) != UUID_INVALID);
 }
 #elif !defined(TEST_ENTRY)
-/** The real server shows black until it has a client. Then its screen is lost. */
+/** The real server shows black until a client has a window. This one opens a session, and the screen is lost. */
 static void
 TakeBlackPicture(void)
 {
+    struct gracht_message message = {
+        .server = (gracht_server_t*)&g_runtimeServer, .client = CLIENT,
+        .security = { .source = GRACHT_SECURITY_KERNEL, .principal = PRINCIPAL }
+    };
+
     pthread_mutex_lock(&g_lock);
-    while (g_swaps == 0) {
+    while ((g_swaps == 0 || g_protocols != PROTOCOLS) && g_exitCode == NEVER) {
         pthread_cond_wait(&g_changed, &g_lock);
     }
-    WritePicture(1);
+    pthread_mutex_unlock(&g_lock);
+    if (g_exitCode == NEVER) {
+        wm_core_open_invocation(&message);
+        vioarr_state_lock();
+        CHECK(vioarr_session_find(CLIENT, PRINCIPAL) != NULL);
+        vioarr_state_unlock();
+    }
+
+    pthread_mutex_lock(&g_lock);
+    if (g_swaps != 0) {
+        WritePicture(1);
+    }
     g_sleeps = 1;
     pthread_mutex_unlock(&g_lock);
     vioarr_engine_request_redraw();
 }
 #endif
 
-const char* __lsan_default_suppressions(void);
-const char*
-__lsan_default_suppressions(void)
-{
-    // the window list keeps the element of a surface that left it
-    return "leak:vioarr_manager_register_surface\n";
-}
-
 int
 main(int argc, char** argv)
 {
-    struct ServiceStartupOptions options = { .Server = (gracht_server_t*)&g_runtimeServer };
+    struct ServiceStartupOptions options = { .Server = (gracht_server_t*)&g_runtimeServer, .ServerHandle = SERVER_HANDLE };
     const char*                  line;
 
     for (size_t i = 0; i < sizeof(g_cases) / sizeof(g_cases[0]); i++) {
@@ -984,7 +1180,7 @@ main(int argc, char** argv)
     }
 
     ServiceInitialize(&options);
-    options.Server = NULL;
+    options = (struct ServiceStartupOptions) { 0 };
 #if !defined(TEST_ENTRY) && !defined(TEST_QUEUE)
     if (g_case->Fault == FAULT_NONE) {
         TakeBlackPicture();
@@ -1022,6 +1218,10 @@ main(int argc, char** argv)
     if (g_drawJobs != 0) {
         Fail("nobody joined the draw job");
     }
+    if (g_protocols != 0 || g_cleanupJobs != 0 || vioarr_session_first() != NULL) {
+        Fail("clients can still come after the end");
+    }
+    CHECK(g_host.Queue != HOST_OBJECT_LIVE && g_host.Registration != HOST_OBJECT_LIVE);
     CHECK(vioarr_engine_frame_count() == (unsigned int)g_swaps);
     CHECK(g_memory.Bytes == NULL && g_memory.Attachments == 0 && g_objects == 0);
     printf("PASS %s\n", g_case->Name);

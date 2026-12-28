@@ -31,7 +31,13 @@ static unsigned int g_crashLines;
 static unsigned int g_watcherWarnings;
 static unsigned int g_lookupWarnings;
 static unsigned int g_eventWarnings;
+static unsigned int g_traceLines;
+static unsigned int g_traceEnds;
 static uintptr_t    g_stack[4];
+
+// The part of the crashed stack that the kernel hands over, and its length in values.
+static uintptr_t* g_crashStack = &g_stack[0];
+static size_t     g_crashStackCount = 4;
 
 static void
 __CountLogLines(
@@ -40,6 +46,12 @@ __CountLogLines(
 {
     if (strstr(line, "Crashed in module " CRASH_MODULE ", at offset 0x1234") != NULL) {
         g_crashLines++;
+    }
+    if (strstr(line, ": At offset ") != NULL) {
+        g_traceLines++;
+    }
+    if (strstr(line, "__DoStackTrace end of stack trace") != NULL) {
+        g_traceEnds++;
     }
     if (level == OSSYSLOGLEVEL_WARNING && strstr(line, "still runs") != NULL) {
         g_watcherWarnings++;
@@ -112,10 +124,9 @@ DebugMapThreadMemory(
     _Out_ void**    topOfStack,
     _Out_ void**    pointer)
 {
-    assert(thread == 88);
-    g_stack[1] = CRASH_ADDRESS + 0x10;
-    *pointer = &g_stack[0];
-    *topOfStack = &g_stack[4];
+    assert(thread == 88 && address == (uintptr_t)g_crashStack);
+    *pointer = g_crashStack;
+    *topOfStack = g_crashStack + g_crashStackCount;
     return OS_EOK;
 }
 
@@ -124,7 +135,7 @@ MemoryFree(
     _In_ void*  pointer,
     _In_ size_t length)
 {
-    assert(pointer == &g_stack[0] && length == sizeof(g_stack));
+    assert(pointer == g_crashStack && length == g_crashStackCount * sizeof(uintptr_t));
     return OS_EOK;
 }
 
@@ -213,7 +224,7 @@ __ReportCrash(
     Context_t context = { 0 };
 
     CONTEXT_IP(&context) = CRASH_ADDRESS;
-    CONTEXT_USERSP(&context) = (uintptr_t)&g_stack[0];
+    CONTEXT_USERSP(&context) = (uintptr_t)g_crashStack;
     g_crashResponse = OS_EUNKNOWN;
     sys_process_report_crash_invocation(NULL, 88, id, (const uint8_t*)&context, sizeof(context), SIGSEGV);
 }
@@ -268,6 +279,47 @@ __TestCrashAfterTerminate(void)
     assert(g_crashResponse == OS_ENOENT && g_crashLines == 1);
     assert(PmTerminateProcess(77, 9) == OS_ENOENT);
     assert(PmJoinProcess(77, 1, &exitCode) == OS_EOK && exitCode == 5);
+}
+
+// The kernel hands over a short stack when the stack pointer is near the top of the stack or
+// below a page that was never used. The trace must hold every return address in it. The
+// stack has exactly this size, so a read past its end stops the test.
+static void
+__TestShortStacks(void)
+{
+    static const size_t counts[] = { 1, 11, 12, 13 };
+    unsigned int        crashLines = g_crashLines;
+    unsigned int        lines;
+    unsigned int        ends;
+
+    __AddProcess(79);
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        g_crashStackCount = counts[i];
+        g_crashStack = calloc(counts[i], sizeof(uintptr_t));
+        assert(g_crashStack != NULL);
+
+        // Only the last value is a return address.
+        lines = g_traceLines;
+        ends = g_traceEnds;
+        g_crashStack[counts[i] - 1] = CRASH_ADDRESS + 0x10;
+        __ReportCrash(79);
+        assert(g_crashResponse == OS_EOK && g_traceLines == lines + 1 && g_traceEnds == ends + 1);
+
+        // Every value is one. The debugger prints 12 at most.
+        lines = g_traceLines;
+        for (size_t j = 0; j < counts[i]; j++) {
+            g_crashStack[j] = CRASH_ADDRESS + j;
+        }
+        __ReportCrash(79);
+        assert(g_crashResponse == OS_EOK && g_traceEnds == ends + 2);
+        assert(g_traceLines == lines + (counts[i] < 12 ? counts[i] : 12));
+        free(g_crashStack);
+    }
+    assert(g_crashLines == crashLines + 8);
+    g_crashStack = &g_stack[0];
+    g_crashStackCount = 4;
+    assert(PmTerminateProcess(79, 0) == OS_EOK);
+    __ThreadsGone();
 }
 
 // Every other lookup of a TERMINATING process.
@@ -513,8 +565,10 @@ int
 main(void)
 {
     PmInitialize();
+    g_stack[1] = CRASH_ADDRESS + 0x10;
     g_logHook = __CountLogLines;
     __TestCrashAfterTerminate();
+    __TestShortStacks();
     __TestLookups();
     __TestWatcher();
     // None of the processes above asked for the child_exited event.
@@ -526,7 +580,7 @@ main(void)
     hashtable_destroy(&g_threadmappings);
     hashtable_destroy(&g_processes);
     hashtable_destroy(&g_processHistory);
-    puts("processd exit: crash report after terminate, joins, signals, lookups, the exit watcher "
+    puts("processd exit: crash report after terminate, short stacks, joins, signals, lookups, the exit watcher "
          "and the exit event passed");
     return 0;
 }

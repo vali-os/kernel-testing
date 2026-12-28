@@ -14,6 +14,7 @@
 // x86_ioapic_mask_test.py builds this file, also with mutated copies of the
 // sources, named by the *_SOURCE macros.
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -242,9 +243,16 @@ GetApicInterruptMode(void)
     return InterruptMode_APIC;
 }
 
+// interrupt_gsiv_test.c covers the lines that a Zen CPU treats differently.
+int
+CpuIsAmdZen(void)
+{
+    return 0;
+}
+
 // Copies the controller, as the interrupt core does. Only the PIC has no context.
 oserr_t
-CreateInterruptController(
+InterruptControllerCreate(
     _In_     uuid_t                                id,
     _In_     int                                   interruptLineBase,
     _In_     int                                   numberOfInterrupts,
@@ -316,14 +324,25 @@ CpuCoreId(
     return 0;
 }
 
+// The last warning, and how many there were.
+static char         g_warning[200];
+static unsigned int g_warnings;
+
 void
 LogAppendMessage(
     _In_ enum OSSysLogLevel level,
     _In_ const char*        format,
     ...)
 {
-    (void)level;
-    (void)format;
+    va_list arguments;
+
+    if (level != OSSYSLOGLEVEL_WARNING) {
+        return;
+    }
+    va_start(arguments, format);
+    vsnprintf(g_warning, sizeof(g_warning), format, arguments);
+    va_end(arguments);
+    g_warnings++;
 }
 
 void
@@ -366,7 +385,7 @@ __Line(
     resource.Controller = g_testController;
     resource.TableIndex = INTERRUPT_PHYSICAL_BASE + line;
     resource.Line = line;
-    resource.Source = line;
+    resource.ControllerLine = line - g_testController->Line.InterruptLineBase;
     resource.Pin = pin;
     resource.AcpiConform = acpiConform;
     return resource;
@@ -400,7 +419,7 @@ __EnabledTrigger(
     return low & ENTRY_LEVEL_LOW;
 }
 
-// Reserves a line as ArchInterruptResolve does, which applies the MADT override
+// Takes a line as ArchInterruptTranslateLine does, which applies the MADT override
 // of the line, and enables it. Checks the pin that the override names.
 static uint32_t
 __OverriddenTrigger(
@@ -474,6 +493,21 @@ __TestTriggerRules(void)
     CHECK(__OverriddenTrigger(10, 0, 10) == ENTRY_LEVEL_HIGH);
     CHECK(__OverriddenTrigger(5, 0, 21) == ENTRY_EDGE_HIGH);
     CHECK(__OverriddenTrigger(0, 0, 2) == ENTRY_EDGE_HIGH);
+
+    // A legacy descriptor (IRQ or IRQNoFlags) of IRQ 4, which has no override, gives an
+    // edge, active high pin whatever it says, and the ELCR stays as it is. An
+    // Interrupt() descriptor of the same line is used as it is. The override of IRQ 10
+    // describes the line for a legacy descriptor too.
+    g_elcrLow = 0;
+    g_elcrHigh = 0;
+    for (size_t i = 0; i < sizeof(described) / sizeof(described[0]); i++) {
+        CHECK(__OverriddenTrigger(4, described[i].Conform | INTERRUPT_ACPICONFORM_ISA_IRQ, 4) == ENTRY_EDGE_HIGH);
+        CHECK(g_elcrLow == 0);
+    }
+    for (size_t i = 0; i < sizeof(described) / sizeof(described[0]); i++) {
+        CHECK(__OverriddenTrigger(4, described[i].Conform, 4) == described[i].Entry);
+        CHECK(__OverriddenTrigger(10, described[i].Conform | INTERRUPT_ACPICONFORM_ISA_IRQ, 10) == ENTRY_LEVEL_HIGH);
+    }
     free(g_interruptOverrides);
     g_interruptOverrides = NULL;
     g_interruptOverrideCount = 0;
@@ -517,11 +551,12 @@ __TestTriggerRules(void)
     g_elcrLow = 0;
     g_elcrInitialized = 0;
     CHECK(g_controllerLockDepth == 0);
-    puts("x86 trigger rules: described lines as firmware says, overrides, and the defaults of other lines passed");
+    puts("x86 trigger rules: described lines as firmware says, overrides, legacy descriptors, and the defaults of "
+         "other lines passed");
 }
 
-// The check accepts a level line that an I/O APIC pin has, and refuses
-// edges, lines without a pin and lines without a hardware line.
+// The check accepts a level line and refuses an edge line. A line without a pin
+// never gets here, as InterruptControllerResolve finds no controller for it.
 static void
 __TestCheck(void)
 {
@@ -541,8 +576,6 @@ __TestCheck(void)
     CHECK(__CheckOneShot(&resource) == OS_ENOTSUPPORTED);
     resource = __Line(11, 1, INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_TRIGGERMODE);
     CHECK(__CheckOneShot(&resource) == OS_EOK);
-    resource = __Line(30, INTERRUPT_NONE, 0);
-    CHECK(__CheckOneShot(&resource) == OS_ENOTSUPPORTED);
 
     // In PIC mode only an ISA line in level mode, which needs the ELCR. The PIC
     // has level mode with active low only.
@@ -621,6 +654,61 @@ __TestIoApicMask(void)
     puts("x86 one-shot mask: only the mask bit changes, read back, under the controller lock passed");
 }
 
+// An enable of a pin that still has an SMI entry of the firmware, masked or not. The
+// pin gets the whole entry of the driver, with one warning that shows the old one.
+// Any other unmasked entry with another vector stays a fatal error, also when its
+// delivery mode shares a bit with SMI.
+static void
+__TestSmiEntry(void)
+{
+    InterruptControllerResource_t resource = __Line(20, INTERRUPT_NONE, 0);
+    unsigned int                  warnings = g_warnings;
+    unsigned int                  fatals = g_fatals;
+    uint32_t                      low;
+    uint32_t                      high;
+
+    // A masked plain pin logs nothing.
+    g_ioApicRegisters[0x10 + 2 * 20] = APIC_MASKED;
+    g_ioApicRegisters[0x10 + 2 * 20 + 1] = 0;
+    CHECK(__SetEnabled(&resource, 1) == OS_EOK && g_warnings == warnings);
+    low = __EntryLow(20);
+    high = __EntryHigh(20);
+    CHECK(!(low & APIC_MASKED) && !ApicIsSmiEntry(low));
+
+    for (int masked = 0; masked <= 1; masked++) {
+        g_ioApicRegisters[0x10 + 2 * 20] = 0x231U | (masked ? APIC_MASKED : 0);
+        g_ioApicRegisters[0x10 + 2 * 20 + 1] = 0x03000000U;
+        CHECK(__SetEnabled(&resource, 1) == OS_EOK);
+        CHECK(__EntryLow(20) == low && __EntryHigh(20) == high);
+        CHECK(++warnings == g_warnings && g_fatals == fatals);
+        CHECK(!strcmp(g_warning, masked ?
+            "I/O APIC 2: pin 20 (line 20) had the SMI entry 0x0300000000010231 of the firmware, the entry of the driver replaces it" :
+            "I/O APIC 2: pin 20 (line 20) had the SMI entry 0x0300000000000231 of the firmware, the entry of the driver replaces it"));
+
+        // The next enable finds the entry of the driver.
+        CHECK(__SetEnabled(&resource, 1) == OS_EOK && g_warnings == warnings);
+    }
+
+    // A disable changes only the mask bit of an SMI entry too.
+    g_ioApicRegisters[0x10 + 2 * 20] = 0x231U;
+    CHECK(__SetEnabled(&resource, 0) == OS_EOK && __EntryLow(20) == (0x231U | APIC_MASKED));
+
+    // The other modes, unmasked and with another vector.
+    for (uint32_t mode = 0; mode < 8; mode++) {
+        if (mode == APIC_MODE_SMI) {
+            continue;
+        }
+        g_ioApicRegisters[0x10 + 2 * 20] = 0x31U | (mode << 8);
+        g_expectFatal = 1;
+        (void)__SetEnabled(&resource, 1);
+        g_expectFatal = 0;
+        CHECK(g_fatals == ++fatals && __EntryLow(20) == (0x31U | (mode << 8)) && g_warnings == warnings);
+    }
+    g_ioApicRegisters[0x10 + 2 * 20] = APIC_MASKED;
+    g_ioApicRegisters[0x10 + 2 * 20 + 1] = 0;
+    puts("x86 I/O APIC: an enable replaces an SMI entry with one warning, any other installed entry is fatal passed");
+}
+
 // The request bit of a pin, as QEMU's ioapic_set_irq keeps it. A level pin
 // follows its line, also while it is masked. An edge pin ignores a line that
 // falls, and a line that rises while the pin is masked.
@@ -685,7 +773,7 @@ __TestIoApicDisable(void)
     // keeps the entry as the disable left it.
     CHECK(__SetEnabled(&resource, 0) == OS_EOK);
     g_localApic[APIC_VERSION / 4] = 0x01;
-    ApicSendEoi(20, INTERRUPT_PHYSICAL_BASE + 20);
+    ApicSendEoi(20);
     g_localApic[APIC_VERSION / 4] = 0x14;
     CHECK(__EntryLow(20) == (low | APIC_MASKED));
 
@@ -710,6 +798,38 @@ __TestIoApicDisable(void)
          "reservation gets its own entry passed");
 }
 
+// The pin of a second I/O APIC is the line counted from its first GSI. GSI 44 is
+// pin 20 of an I/O APIC that starts at GSI 24. Its vector still comes from the GSI.
+// The model has one set of registers, which the second I/O APIC uses here.
+static void
+__TestSecondIoApic(void)
+{
+    X86IoApic_t                   ioApic = *ApicGetNextIoApic(NULL);
+    SystemInterruptController_t   controller = g_ioApic;
+    InterruptControllerResource_t resource;
+    uint32_t                      low;
+
+    ioApic.Id = 7;
+    ioApic.GsiBase = 24;
+    controller.Id = ioApic.Id;
+    controller.Line.InterruptLineBase = ioApic.GsiBase;
+    controller.Line.Context = &ioApic;
+    g_testController = &controller;
+    resource = __Line(44, INTERRUPT_NONE, 0);
+
+    g_ioApicRegisters[0x10 + 2 * 20] = APIC_MASKED;
+    CHECK(__SetEnabled(&resource, 1) == OS_EOK);
+    low = __EntryLow(20);
+    CHECK(!(low & APIC_MASKED) && (low & 0xFF) == INTERRUPT_PHYSICAL_BASE + 44);
+    __Mask(&resource);
+    CHECK(__EntryLow(20) == (low | APIC_MASKED));
+    __Unmask(&resource);
+    CHECK(__EntryLow(20) == low);
+    CHECK(__SetEnabled(&resource, 0) == OS_EOK && __EntryLow(20) == (low | APIC_MASKED));
+    g_testController = &g_ioApic;
+    puts("x86 second I/O APIC: a line is a pin counted from the first GSI passed");
+}
+
 // An old I/O APIC (version below 0x10) takes no EOI from the local APIC. The
 // EOI switches the entry to masked edge mode and back. A pin that a one-shot
 // line holds masked stays masked and level after it.
@@ -724,11 +844,11 @@ __TestOldIoApicEoi(void)
     low = __EntryLow(20);
     __Mask(&resource);
     g_localApic[APIC_VERSION / 4] = 0x01;
-    ApicSendEoi(20, INTERRUPT_PHYSICAL_BASE + 20);
+    ApicSendEoi(20);
     CHECK(__EntryLow(20) == (low | APIC_MASKED));
     __Unmask(&resource);
     g_pin20WriteCount = 0;
-    ApicSendEoi(20, INTERRUPT_PHYSICAL_BASE + 20);
+    ApicSendEoi(20);
     CHECK(__EntryLow(20) == low);
     // The entry went through masked edge mode, which clears the remote IRR.
     CHECK(g_pin20WriteCount == 2 && g_pin20Writes[1] == low);
@@ -848,7 +968,9 @@ main(void)
     __TestTriggerRules();
     __TestCheck();
     __TestIoApicMask();
+    __TestSmiEntry();
     __TestIoApicDisable();
+    __TestSecondIoApic();
     __TestOldIoApicEoi();
     __TestPicMask();
     __TestIsaTrigger();

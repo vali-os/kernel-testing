@@ -10,11 +10,8 @@ includes=()
 for include in kernel/include \
                kernel/interrupts/resources/include \
                kernel/interrupts/controller/include \
-               kernel/interrupts/chain/include \
+               kernel/interrupts/bus_handler/include \
                kernel/interrupts/core/include \
-               kernel/arch/x86/interrupts/lock/include \
-               kernel/arch/x86/interrupts/apic/include \
-               kernel/arch/x86/interrupts/pic/include \
                boot/include librt/libc/include librt/libos/include \
                librt/libddk/include librt/libds/include librt/libgracht/include \
                librt/libfdt/include librt/libacpi/source/include; do
@@ -36,7 +33,7 @@ for arch in i386 amd64 aarch64; do
         done < <(python3 "$root/testing/arm64_modules.py" sources \
             interrupts:interrupts.c interrupts:interrupt-gsiv.c \
             gic:gicv2.c gic:gicv3.c gic:gicv3-redistributor.c \
-            interrupts:line-table.c timer:timer.c \
+            interrupts:gic-table.c timer:timer.c \
             board-rpi:board.c board-rpi-interrupts:interrupts.c \
             board-rpi-interrupts:mip.c board-rpi-interrupts:mip-firmware.c \
             board-rpi-interrupts:bcm2711-msi.c board-rpi-interrupts:bcm2711-msi-firmware.c \
@@ -45,26 +42,30 @@ for arch in i386 amd64 aarch64; do
         sources+=(kernel/firmware/devicetree/tree.c kernel/firmware/devicetree/resources.c)
     else
         flags+=(-D__OSCONFIG_ACPI_SUPPORT -D__OSCONFIG_HAS_LEGACY_PCI)
-        sources=(kernel/arch/x86/interrupts/api.c kernel/arch/x86/interrupts/entry.c
-                 kernel/arch/x86/interrupts/gsiv.c kernel/arch/x86/interrupts/init.c
-                 kernel/arch/x86/interrupts/irqstate.c kernel/arch/x86/interrupts/lines.c
-                 kernel/arch/x86/interrupts/lock/lock.c
-                 kernel/arch/x86/interrupts/apic/apicinit.c kernel/arch/x86/interrupts/apic/apicio.c
-                 kernel/arch/x86/interrupts/apic/apichelpers.c kernel/arch/x86/interrupts/apic/apicmsi.c
-                 kernel/arch/x86/interrupts/apic/ioapic.c
-                 kernel/arch/x86/interrupts/pic/pic.c
-                 kernel/arch/x86/components/smp.c kernel/arch/x86/interrupts/apic/apicipi.c
-                 kernel/arch/x86/components/pit.c kernel/arch/x86/components/rtc.c
-                 kernel/arch/x86/components/timers.c kernel/arch/x86/components/tsc.c
-                 kernel/arch/x86/interrupts/apic/apictimer.c
-                 kernel/firmware/acpi/hpet/comparators.c)
+        while IFS= read -r flag; do
+            [[ -n "$flag" ]] && includes+=("$flag")
+        done < <(python3 "$root/testing/x86_modules.py" include-flags)
+        sources=()
+        while IFS= read -r src; do
+            [[ -n "$src" ]] && sources+=("$src")
+        done < <(python3 "$root/testing/x86_modules.py" sources \
+            interrupts:api.c interrupts:entry.c interrupts:gsiv.c interrupts:init.c \
+            interrupts:irqstate.c interrupts:lines.c \
+            interrupt-lock:lock.c \
+            apic:apicinit.c apic:apicio.c apic:apichelpers.c apic:apicmsi.c apic:ioapic.c \
+            pic:pic.c \
+            smp:smp.c apic:apicipi.c \
+            timer:pit.c timer:rtc.c timer:timers.c timer:tsc.c \
+            apic:apictimer.c)
+        sources+=(kernel/firmware/acpi/hpet/comparators.c)
     fi
     for source in kernel/interrupts/resources/resources.c \
                   kernel/interrupts/controller/line.c \
                   kernel/interrupts/controller/message.c \
                   kernel/interrupts/controller/routing.c \
-                  kernel/interrupts/chain/chain.c \
+                  kernel/interrupts/bus_handler/bus_handler.c \
                   kernel/interrupts/core/table.c kernel/interrupts/core/oneshot.c \
+                  kernel/interrupts/core/select.c \
                   kernel/interrupts/core/lifecycle.c kernel/interrupts/core/dispatch.c \
                   kernel/interrupts/core/fast_table.c \
                   kernel/interrupts/group/group.c kernel/interrupts/group/bus.c \

@@ -30,8 +30,8 @@ SystemCpuCore_t* CpuCoreCurrent(void) { return &g_cores[g_coreId]; }
 SystemCpuCore_t* CpuCoreNext(SystemCpuCore_t* core) { return core->Link; }
 SystemCpuState_t CpuCoreState(SystemCpuCore_t* core) { return core->State; }
 uuid_t CpuCoreId(SystemCpuCore_t* core) { return core->Id; }
-irqstate_t InterruptDisable(void) { irqstate_t old = g_irq; g_irq = 0; return old; }
-irqstate_t InterruptRestoreState(irqstate_t state) { irqstate_t old = g_irq; g_irq = state; return old; }
+irqstate_t ArchIrqStateDisable(void) { irqstate_t old = g_irq; g_irq = 0; return old; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { irqstate_t old = g_irq; g_irq = state; return old; }
 uuid_t InterruptRegister(InterruptDescriptor_t* desc, unsigned int flags) { g_handler = desc->ResourceTable.Handler; return 42; }
 oserr_t ArchProcessorSendInterrupt(uuid_t target, uuid_t interrupt) {
     CHECK(interrupt == 42 && target != g_coreId);

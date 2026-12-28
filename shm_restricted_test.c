@@ -373,6 +373,18 @@ ArchMmuSyncCode(
     abort();
 }
 
+// The physical address of a page is its host address in the tests with clean pages.
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t frame,
+    _In_ unsigned int flags)
+{
+    (void)flags;
+    assert(g_testCleanPages && frame % PAGE_SIZE == 0);
+    memset((void*)frame, 0, PAGE_SIZE);
+    return OS_EOK;
+}
+
 oserr_t
 ArchMmuSetVirtualPages(
     _In_ MemorySpace_t* space,

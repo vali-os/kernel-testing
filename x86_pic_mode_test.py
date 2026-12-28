@@ -8,10 +8,12 @@ PIC's ports and of the local APIC. The rules it checks:
 - The vector of a PIC line is its interrupt table index.
 - The cascade line stays open and is no device line.
 - A PIC line gets the EOI of the PIC and none of the local APIC. Every other vector
-  gets the EOI of the local APIC only. The vector decides, never the source.
+  gets the EOI of the local APIC only. The vector alone decides.
 - The PIC refuses a trigger it does not have, and the ELCR bit of a line follows its
   trigger both ways.
 - MADT interrupt source overrides are applied in APIC mode only.
+- A legacy ACPI descriptor (IRQ or IRQNoFlags) loses its trigger and polarity in APIC
+  mode only.
 
 A mutation counts as rejected only when it fails in the test of its own rule. Set CC
 to the compiler (clang by default)."""
@@ -21,6 +23,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+import x86_modules
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     'API_SOURCE': 'kernel/arch/x86/interrupts/api.c',
@@ -29,14 +33,15 @@ SOURCES = {
     'PIC_SOURCE': 'kernel/arch/x86/interrupts/pic/pic.c',
 }
 # The header with the table index helpers. A mutated copy is found before the original.
-LINE_HEADER = 'kernel/include/arch/x86/interrupts.h'
+LINE_HEADER = x86_modules.source('interrupt-lock', 'interrupt_lines.h')
 
 PIC_EOI = '        if (line != INTERRUPT_NONE && line < PIC_LINE_COUNT) {\n            PicSendEoi(line);\n'
 SECOND_EOI = '    if (Irq >= 8) {\n        WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);\n    }\n'
 FIRST_EOI = '    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);\n}'
 LEVEL_CHECK = '        (triggerFlags == (APIC_LEVEL_TRIGGER | APIC_ACTIVE_LOW) && PicIsElcrPresent())) {'
-ELCR_WRITE = '    PicConfigureLine(resource->Source, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : 0);'
+ELCR_WRITE = '    PicConfigureLine(resource->Line, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : 0);'
 OVERRIDE_MODE = '    if (GetApicInterruptMode() == InterruptMode_PIC) {\n        return NULL;'
+LEGACY_MODE = '    if (GetApicInterruptMode() == InterruptMode_PIC) {\n        return acpiConform;'
 
 # Each mutation breaks one rule and must fail in the named test:
 # (source macro or header, text, replacement, test, reason).
@@ -53,33 +58,30 @@ MUTATIONS = [
     (LINE_HEADER, 'tableIndex >= INTERRUPT_PHYSICAL_END', 'tableIndex > INTERRUPT_PHYSICAL_END',
      'table index', 'the first index after the lines is a line'),
     (LINE_HEADER, 'tableIndex < INTERRUPT_PHYSICAL_BASE || ', '', 'table index', 'an index before the lines is a line'),
-    ('API_SOURCE', PIC_EOI, '        if (source != INTERRUPT_NONE) {\n            PicSendEoi(source);\n',
-     'PIC mode software EOI', 'the PIC EOI is taken from the source'),
-    ('API_SOURCE', PIC_EOI, PIC_EOI.replace('line != INTERRUPT_NONE', 'source != INTERRUPT_NONE && line != INTERRUPT_NONE'),
-     'PIC line EOI without a handler', 'a line without a handler gets no PIC EOI'),
-    ('API_SOURCE', PIC_EOI, PIC_EOI + '            ApicSendEoi(APIC_NO_GSI, tableIndex);\n',
+    ('API_SOURCE', PIC_EOI, PIC_EOI.replace('PicSendEoi(line)', 'PicSendEoi((int)tableIndex)'),
+     'PIC line EOI', 'the PIC gets the table index in place of the line'),
+    ('API_SOURCE', PIC_EOI, PIC_EOI + '            ApicSendEoi(APIC_NO_GSI);\n',
      'PIC line EOI', 'a PIC line also gets the EOI of the local APIC'),
     ('API_SOURCE', PIC_EOI, PIC_EOI.replace(' && line < PIC_LINE_COUNT', ''),
      'PIC mode software EOI', 'a line after the last one of the PIC gets a PIC EOI'),
-    ('API_SOURCE', '            ApicSendEoi(APIC_NO_GSI, tableIndex);\n', '',
+    ('API_SOURCE', '            ApicSendEoi(APIC_NO_GSI);\n', '',
      'PIC mode software EOI', 'a software interrupt gets no EOI in PIC mode'),
-    ('API_SOURCE', '    ApicSendEoi(line != INTERRUPT_NONE ? line : APIC_NO_GSI, tableIndex);',
-     '    ApicSendEoi(source != 20 ? source : line, tableIndex);', 'APIC mode line EOI',
-     'a line without a handler has no GSI in APIC mode'),
-    ('API_SOURCE', '    ApicSendEoi(line != INTERRUPT_NONE ? line : APIC_NO_GSI, tableIndex);',
-     '    ApicSendEoi(line != INTERRUPT_NONE ? line : source, tableIndex);', 'APIC mode software EOI',
-     'the source of a software interrupt is passed on as a GSI'),
+    ('API_SOURCE', '    ApicSendEoi(line != INTERRUPT_NONE ? line : APIC_NO_GSI);',
+     '    ApicSendEoi(APIC_NO_GSI);', 'APIC mode line EOI', 'a line has no GSI in APIC mode'),
+    ('API_SOURCE', '    ApicSendEoi(line != INTERRUPT_NONE ? line : APIC_NO_GSI);',
+     '    ApicSendEoi(line != INTERRUPT_NONE ? line : (int)tableIndex);', 'APIC mode software EOI',
+     'the vector of a software interrupt is passed on as a GSI'),
     ('PIC_SOURCE', FIRST_EOI, '    if (Irq < 8) {\n' + FIRST_EOI[:-1] + '    }\n}', 'PIC line EOI',
      'a line of the second PIC gets no EOI at the first'),
     ('PIC_SOURCE', SECOND_EOI, '', 'PIC line EOI', 'a line of the second PIC gets no EOI there'),
     ('PIC_SOURCE', SECOND_EOI + FIRST_EOI, FIRST_EOI[:-1] + SECOND_EOI + '}', 'PIC line EOI',
      'the first PIC gets its EOI before the second'),
-    ('LINES_SOURCE', ELCR_WRITE, '    PicConfigureLine(resource->Source, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : -1);',
+    ('LINES_SOURCE', ELCR_WRITE, '    PicConfigureLine(resource->Line, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : -1);',
      'edge line', 'the ELCR bit is not cleared for an edge line'),
-    ('LINES_SOURCE', ELCR_WRITE, '    PicConfigureLine(resource->Source, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? -1 : 0);',
+    ('LINES_SOURCE', ELCR_WRITE, '    PicConfigureLine(resource->Line, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? -1 : 0);',
      'level line', 'the ELCR bit is not set for a level line'),
     ('LINES_SOURCE', ELCR_WRITE,
-     '    PicConfigureLine(resource->Source, 1, (resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? 1 : 0);',
+     '    PicConfigureLine(resource->Line, 1, (resource->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? 1 : 0);',
      'line without a description', 'a line without a description loses its ELCR bit'),
     ('LINES_SOURCE', LEVEL_CHECK, '        ((triggerFlags & APIC_LEVEL_TRIGGER) && PicIsElcrPresent())) {',
      'refused trigger', 'level, active high is accepted'),
@@ -87,14 +89,18 @@ MUTATIONS = [
      'refused trigger', 'edge, active low is accepted'),
     ('LINES_SOURCE', LEVEL_CHECK, '        triggerFlags == (APIC_LEVEL_TRIGGER | APIC_ACTIVE_LOW)) {',
      'level line without an ELCR', 'a level line is accepted without an ELCR'),
-    ('LINES_SOURCE', '    if (resource->Source == PIC_LINE_CASCADE) {', '    if (0) {', 'cascade line', 'line 2 is accepted'),
-    ('LINES_SOURCE', '        if (resource->Source != PIC_LINE_CASCADE) {', '        if (1) {', 'cascade line',
+    ('LINES_SOURCE', '    if (resource->Line == PIC_LINE_CASCADE) {', '    if (0) {', 'cascade line', 'line 2 is accepted'),
+    ('LINES_SOURCE', '        if (resource->Line != PIC_LINE_CASCADE) {', '        if (1) {', 'cascade line',
      'a disable masks the cascade line'),
     ('LINES_SOURCE', '    if (!(triggerFlags & APIC_LEVEL_TRIGGER)) {\n        return OS_ENOTSUPPORTED;', '    if (0) {\n        return OS_ENOTSUPPORTED;',
      'edge line', 'an edge line is accepted as a one-shot line'),
     ('GSIV_SOURCE', OVERRIDE_MODE, '    if (0) {\n        return NULL;', 'overrides', 'an override is applied in PIC mode'),
     ('GSIV_SOURCE', OVERRIDE_MODE, '    if (1) {\n        return NULL;', 'overrides in APIC mode',
      'no override is applied in APIC mode'),
+    ('GSIV_SOURCE', LEGACY_MODE, '    if (0) {\n        return acpiConform;', 'legacy descriptor',
+     'a legacy descriptor loses its trigger in PIC mode'),
+    ('GSIV_SOURCE', LEGACY_MODE, '    if (1) {\n        return acpiConform;', 'legacy descriptor in APIC mode',
+     'a legacy descriptor keeps its trigger in APIC mode'),
 ]
 
 
@@ -106,10 +112,8 @@ def flags(include):
               '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     if include is not None:
         result += ['-I', str(include)]
+    result += x86_modules.include_flags('cpu', 'interrupts', 'interrupt-lock', 'apic', 'pic')
     for path in ('kernel/include',
-                 'kernel/arch/x86/interrupts/lock/include',
-                 'kernel/arch/x86/interrupts/apic/include',
-                 'kernel/arch/x86/interrupts/pic/include',
                  'kernel/interrupts/controller/include',
                  'boot/include', 'librt/libc/include', 'librt/libos/include',
                  'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include'):
@@ -131,7 +135,7 @@ def run_mutant(output, originals, name, text):
     """Runs the test with a mutated copy of one source or of the header."""
     if name == LINE_HEADER:
         include = output / 'mutant-include'
-        mutant = include / 'arch/x86/interrupts.h'
+        mutant = include / 'x86/interrupt_lines.h'
         mutant.parent.mkdir(parents=True, exist_ok=True)
         mutant.write_text(text)
         return build_and_run(output, originals, include)

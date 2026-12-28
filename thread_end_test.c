@@ -294,7 +294,7 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { }
 void ArchThreadYield(void) { __Switch(KERNEL_IP, 0); }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_interruptsOn;
 
@@ -303,7 +303,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     g_interruptsOn = (int)state;
@@ -689,6 +689,13 @@ __WaitForWaker(void)
 }
 
 static void
+__WaitForSignal(void)
+{
+    CHECK(__Wait(&g_waiterWord, 0) == OS_EINTERRUPTED);
+    atomic_store(&g_objects[FIRST].Thread.Signaling.Pending, 0);
+}
+
+static void
 __RequestExitOfFirst(void)
 {
     // FIRST is in the run queue, in the middle of its two steps.
@@ -857,6 +864,21 @@ __TestBrokenWait(void)
     __Queue(FIRST, __WaitForWaker);
     __RunAll();
     CHECK(g_objects[FIRST].State == ModelState_BLOCKED && g_objects[FIRST].Expedites == 0);
+
+    // The count of signals is below zero while a sender has not raised it for a signal
+    // that the thread has taken already. That breaks no wait either.
+    __Reset();
+    atomic_store(&g_objects[FIRST].Thread.Signaling.Pending, -1);
+    __Queue(FIRST, __WaitForWaker);
+    __RunAll();
+    CHECK(g_objects[FIRST].State == ModelState_BLOCKED && g_objects[FIRST].Expedites == 0);
+
+    // A signal that is queued does.
+    __Reset();
+    atomic_store(&g_objects[FIRST].Thread.Signaling.Pending, 1);
+    __Queue(FIRST, __WaitForSignal);
+    __RunAll();
+    CHECK(g_objects[FIRST].ReachedEnd && g_objects[FIRST].Expedites != 0);
 }
 
 // ---- ThreadExit -------------------------------------------------------------

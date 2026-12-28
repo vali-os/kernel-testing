@@ -4,11 +4,12 @@ The server (core in the Vioarr checkout) is built with the engine, the screen an
 Vali, once with the test entry testing/target/vioarr/main_vali.c, which shows a scene, and once with the
 real entry core/vioarr_vali.c. A third program ends the engine while a surface waits for the draw job.
 The driver is the host's own EGL and OpenGL ES. server_picture_test.c
-stands in for the window, usched, shared memory, gracht and the display session.
+stands in for the window, usched, shared memory, gracht, the handle service of the kernel and the
+display session.
 
 A run writes the picture at each place of the scene. scene_picture.py knows how it must look. The test
-also checks the order of the end, that no GL object and no memory is left, and that no protocol is
-registered.
+also checks the order of the end, that no GL object and no memory is left, and that only the
+real entry registers the protocols. One client opens a session there.
 
 The host needs Mesa's EGL, the Khronos GL headers and the libraries EGL and GLESv2. The driver is the
 one that EGL picks. LIBGL_ALWAYS_SOFTWARE=1 selects Mesa's software driver.
@@ -25,12 +26,13 @@ import subprocess
 import sys
 import tempfile
 
+import contract
 import scene_picture
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST = Path(__file__).resolve().parent / "server_picture_test.c"
 HOST = Path(__file__).resolve().parent / "engine_host.h"
-GENERATOR = ROOT / "librt/libgracht/generator/parser.py"
+SENDER = Path(__file__).resolve().parent / "vali_sender.h"
 
 # A run takes a second or two. This only ends one that hangs.
 HANG_SECONDS = 60
@@ -44,11 +46,14 @@ CANVAS = "core/engine/vioarr_canvas.c"
 RENDERER = "core/engine/vioarr_renderer.c"
 SURFACE = "core/engine/vioarr_surface.c"
 MEMORY = "core/engine/memory/vioarr_ram_vali.c"
+HANDLES = "core/vioarr_session_handles.c"
 
 LIBRARY = (SERVER, ENGINE, SCREEN, CANVAS, RENDERER, SURFACE, MEMORY, "core/vioarr_core.c",
            "core/vioarr_keyboard.c", "core/vioarr_memory.c", "core/vioarr_pointer.c", "core/vioarr_screen.c",
            "core/vioarr_surface.c", "core/engine/vioarr_buffer.c", "core/engine/vioarr_input.c",
            "core/engine/vioarr_manager.c", "core/engine/vioarr_objects.c", "core/engine/vioarr_region.c",
+           "core/engine/vioarr_frame.c", "core/engine/vioarr_uploads.c", "core/engine/vioarr_state.c", "core/vioarr_request.c",
+           "core/vioarr_session_vali.c", HANDLES, "core/engine/memory/vioarr_memory_quota.c",
            "libs/common/src/list.c")
 
 # The programs: the entry, and the define that gives the test its cases. The entry of the last one is in
@@ -61,7 +66,7 @@ FLAGS = ["-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-
 
 WRAPPED = ("eglGetDisplay", "eglInitialize", "eglGetError", "eglChooseConfig", "eglCreateWindowSurface",
            "eglSwapBuffers", "eglTerminate", "vioarr_screen_destroy", "vioarr_buffer_create",
-           "vioarr_buffer_acquire", "vioarr_buffer_destroy", "glGenTextures", "glGenBuffers",
+           "vioarr_buffer_begin_use", "vioarr_buffer_end_use", "vioarr_buffer_destroy", "glGenTextures", "glGenBuffers",
            "glGenVertexArrays", "glDeleteTextures", "glDeleteBuffers", "glDeleteVertexArrays", "glCreateShader",
            "glCreateProgram", "glDeleteShader", "glDeleteProgram")
 
@@ -75,16 +80,14 @@ MUTATIONS = (
     ("engine stopped before the scene is freed", ENTRY, "        __DestroyScene(&scene);\n    }\n",
      "        (void)vioarr_server_stop();\n        __DestroyScene(&scene);\n    }\n", "scene", STEPS),
     ("surfaces kept", ENTRY, "    vioarr_surface_destroy(scene->Window);\n    vioarr_surface_destroy("
-     "scene->Background);\n", "", "scene", r"the draw job still has 2 textures"),
+     "scene->Background);\n", "", "scene", STEPS + "|the draw job still has 2 textures"),
     ("no wait for the draw job", ENTRY, "    if (vioarr_engine_sync() != 0) {\n        // Surfaces",
-     "    if (0) {\n        // Surfaces", "scene", r"the draw job still has 2 textures"),
-    ("pool kept", ENTRY, "    vioarr_memory_destroy_pool(scene->Pool);\n", "", "scene", STEPS),
-    ("pool not registered", ENTRY, "    if (vioarr_objects_create_client_object(__CLIENT, __POOL_ID, scene->Pool, "
-     "WM_OBJECT_TYPE_MEMORY_POOL) == 0) {", "    if (0) {", "scene", r"the server logged 1 errors"),
+     "    if (0) {\n        // Surfaces", "scene", STEPS + "|the draw job still has 2 textures"),
+    ("pool kept", ENTRY, "        vioarr_memory_destroy_pool(scene->Pool);\n", "", "scene", STEPS),
     ("memory kept", ENTRY, "        status = SHMRelease(&scene->Memory);\n", "        status = OS_EOK;\n", "scene",
      STEPS),
     ("buffer kept", ENTRY, "    vioarr_buffer_destroy(scene->WindowBuffer);\n", "", "scene",
-     r"1 references to buffers are left"),
+     STEPS),
     ("server not stopped", ENTRY, "    result = vioarr_server_stop();\n", "    result = VIOARR_ENGINE_STOPPED;\n",
      "scene", STEPS),
     ("last line before the end", ENTRY, "    result = vioarr_server_stop();\n",
@@ -97,7 +100,8 @@ MUTATIONS = (
      "    vioarr_display_close(screen->session);\n    screen->session = NULL;\n"
      "    vioarr_renderer_destroy(screen->renderer);\n\n", "scene", STEPS),
     ("textures of a freed surface kept", SURFACE,
-     "        if (canvas) {\n            vioarr_texture_destroy(canvas, backbuffer->texture);\n        }\n", "",
+     "    if (canvas && surface->picture.texture) {\n        vioarr_texture_destroy(canvas, surface->picture.texture);\n"
+     "    }\n", "",
      "scene", r"the draw job still has 2 textures"),
     ("canvas keeps its textures", CANVAS, "    while (canvas->textures) {", "    while (0) {", "lost-at-place-1",
      r"GL objects are left"),
@@ -106,14 +110,15 @@ MUTATIONS = (
      r"AddressSanitizer|heap-use-after-free"),
     ("waiting surfaces kept at the stop", RENDERER,
      "    __free_queued_surfaces(renderer);\n    vioarr_canvas_destroy(renderer->canvas);\n",
-     "    vioarr_canvas_destroy(renderer->canvas);\n", "queued-at-the-stop", r"1 references to buffers are left"),
+     "    vioarr_canvas_destroy(renderer->canvas);\n", "queued-at-the-stop", STEPS + "|LeakSanitizer"),
     ("waiting surfaces kept after a lost screen", RENDERER,
      "    __free_queued_surfaces(renderer);\n    vioarr_canvas_destroy(renderer->canvas);\n",
-     "    vioarr_canvas_destroy(renderer->canvas);\n", "queued-at-the-loss", r"1 references to buffers are left"),
-    ("surface not freed without the engine", SURFACE, "        vioarr_surface_free(NULL, surface);\n",
-     "        (void)surface;\n", "lost-at-place-1", r"references to buffers are left"),
-    ("texture freed after the canvas", SURFACE, "        if (canvas) {\n            vioarr_texture_destroy",
-     "        if (1) {\n            vioarr_texture_destroy", "lost-at-place-1",
+     "    vioarr_canvas_destroy(renderer->canvas);\n", "queued-at-the-loss", STEPS + "|LeakSanitizer"),
+    ("surface not freed without the engine", SURFACE,
+     "    if (vioarr_engine_queue_cleanup(surface)) {\n        vioarr_surface_free(NULL, surface);\n",
+     "    if (vioarr_engine_queue_cleanup(surface)) {\n", "lost-at-place-1", STEPS + "|LeakSanitizer"),
+    ("texture freed after the canvas", SURFACE, "    if (canvas && surface->picture.texture) {",
+     "    if (surface->picture.texture) {", "lost-at-place-1",
      r"AddressSanitizer|runtime error|without a context"),
     ("scene kept after a lost screen", ENTRY, "        __DestroyScene(&scene);\n    }\n",
      "        if (shown == 0) {\n            __DestroyScene(&scene);\n        }\n    }\n", "lost-at-place-1", STEPS),
@@ -136,7 +141,7 @@ MUTATIONS = (
      "        vioarr_utils_error(VISTR(\"[vioarr_server_start] the engine did not start\"));\n        return -1;\n",
      "        vioarr_utils_error(VISTR(\"[vioarr_server_start] the engine did not start\"));\n", "start-fails",
      r"after the failed start"),
-    ("protocol registered", SERVER, "    g_state  = SERVER_STARTED;\n",
+    ("protocol registered without the real entry", SERVER, "    g_state  = SERVER_STARTED;\n",
      "    g_state  = SERVER_STARTED;\n    extern gracht_protocol_t wm_core_server_protocol;\n"
      "    gracht_server_register_protocol(server, &wm_core_server_protocol);\n", "scene",
      r"the protocol \d+ was registered"),
@@ -148,6 +153,13 @@ MUTATIONS = (
     ("real entry ends with success", REAL_ENTRY, "        vioarr_engine_frame_count(), __describe(result));\n"
      "    exit(EXIT_FAILURE);", "        vioarr_engine_frame_count(), __describe(result));\n    exit(EXIT_SUCCESS);",
      "black", r"the exit code is 0, expected 1"),
+    ("another handle of the server", REAL_ENTRY, "    g_serverHandle = startupOptions->ServerHandle;\n", "", "black",
+     r"SERVER_HANDLE"),
+    ("clients come before the screen", REAL_ENTRY, "    if (!vioarr_server_start(argument)) {",
+     "    (void)vioarr_sessions_start(argument, g_serverHandle);\n    if (!vioarr_server_start(argument)) {", "black",
+     r"before the screen works"),
+    ("clients stay at the end", REAL_ENTRY, "        vioarr_sessions_stop();\n", "", "black",
+     r"clients can still come after the end"),
     ("real entry keeps the server", REAL_ENTRY, "    result = vioarr_server_stop();\n",
      "    result = VIOARR_ENGINE_SCREEN_LOST;\n", "black", r"nobody joined the draw job"),
     ("real entry waits after a failed start", REAL_ENTRY, "    if (!vioarr_server_start(argument)) {",
@@ -158,14 +170,10 @@ MUTATIONS = (
     ("window does not move", ENTRY, "    vioarr_surface_set_position(scene->Window, x + __MOVE_X, y + __MOVE_Y);\n",
      "    vioarr_surface_set_position(scene->Window, x, y);\n", "scene", PIXEL),
     ("move asks for no frame", SURFACE, "    vioarr_region_set_position(__get_correct_region(surface), x, y);\n"
-     "    vioarr_rwlock_w_unlock(&surface->lock);\n    vioarr_engine_request_redraw();\n}\n\n"
-     "void vioarr_surface_set_drop_shadow",
-     "    (void)x;\n    (void)y;\n    vioarr_rwlock_w_unlock(&surface->lock);\n}\n\n"
-     "void vioarr_surface_set_drop_shadow", "scene", PIXEL),
-    ("background above the window", ENTRY, "    vioarr_manager_change_level(scene->Background, 0);\n"
-     "    vioarr_surface_set_level(scene->Background, 0);\n",
-     "    vioarr_manager_change_level(scene->Background, 2);\n"
-     "    vioarr_surface_set_level(scene->Background, 2);\n", "scene", PIXEL),
+     "    vioarr_engine_request_redraw();\n}\n\n/**\n * Gives the region this place",
+     "    (void)x;\n    (void)y;\n}\n\n/**\n * Gives the region this place", "scene", PIXEL),
+    ("background above the window", ENTRY, "    vioarr_manager_change_level(scene->Background, 0);\n",
+     "    vioarr_manager_change_level(scene->Background, 2);\n", "scene", PIXEL),
     ("no shadow", ENTRY, "    vioarr_surface_set_drop_shadow(scene->Window, __SHADOW_X, __SHADOW_Y, __SHADOW_WIDTH, "
      "__SHADOW_HEIGHT);\n", "", "scene", PIXEL),
     ("red and blue exchanged", ENTRY, "WM_PIXEL_FORMAT_A8R8G8B8", "WM_PIXEL_FORMAT_A8B8G8R8", "scene", PIXEL),
@@ -188,7 +196,7 @@ FORMS = (
     ("definition removed", ENTRY, "#define __WINDOW_SQUARE     32\n", "", r"defines __WINDOW_SQUARE 0 times"),
     ("definition made twice", ENTRY, "#define __WINDOW_SQUARE     32\n",
      "#define __WINDOW_SQUARE     32\n#define __WINDOW_SQUARE     32\n", r"defines __WINDOW_SQUARE 2 times"),
-    ("another place", ENTRY, "x + __MOVE_X, y + __MOVE_Y);\n    return", "x - __MOVE_X, y);\n    return",
+    ("another place", ENTRY, "x + __MOVE_X, y + __MOVE_Y);\n    vioarr_state_unlock", "x - __MOVE_X, y);\n    vioarr_state_unlock",
      r"has another form than this model knows"),
     ("strength without a fraction", CANVAS, "#define SHADOW_STRENGTH (128.0f / 255.0f)",
      "#define SHADOW_STRENGTH 0.5f", r"SHADOW_STRENGTH as '0.5f'"),
@@ -237,8 +245,8 @@ class Build:
         self.copy = directory / "source"
         self.generated = directory / "generated"
         self.generated.mkdir()
-        run([sys.executable, "-B", GENERATOR, "--service", vioarr / "protocols/vioarr.gr", "--out", self.generated,
-             "--lang-c", "--server"], cwd=directory)
+        contract.generate(vioarr, self.generated)
+        contract.generate_vali_types(self.generated)
         for name, text in sources.content.items():
             path = self.copy / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,7 +254,7 @@ class Build:
         self.write_shims(directory / "shims")
         core = self.copy / "core"
         self.flags = [os.environ.get("CC", "clang")] + FLAGS + [
-            "-include", HOST, "-I", directory / "shims", "-I", core, "-I", core / "engine", "-I", self.generated,
+            "-include", HOST, "-include", SENDER, "-I", directory / "shims", "-I", core, "-I", core / "engine", "-I", TEST.parent, "-isystem", self.generated,
             "-I", vioarr / "libs/common/include/vioarr", "-I", vioarr / "libs/common/include",
             "-I", ROOT / "librt/libgracht/include", "-idirafter", ROOT / "librt/libddk/include",
             "-idirafter", ROOT / "librt/libos/include", "-idirafter", ROOT / "librt/libc/include"]
@@ -269,6 +277,8 @@ class Build:
         extra = list(defines)
         if name is not None:
             extra.append("-Dfprintf=server_log")
+        if name == HANDLES:
+            extra.append("-Dclose=server_close")
         if name in (ENTRY, REAL_ENTRY):
             extra += ["-Dexit=server_exit", "-include", "stdlib.h"]
         run(self.flags + extra + ["-c", source, "-o", output])
@@ -304,8 +314,7 @@ def execute(program, case, scene, directory):
     """Runs a case and compares its pictures. Returns what went wrong, or None. One that hangs stops
     the runner."""
     directory.mkdir()
-    environment = dict(os.environ, DEBUGINFOD_URLS="", ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
-                       LSAN_OPTIONS="print_suppressions=0")
+    environment = dict(os.environ, DEBUGINFOD_URLS="", ASAN_OPTIONS="detect_leaks=1:halt_on_error=1")
     try:
         result = subprocess.run([str(program), case], capture_output=True, text=True, env=environment, cwd=directory,
                                 timeout=HANG_SECONDS)

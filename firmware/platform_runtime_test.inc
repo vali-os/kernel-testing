@@ -21,8 +21,13 @@ static struct {
     unsigned int Attaches;
 } g_nativeCascade;
 
-oserr_t DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id)
+oserr_t DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id,
+    unsigned int* acpiConform)
 {
+    // The kernel returns 0 for a Device Tree line. The bus must not use it: the
+    // queries and the attach below check the flags that the bus makes itself.
+    CHECK(acpiConform != NULL);
+    *acpiConform = 0;
     g_nativeLineResolves++;
     if (g_nativeCascade.Phandle != 0 && identity->FirmwareController == g_nativeCascade.Phandle) {
         CHECK(identity->Version == 1 && identity->Line == g_nativeCascade.Line);

@@ -18,7 +18,8 @@
  * reset, and the invalidation queue, against the register model. Expected
  * register values are written out as numbers, not taken from the backend's
  * registers.h. The tests of address spaces and mappings are in table_test.c,
- * those of devices in context_test.c, those of fault records in fault_test.c.
+ * those of devices in context_test.c, those of fault records in fault_test.c and
+ * those of functions that are passed through in pass_through_test.c.
  */
 
 #include "model.h"
@@ -336,17 +337,69 @@ __FirmwareState(void)
         { __TES, 0, VTDFirmwareTranslating },
         { __TES | __RTPS | __QIES | __IRES, __EPM | __PRS, VTDFirmwareTranslating },
     };
-    VTDDescription_t      description = VTDModelDescription();
-    enum VTDFirmwareState state;
+    VTDDescription_t    description = VTDModelDescription();
+    VTDFirmwareReport_t report;
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         VTDModelBegin(false);
         VTDModelSet64(__ECAP, 0);
         g_vtdModel.Registers[__GSTS / 4U] = cases[i].Status;
         g_vtdModel.Registers[__PMEN / 4U] = cases[i].Protected;
-        state = (enum VTDFirmwareState)77;
-        assert(VTDReadFirmwareState(&description, &state) == OS_EOK);
-        assert(state == cases[i].State);
+        memset(&report, 0xA5, sizeof(report));
+        assert(VTDReadFirmwareState(&description, &report) == OS_EOK);
+        assert(report.State == cases[i].State && report.GlobalStatus == cases[i].Status);
+        assert(report.TranslationOn == ((cases[i].Status & __TES) != 0));
+        assert(report.QueueOn == ((cases[i].Status & __QIES) != 0));
+        assert(report.RemappingOn == ((cases[i].Status & __IRES) != 0));
+        assert(report.ProtectedMemoryOn == ((cases[i].Protected & (__EPM | __PRS)) != 0));
+        assert(g_vtdModel.Writes == 0 && g_heapCount == 0 && g_firstError[0] == '\0');
+        VTDModelEnd();
+    }
+}
+
+// The abilities in the report, for the values of QEMU, for each bit on its own
+// and for registers of all ones. The state of the unit does not depend on them,
+// and nothing is written or refused.
+static void
+__FirmwareAbilities(void)
+{
+    enum { NONE = 0, QUEUE = 1, LEVELS3 = 2, LEVELS4 = 4, FLUSH = 8, PASS = 16, READS = 32, WRITES = 64 };
+    const struct { uint64_t Capability; uint64_t Extended; uint32_t Abilities; bool Valid; } cases[] = {
+        { VTD_MODEL_CAPABILITY, VTD_MODEL_EXTENDED_CAPABILITY,
+          QUEUE | LEVELS3 | LEVELS4 | PASS | READS | WRITES, true },
+        { 0,                  0,                NONE,    true },
+        { 0,                  0x2ULL,           QUEUE,   true },
+        { 0,                  0x40ULL,          PASS,    true },
+        { 0,                  ~0x42ULL,         NONE,    true },
+        { 0x200ULL,           0,                LEVELS3, true },
+        { 0x400ULL,           0,                LEVELS4, true },
+        { 0x10ULL,            0,                FLUSH,   true },
+        { 0x0080000000000000ULL, 0,             READS,   true },
+        { 0x0040000000000000ULL, 0,             WRITES,  true },
+        { ~0x00C0000000000610ULL, 0,            NONE,    true },
+        // One register of all ones is a value. Two mean that no unit answers.
+        { UINT64_MAX,         0,                LEVELS3 | LEVELS4 | FLUSH | READS | WRITES, true },
+        { 0,                  UINT64_MAX,       QUEUE | PASS, true },
+        { UINT64_MAX,         UINT64_MAX,       NONE,    false },
+    };
+    VTDDescription_t    description = VTDModelDescription();
+    VTDFirmwareReport_t report;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t abilities;
+
+        VTDModelBegin(false);
+        VTDModelSet64(__CAP, cases[i].Capability);
+        VTDModelSet64(__ECAP, cases[i].Extended);
+        memset(&report, 0xA5, sizeof(report));
+        assert(VTDReadFirmwareState(&description, &report) == OS_EOK);
+        assert(report.State == VTDFirmwareIdle && report.GlobalStatus == 0);
+        assert(report.Capability == cases[i].Capability && report.ExtendedCapability == cases[i].Extended);
+        abilities = (report.HasQueue ? QUEUE : 0) | (report.Walks3Levels ? LEVELS3 : 0) |
+                    (report.Walks4Levels ? LEVELS4 : 0) | (report.NeedsBufferFlush ? FLUSH : 0) |
+                    (report.PassesThrough ? PASS : 0) | (report.DrainsReads ? READS : 0) |
+                    (report.DrainsWrites ? WRITES : 0);
+        assert(abilities == cases[i].Abilities && report.CapabilitiesValid == cases[i].Valid);
         assert(g_vtdModel.Writes == 0 && g_heapCount == 0 && g_firstError[0] == '\0');
         VTDModelEnd();
     }
@@ -358,28 +411,31 @@ __FirmwareState(void)
 static void
 __FirmwareStateFailures(void)
 {
-    VTDDescription_t      description = VTDModelDescription();
-    enum VTDFirmwareState state = (enum VTDFirmwareState)77;
+    VTDDescription_t    description = VTDModelDescription();
+    VTDFirmwareReport_t report;
+    VTDFirmwareReport_t before;
 
+    memset(&report, 0xA5, sizeof(report));
+    memset(&before, 0xA5, sizeof(before));
     VTDModelBegin(false);
-    assert(VTDReadFirmwareState(NULL, &state) == OS_EINVALPARAMS);
+    assert(VTDReadFirmwareState(NULL, &report) == OS_EINVALPARAMS);
     assert(VTDReadFirmwareState(&description, NULL) == OS_EINVALPARAMS);
     assert(strstr(g_lastError, "missing description") != NULL);
 
     description.RegisterLength = 0x800;
-    assert(VTDReadFirmwareState(&description, &state) == OS_EINVALPARAMS);
+    assert(VTDReadFirmwareState(&description, &report) == OS_EINVALPARAMS);
     assert(strstr(g_lastError, "invalid register window") != NULL);
 
     description = VTDModelDescription();
     g_failRegisters = true;
-    assert(VTDReadFirmwareState(&description, &state) == OS_EOOM);
+    assert(VTDReadFirmwareState(&description, &report) == OS_EOOM);
     assert(strstr(g_lastError, "mapping registers") != NULL);
     g_failRegisters = false;
 
     g_vtdModel.Registers[__GSTS / 4U] = UINT32_MAX;
-    assert(VTDReadFirmwareState(&description, &state) == OS_ENOTSUPPORTED);
+    assert(VTDReadFirmwareState(&description, &report) == OS_ENOTSUPPORTED);
     assert(strstr(g_lastError, "reads as all ones") != NULL);
-    assert(state == (enum VTDFirmwareState)77 && g_vtdModel.Writes == 0);
+    assert(memcmp(&report, &before, sizeof(report)) == 0 && g_vtdModel.Writes == 0);
     VTDModelEnd();
 }
 
@@ -744,6 +800,7 @@ VTDUnitTests(void)
     __StartAndDestroy(true, true);
     __FirmwareLeftOn();
     __FirmwareState();
+    __FirmwareAbilities();
     __FirmwareStateFailures();
     __PreWriteFailures();
     __StatusTimeouts();
@@ -1004,6 +1061,7 @@ main(void)
     VTDTableTests();
     VTDContextTests();
     VTDFaultTests();
-    puts("VT-d: unit, queue, table, context and fault tests passed");
+    VTDPassThroughTests();
+    puts("VT-d: unit, queue, table, context, fault and pass through tests passed");
     return 0;
 }

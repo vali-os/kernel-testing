@@ -35,6 +35,7 @@
 
 #define MAX_FRAME  1700
 #define RX_BUFFERS 4
+#define TX_RECORDS 16
 #define MAX_LOG    65536
 
 #define IP_START    14
@@ -57,6 +58,9 @@ typedef struct Fixture {
     uint8_t              Rx[RX_BUFFERS][MAX_FRAME];
     bool                 InFlight[RX_BUFFERS];
     uint8_t              TxBuffer[MAX_FRAME];
+    // The frames that were sent and whose result Drain has not reported yet.
+    struct { uuid_t Device; uint32_t Port; uint64_t Instance; uint64_t Cookie; } Sent[TX_RECORDS];
+    uint32_t             SentCount;
 } Fixture_t;
 
 /**
@@ -76,7 +80,7 @@ __wrap_NetIfconfigDhcpStartInterface(struct NetIfconfigDhcp* dhcp, const NetInte
 }
 
 /**
- * Adapter model. Every sent frame is finished at once and forgotten.
+ * Adapter model. Every sent frame is finished by the next Drain and forgotten.
  */
 
 static uint64_t
@@ -112,8 +116,13 @@ TxSubmit(void* context, uuid_t device, uint32_t port, uint64_t instance, NetAdap
 {
     Fixture_t* fixture = context;
 
+    CHECK(fixture->SentCount < TX_RECORDS);
+    fixture->Sent[fixture->SentCount].Device = device;
+    fixture->Sent[fixture->SentCount].Port = port;
+    fixture->Sent[fixture->SentCount].Instance = instance;
+    fixture->Sent[fixture->SentCount].Cookie = cookie;
+    fixture->SentCount++;
     memset(packet, 0, sizeof(*packet));
-    NetTestOnTransmitted(NetCoreGetBridge(fixture->Core), device, port, instance, cookie, OS_EOK);
     return OS_EOK;
 }
 
@@ -132,11 +141,22 @@ LinkFrameCompleted(void* context, uint64_t cookie, oserr_t status)
 static void
 Drain(Fixture_t* fixture)
 {
-    uint32_t passes = 0;
+    uint32_t passes;
 
-    while (NetCoreRunPass(fixture->Core)) {
-        CHECK(++passes < 200);
-    }
+    // The results can only come after the submits have returned, so between two passes.
+    do {
+        passes = 0;
+        while (NetCoreRunPass(fixture->Core)) {
+            CHECK(++passes < 200);
+        }
+        while (fixture->SentCount != 0) {
+            fixture->SentCount--;
+            NetTestOnTransmitted(NetCoreGetBridge(fixture->Core), fixture->Sent[fixture->SentCount].Device,
+                                 fixture->Sent[fixture->SentCount].Port, fixture->Sent[fixture->SentCount].Instance,
+                                 fixture->Sent[fixture->SentCount].Cookie, OS_EOK);
+            passes++;
+        }
+    } while (passes != 0);
 }
 
 static void
@@ -152,7 +172,7 @@ Start(void)
     Fixture_t*      fixture = calloc(1, sizeof(Fixture_t));
     NetCoreConfig_t config = {
         .Bridge = {
-            .RxRecords = RX_BUFFERS, .TxRecords = 16, .TxPerInterface = 6, .TxControlReserve = 4,
+            .RxRecords = RX_BUFFERS, .TxRecords = TX_RECORDS, .TxPerInterface = 6, .TxControlReserve = 4,
             .MaxPorts = DEVICES, .RetryNanoseconds = 1000,
             .Backend = { .Context = fixture, .RxRelease = RxRelease, .TxAcquire = TxAcquire,
                          .TxSubmit = TxSubmit, .TxCancel = UnexpectedCancel }

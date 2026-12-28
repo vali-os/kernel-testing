@@ -12,7 +12,7 @@
  * process that keeps running on another core still has the old copy, and its
  * first port access raises a general protection fault. The kernel then copies
  * the map into that core's TSS and runs the instruction again
- * (TssUpdateOnFault in kernel/arch/x86/interrupts/tss.c).
+ * (TssUpdateOnFault in kernel/arch/x86/exceptions/tss.c).
  *
  * The test binds QEMU's rtl8139 (10ec:8139), whose BAR0 is a range of I/O
  * ports. The first six ports hold the MAC address, which reads the same every

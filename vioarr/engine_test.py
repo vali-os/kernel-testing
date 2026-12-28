@@ -1,7 +1,7 @@
 """Run the draw job of the Vioarr server on a Linux host.
 
 The engine (core/engine/core/vioarr_engine_vali.c in the Vioarr checkout) is built with the real
-renderer, window list and regions. engine_test.c stands in for the screen, the canvas, the
+renderer, window list, state lock and regions. engine_test.c stands in for the screen, the canvas, the
 surfaces and the jobs of Vali. Each case is a run of its own, first with AddressSanitizer and
 UndefinedBehaviorSanitizer, then with ThreadSanitizer. The time of the engine only moves in the
 stand-in, so a busy host gives the same result.
@@ -20,28 +20,30 @@ import subprocess
 import sys
 import tempfile
 
+import contract
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 TEST = HERE / "engine_test.c"
 HOST = HERE / "engine_host.h"
-GENERATOR = ROOT / "librt/libgracht/generator/parser.py"
 
 ENGINE = "core/engine/core/vioarr_engine_vali.c"
 RENDERER = "core/engine/vioarr_renderer.c"
 MANAGER = "core/engine/vioarr_manager.c"
 REGION = "core/engine/vioarr_region.c"
+STATE = "core/engine/vioarr_state.c"
 LIST = "libs/common/src/list.c"
-BUILT = (ENGINE, RENDERER, MANAGER, REGION, LIST)
+BUILT = (ENGINE, RENDERER, MANAGER, REGION, STATE, "core/engine/vioarr_frame.c", LIST)
 
 # What each file needs besides the common flags. The names are explained in engine_test.c.
 FILE_FLAGS = {
     ENGINE: ["-include", str(HOST), "-Dfprintf=engine_log"],
     RENDERER: ["-Dmtx_lock=tracked_lock", "-Dmtx_unlock=tracked_unlock"],
-    MANAGER: ["-Dmtx_lock=tracked_lock", "-Dmtx_unlock=tracked_unlock"],
+    MANAGER: ["-Dfprintf=engine_log"],
+    STATE: ["-Dmtx_lock=tracked_lock", "-Dmtx_unlock=tracked_unlock"],
 }
 FLAGS = ["-std=gnu11", "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fms-extensions",
          "-DVIOARR_SCREEN_EGL", "-pthread"]
-WRAPPED = ("vioarr_manager_render_start", "vioarr_manager_render_end")
 
 SANITIZERS = {
     "address": ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"],
@@ -82,9 +84,39 @@ MUTATIONS = (
     # locks
     ("cleanup lock held during the show", RENDERER,
      "    list_construct(&renderer->cleanup_list);\n    mtx_unlock(&renderer->cleanup_lock);\n",
-     "    list_construct(&renderer->cleanup_list);\n", "start-and-stop", r"a lock is held during a show"),
-    ("list lock held during the show", RENDERER, "    vioarr_manager_render_end();\n", "", "start-and-stop",
-     r"a lock is held during a show"),
+     "    list_construct(&renderer->cleanup_list);\n", "start-and-stop", r"a lock is held during a show|was called with 2 locks"),
+    ("state of the server locked during the show", RENDERER,
+     "    vioarr_uploads_finish(frame);\n    vioarr_state_unlock();\n", "    vioarr_uploads_finish(frame);\n",
+     "start-and-stop", r"a lock is held during a show"),
+    ("state of the server locked while it draws", RENDERER,
+     "    vioarr_manager_collect(frame, drawRegion);\n    vioarr_state_unlock();\n",
+     "    vioarr_manager_collect(frame, drawRegion);\n", "surface",
+     r"vioarr_surface_upload was called with 1 locks|a lock is taken twice"),
+    ("surfaces read without the lock", RENDERER,
+     "    vioarr_state_lock();\n    vioarr_uploads_collect(frame);\n    vioarr_manager_collect(frame, drawRegion);\n"
+     "    vioarr_state_unlock();\n",
+     "    vioarr_uploads_collect(frame);\n    vioarr_manager_collect(frame, drawRegion);\n", "surface",
+     r"vioarr_uploads_collect was called with 0 locks"),
+    ("frame kept for the next one", RENDERER, "    vioarr_frame_clear(frame);\n", "", "surface",
+     r"frame->count == 0"),
+    ("frame not ended for the surfaces", RENDERER, "        vioarr_surface_end_frame(&frame->items[i], result);\n",
+     "        (void)result;\n", "surface", r"g_surfaceEnds\[VIOARR_SHOW_OK\] == 1"),
+    ("surfaces drawn before the uploads are released", RENDERER,
+     "    vioarr_uploads_finish(frame);\n", "", "surface", r"was called at step 2|g_frameStep == FRAME_RELEASED"),
+    ("frame not ended by the engine", ENGINE,
+     "    vioarr_renderer_end_frame(vioarr_screen_renderer(g_engine.screen), result);\n", "", "surface",
+     r"frame->count == 0|frame->upload_count == 0"),
+    ("frame that failed ends as shown", ENGINE,
+     "    vioarr_renderer_end_frame(vioarr_screen_renderer(g_engine.screen), result);\n",
+     "    vioarr_renderer_end_frame(vioarr_screen_renderer(g_engine.screen), VIOARR_SHOW_OK);\n",
+     "surface-in-failed-show", r"result == g_lastShow"),
+    ("frame ended before the show", ENGINE,
+     "    result = vioarr_screen_show(g_engine.screen);\n"
+     "    vioarr_renderer_end_frame(vioarr_screen_renderer(g_engine.screen), result);\n",
+     "    vioarr_renderer_end_frame(vioarr_screen_renderer(g_engine.screen), VIOARR_SHOW_OK);\n"
+     "    result = vioarr_screen_show(g_engine.screen);\n", "surface", r"g_frameStep == FRAME_ENDED"),
+    ("list of the frame kept", RENDERER, "    vioarr_frame_free(&renderer->frame);\n", "", "surface",
+     r"LeakSanitizer"),
     ("state lock held during the show", ENGINE, "    result = vioarr_screen_show(g_engine.screen);\n",
      "    usched_mtx_lock(&g_engine.state_lock);\n    result = vioarr_screen_show(g_engine.screen);\n"
      "    usched_mtx_unlock(&g_engine.state_lock);\n", "start-and-stop", r"a lock is held during a show"),
@@ -145,6 +177,9 @@ MUTATIONS = (
     ("a stop during the start is lost", ENGINE, "    if (g_engine.state == ENGINE_STARTING) {\n        __set_state",
      "    if (g_engine.state != ENGINE_RUNNING) {\n        __set_state", "stop-during-start", r"line \d+:|was shown"),
     ("another output", ENGINE, "#define FIRST_OUTPUT 0", "#define FIRST_OUTPUT 1", "start-and-stop", r"\*output == 0"),
+    ("largest picture not kept", ENGINE,
+     "    g_engine.largest_picture = vioarr_renderer_largest_picture(vioarr_screen_renderer(screen));\n", "",
+     "start-and-stop", r"vioarr_engine_largest_picture"),
     ("size not kept", ENGINE, "    g_engine.width  = vioarr_region_width(region);\n", "", "start-and-stop",
      r"vioarr_engine_x_maximum"),
     # stop
@@ -181,7 +216,7 @@ MUTATIONS = (
     ("sync looks at the frame that is drawn", ENGINE,
      "    while (g_engine.state == ENGINE_RUNNING && (int)(g_engine.served_count - request) < 0) {\n",
      "    while (g_engine.state == ENGINE_RUNNING && (int)(g_engine.taken_count - request) < 0) {\n",
-     "request-during-sync", r"!g_syncEnded"),
+     "request-during-sync", r"!g_syncEnded|g_syncResult == 0"),
     ("sync of a lost screen succeeds", ENGINE, "    return served ? 0 : -1;", "    return served ? 0 : 0;",
      "sync-of-lost-screen", r"vioarr_engine_sync\(\) == -1"),
     ("wait returns while the engine runs", ENGINE,
@@ -189,6 +224,31 @@ MUTATIONS = (
      "    while (g_engine.state == ENGINE_STARTING) {\n", "wait", r"g_stopResult == VIOARR_ENGINE_SCREEN_LOST"),
     ("wrong number of frames", ENGINE, "    count = g_engine.frame_count;\n", "    count = g_engine.request_count;\n",
      "sync-of-lost-screen", r"vioarr_engine_frame_count\(\) == 1"),
+    # the window list
+    ("element that is not the one of the surface", MANAGER, "    element = vioarr_surface_window_element(surface);\n",
+     "    element = __builtin_malloc(sizeof(element_t));\n", "surface", r"!surface->Freed"),
+    ("surface stays in the list", MANAGER,
+     "        list_remove(&g_manager.surfaces[level], vioarr_surface_window_element(surface));\n", "", "surface",
+     r"!surface->Freed"),
+    ("surface looked for at its own level", MANAGER, "    level = __find_level(surface);\n",
+     "    level = vioarr_surface_level(surface);\n    if (!list_find(&g_manager.surfaces[level], surface)) {\n"
+     "        level = -1;\n    }\n", "surface-of-another-level", r"g_surfaceDraws == 1"),
+    ("lowest levels not looked at", MANAGER, "    for (level = 0; level < SURFACE_LEVELS; level++) {\n        if",
+     "    for (level = 2; level < SURFACE_LEVELS; level++) {\n        if", "surface", r"!surface->Freed"),
+    ("surface registered twice", MANAGER, "    if (__find_level(surface) >= 0) {", "    if (0) {", "surface-twice",
+     r"is in the list already.* == 1"),
+    ("shown window not at the top", MANAGER, "                list_append(&g_manager.surfaces[level], element);\n"
+     "            }\n            else {", "                list_append(&g_manager.surfaces[0], element);\n"
+     "            }\n            else {", "surface-shown-and-hidden", r"g_drawOrder\[0\] == &g_surfaceBehind"),
+    ("focus stays at a hidden window", MANAGER, "    else if (vioarr_surface_parent(g_manager.focused, 1) == surface) {",
+     "    else if (0) {", "surface-shown-and-hidden", r"g_focused == &g_surface"),
+    ("focus stays at a window that left", MANAGER, "    if (g_manager.focused == surface) {", "    if (0) {",
+     "surface-shown-and-hidden", r"g_focused == &g_surfaceBehind"),
+    ("level that does not exist", MANAGER, "    if (level < 0 || level >= SURFACE_LEVELS) {", "    if (level < 0) {",
+     "surface-shown-and-hidden", r"there is no level 4|Sanitizer"),
+    ("window stays at its level", MANAGER, "        list_append(&g_manager.surfaces[level], element);\n    }\n    vioarr",
+     "        list_append(&g_manager.surfaces[oldLevel], element);\n    }\n    vioarr", "surface-shown-and-hidden",
+     r"g_drawOrder\[6\] == &g_surface"),
     # who frees what
     ("screen kept", ENGINE, "    vioarr_screen_destroy(screen);\n", "    (void)screen;\n", "start-and-stop",
      r"!g_canvasAlive && !g_screenAlive"),
@@ -200,7 +260,7 @@ MUTATIONS = (
     ("canvas freed before the surfaces", RENDERER,
      "    // the surfaces have textures of the canvas, so they are freed before it\n",
      "    vioarr_canvas_destroy(renderer->canvas);\n", "surface-at-the-end", r"canvas == &g_canvas && g_canvasAlive"),
-    ("canvas kept", RENDERER, "    vioarr_canvas_destroy(renderer->canvas);\n    mtx_destroy", "    mtx_destroy",
+    ("canvas kept", RENDERER, "    vioarr_canvas_destroy(renderer->canvas);\n    vioarr_frame_free", "    vioarr_frame_free",
      "start-and-stop", r"!g_canvasAlive"),
     ("renderer kept", RENDERER, "    mtx_destroy(&renderer->cleanup_lock);\n    free(renderer);\n",
      "    mtx_destroy(&renderer->cleanup_lock);\n", "start-and-stop", r"LeakSanitizer"),
@@ -241,7 +301,7 @@ def build(checkout, generated, directory, sanitizer, changed=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(changed[1].encode() if changed and changed[0] == name else content)
     flags = [os.environ.get("CC", "clang")] + FLAGS + SANITIZERS[sanitizer] + [
-        "-I", copy / "core/engine", "-I", generated, "-I", checkout.root / "libs/common/include/vioarr",
+        "-I", copy / "core/engine", "-isystem", generated, "-I", checkout.root / "libs/common/include/vioarr",
         "-I", checkout.root / "libs/common/include", "-I", ROOT / "librt/libgracht/include",
         "-idirafter", ROOT / "librt/libos/include", "-idirafter", ROOT / "librt/libc/include"]
     objects = []
@@ -250,14 +310,13 @@ def build(checkout, generated, directory, sanitizer, changed=None):
         objects.append(directory / (source.stem + ".o"))
         run(flags + FILE_FLAGS.get(name, []) + ["-c", source, "-o", objects[-1]])
     program = directory / "engine_test"
-    run(flags + objects + ["-o", program] + ["-Wl,--wrap=" + name for name in WRAPPED])
+    run(flags + objects + ["-o", program])
     return program
 
 
 def execute(program, case):
     """Runs a case. One that hangs stops the runner."""
     environment = dict(os.environ, DEBUGINFOD_URLS="", ASAN_OPTIONS="detect_leaks=1:halt_on_error=1",
-                       LSAN_OPTIONS="print_suppressions=0",
                        TSAN_OPTIONS="halt_on_error=1")
     try:
         return subprocess.run([str(program), case], capture_output=True, text=True, env=environment,
@@ -296,8 +355,7 @@ def main():
         root = Path(name)
         generated = root / "generated"
         generated.mkdir()
-        run([sys.executable, "-B", GENERATOR, "--service", vioarr / "protocols/vioarr.gr", "--out", generated,
-             "--lang-c", "--server"], cwd=root)
+        contract.generate(vioarr, generated)
 
         for sanitizer in SANITIZERS:
             program = build(checkout, generated, root / sanitizer, sanitizer)

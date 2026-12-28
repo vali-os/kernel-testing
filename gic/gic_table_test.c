@@ -8,7 +8,7 @@
 #include <log.h>
 #include <arm64/gic.h>
 #include <arm64/gic-ids.h>
-#include "../../kernel/arch/aarch64/interrupts/line-table.h"
+#include "../../kernel/arch/aarch64/interrupts/gic-table.h"
 
 void
 LogAppendMessage(

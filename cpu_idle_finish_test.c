@@ -100,7 +100,7 @@ ArchGetProcessorCoreId(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous;
 
@@ -112,7 +112,7 @@ InterruptDisable(void)
 
 // Only a mutation calls this. The production step leaves it to the halt.
 irqstate_t
-InterruptEnable(void)
+ArchIrqStateEnable(void)
 {
     irqstate_t previous = (irqstate_t)g_interruptsOn;
 

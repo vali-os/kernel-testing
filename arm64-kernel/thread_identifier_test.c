@@ -114,7 +114,7 @@ ArchGetProcessorCoreId(void)
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     irqstate_t previous = g_irqEnabled;
     void (*hook)(void) = g_disableHook;
@@ -131,7 +131,7 @@ InterruptDisable(void)
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
     g_irqEnabled = state;

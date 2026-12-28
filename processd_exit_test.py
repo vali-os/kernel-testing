@@ -6,13 +6,20 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PASSED = ('processd exit: crash report after terminate, joins, signals, lookups, the exit watcher '
+PASSED = ('processd exit: crash report after terminate, short stacks, joins, signals, lookups, the exit watcher '
           'and the exit event passed')
 PROCESS = 'services/processd/process.c'
 REQUESTS = 'services/processd/requests.c'
+DEBUGGER = 'services/processd/debugger/debugger.c'
 
 # Each mutation must make the test fail. (source, text, replacement)
 MUTATIONS = {
+    'trace leaves the last value of the stack out': (
+        DEBUGGER, 'while (stackAddress < stackLimit && i < max)', 'while (stackAddress + 1 < stackLimit && i < max)'),
+    'trace reads past the end of the stack': (
+        DEBUGGER, 'while (stackAddress < stackLimit && i < max)', 'while (stackAddress <= stackLimit && i < max)'),
+    'whole pages of the crashed stack freed': (
+        DEBUGGER, 'MemoryFree(stack, (uintptr_t)topOfStack - (uintptr_t)stack)', 'MemoryFree(stack, 0x2000)'),
     # The old behaviour: the record left the table at the terminate.
     'terminate removes the process': (
         PROCESS, '    PmReleaseProcess(process);\n\n    __StartExitWatcher();\n    return OS_EOK;\n',
@@ -176,6 +183,10 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
                 mutated = flags + ['-DPROCESSD_SOURCE="%s"' % mutant,
                                    '-I' + str(ROOT / 'services/processd')]
                 mutated += [str(ROOT / source) for source in sources] + ['-o', str(binary)]
+            elif path == DEBUGGER:
+                mutated = flags + ['-I' + str(ROOT / 'services/processd/debugger')]
+                mutated += [str(mutant) if source == DEBUGGER else str(ROOT / source) for source in sources]
+                mutated += ['-o', str(binary)]
             else:
                 # requests.c is included by the startup server test. A copy
                 # next to it would not be found, so the include is redirected.

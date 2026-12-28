@@ -21,13 +21,15 @@ def main():
              "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare",
              "-Wno-address-of-packed-member", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("testing/include", "kernel/include", "librt/libos/include")]
+              ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include",
+               "kernel/arch/x86/memory/include", "kernel/arch/x86/descriptors/include",
+               "librt/libos/include")]
     flags += ["-isystem" + str(ROOT / path) for path in
               ("librt/libds/include", "librt/libddk/include", "boot/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     environment = dict(os.environ)
     environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
-    source = args.source or ROOT / "kernel/arch/x86/x64/context.c"
+    source = args.source or ROOT / "kernel/arch/x86/thread/context-x64.c"
     with tempfile.TemporaryDirectory(prefix="vali-amd64-stacks-") as directory:
         output = Path(directory)
         binary = output / "amd64-stack"

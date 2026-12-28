@@ -5,9 +5,11 @@ $output = Join-Path $root 'build/interrupt-tests/architecture'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $includes = @()
 foreach ($include in @('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
-    'kernel/interrupts/chain/include', 'kernel/interrupts/core/include',
+    'kernel/interrupts/bus_handler/include', 'kernel/interrupts/core/include',
+    'kernel/arch/x86/cpu/include', 'kernel/arch/x86/memory/include', 'kernel/arch/x86/descriptors/include',
+    'kernel/arch/x86/firmware/mp/include', 'kernel/arch/x86/interrupts/include',
     'kernel/arch/x86/interrupts/lock/include', 'kernel/arch/x86/interrupts/apic/include',
-    'kernel/arch/x86/interrupts/pic/include', 'boot/include', 'librt/libc/include',
+    'kernel/arch/x86/interrupts/pic/include', 'kernel/arch/x86/timer', 'boot/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'services/deviced', 'services/deviced/include', 'build/windows/protocols', 'librt/libusb/include')) {
@@ -39,16 +41,16 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
             'kernel/arch/x86/interrupts/lock/lock.c',
             'kernel/arch/x86/interrupts/apic/apicinit.c', 'kernel/arch/x86/interrupts/apic/apicio.c',
             'kernel/arch/x86/interrupts/apic/apicmsi.c', 'kernel/arch/x86/interrupts/apic/ioapic.c',
-            'kernel/arch/x86/components/smp.c', 'kernel/arch/x86/interrupts/apic/apicipi.c',
-            'kernel/arch/x86/components/pit.c', 'kernel/arch/x86/components/rtc.c',
-            'kernel/arch/x86/components/timers.c', 'kernel/arch/x86/components/tsc.c',
+            'kernel/arch/x86/smp/smp.c', 'kernel/arch/x86/interrupts/apic/apicipi.c',
+            'kernel/arch/x86/timer/pit.c', 'kernel/arch/x86/timer/rtc.c',
+            'kernel/arch/x86/timer/timers.c', 'kernel/arch/x86/timer/tsc.c',
             'kernel/arch/x86/interrupts/apic/apictimer.c',
             'kernel/firmware/acpi/hpet/comparators.c')
     }
     $sources += @('kernel/interrupts/resources/resources.c', 'kernel/interrupts/controller/line.c',
         'kernel/interrupts/controller/message.c', 'kernel/interrupts/controller/routing.c',
-        'kernel/interrupts/chain/chain.c',
-        'kernel/interrupts/core/table.c', 'kernel/interrupts/core/oneshot.c',
+        'kernel/interrupts/bus_handler/bus_handler.c',
+        'kernel/interrupts/core/table.c', 'kernel/interrupts/core/oneshot.c', 'kernel/interrupts/core/select.c',
         'kernel/interrupts/core/lifecycle.c', 'kernel/interrupts/core/dispatch.c',
         'kernel/interrupts/core/fast_table.c',
         'kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',

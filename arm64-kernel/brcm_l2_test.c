@@ -292,13 +292,25 @@ __ExpectLine(struct __Expected* expected, const struct __ModelController* model,
     }
 }
 
+// The resource of a line for a direct call of an operation. The operations read
+// only ControllerLine. A system line that does not exist shows a use of Line.
+static const InterruptControllerResource_t*
+__ControllerLine(int line)
+{
+    static InterruptControllerResource_t resource;
+
+    resource.Line = -1;
+    resource.ControllerLine = line;
+    return &resource;
+}
+
 static irqstatus_t
 __Child(InterruptFunctionTable_t* functions, void* context)
 {
     struct __TestChild* child = context;
 
     (void)functions;
-    CHECK(g_active && atomic_load(&g_interruptReaders) == 2);
+    CHECK(g_active && __CountWalks() == 2);
     CHECK(g_spinlocksHeld == 0);
     __ModelRecord(child->Model, ModelRun, child->Line, 0);
     g_handlerCalls++;
@@ -310,7 +322,7 @@ __Child(InterruptFunctionTable_t* functions, void* context)
 
     if (child->DisableDuringRun) {
         child->DisableDuringRun = 0;
-        CHECK(g_brcmL2Operations.SetEnabled(child->Backend, (int)child->Line, 0) == OS_EOK);
+        CHECK(g_brcmL2Operations.SetEnabled(child->Backend, __ControllerLine((int)child->Line), 0) == OS_EOK);
     }
     return IRQSTATUS_HANDLED;
 }
@@ -323,7 +335,7 @@ __Dispatch(struct __ModelController* model, uint32_t incoming)
     model->Status |= incoming;
     InterruptHandle(NULL, (int)model->Parent);
     CHECK(g_ackCalls == acks + 1);
-    CHECK(!g_active && atomic_load(&g_interruptReaders) == 0 && g_spinlocksHeld == 0);
+    CHECK(!g_active && __CountWalks() == 0 && g_spinlocksHeld == 0);
 }
 
 // The two reads every parent interrupt starts with.
@@ -336,8 +348,8 @@ __ExpectSnapshot(struct __Expected* expected, const struct __ModelController* mo
 
 static SystemInterruptController_t* g_gicController;
 
-// Removes every cascade controller with its parent interrupt, so a test can
-// start the controllers again.
+// Removes every L2 controller with its parent interrupt, so a test can start the
+// controllers again.
 static void
 __ResetControllers(void)
 {
@@ -347,8 +359,8 @@ __ResetControllers(void)
 
     while (controller != NULL) {
         next = controller->Link;
-        CHECK(controller->Type == SystemInterruptControllerCascade);
-        backend = controller->Cascade.Context;
+        CHECK(controller->Type == SystemInterruptControllerLine);
+        backend = controller->Line.Context;
         if (backend != NULL) {
             CHECK(InterruptSetEnabled(backend->ParentId, 0) == OS_EOK);
             CHECK(InterruptUnregister(backend->ParentId) == OS_EOK);
@@ -388,7 +400,7 @@ __StartedCount(void)
 }
 
 // Starts the controllers and checks the probe of each one, its parent, its
-// cascade controller and the log lines.
+// line controller and the log lines.
 static void
 __TestStart(
     _In_ const DeviceTree_t* tree,
@@ -460,19 +472,21 @@ __TestStart(
         CHECK(parent != NULL && parent->Link == NULL && atomic_load(&parent->Enabled));
         CHECK(parent->Flags == (INTERRUPT_KERNEL | INTERRUPT_EXCLUSIVE));
         CHECK(parent->Routing.AcpiConform == model->ParentFlags);
-        cascade = GetInterruptControllerByLine((int)model->FirstSlot);
-        CHECK(cascade != NULL && cascade->Type == SystemInterruptControllerCascade);
+        cascade = InterruptControllerLookupByLine((int)model->FirstSlot);
+        CHECK(cascade != NULL && cascade->Type == SystemInterruptControllerLine);
         CHECK(cascade->Id == model->Phandle);
-        CHECK(cascade->Cascade.InterruptLineBase == (int)model->FirstSlot);
-        CHECK(cascade->Cascade.NumberOfInterruptLines == 32);
-        CHECK(GetInterruptControllerByLine((int)model->FirstSlot + 31) == cascade);
-        CHECK(((struct __BrcmL2Controller*)cascade->Cascade.Context)->ParentId == parent->Id);
-        CHECK(((struct __BrcmL2Controller*)cascade->Cascade.Context)->PresentLines == model->Lines);
+        CHECK(cascade->Line.InterruptLineBase == (int)model->FirstSlot);
+        CHECK(cascade->Line.NumberOfInterruptLines == 32);
+        // The controller has no one-shot lines.
+        CHECK(cascade->Line.Operations.CheckOneShot == NULL);
+        CHECK(InterruptControllerLookupByLine((int)model->FirstSlot + 31) == cascade);
+        CHECK(((struct __BrcmL2Controller*)cascade->Line.Context)->ParentId == parent->Id);
+        CHECK(((struct __BrcmL2Controller*)cascade->Line.Context)->PresentLines == model->Lines);
     }
 
     // The slots of refused controllers go to the next one, so the started
     // ones fill the slots from INTERRUPT_CASCADE_BASE without a gap.
-    CHECK(GetInterruptControllerByLine((int)slot) == NULL);
+    CHECK(InterruptControllerLookupByLine((int)slot) == NULL);
 }
 
 // The lowest line at or above first that is in lines, or 32 when none is.
@@ -553,8 +567,8 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
     // A line past the controller and an unknown controller are refused.
     CHECK(InterruptLineSourceValidate(model->Phandle, 32, &systemLine) == OS_EINVALPARAMS);
     CHECK(g_brcmL2Operations.Resolve(backend, 32, &tableIndex) == OS_EINVALPARAMS);
-    CHECK(g_brcmL2Operations.SetEnabled(backend, -1, 1) == OS_EINVALPARAMS);
-    CHECK(g_brcmL2Operations.Release(backend, 32) == OS_EINVALPARAMS);
+    CHECK(g_brcmL2Operations.SetEnabled(backend, __ControllerLine(-1), 1) == OS_EINVALPARAMS);
+    CHECK(g_brcmL2Operations.Release(backend, __ControllerLine(32)) == OS_EINVALPARAMS);
     CHECK(model->EventCount == 0);
 
     // A line the controller does not have is refused when a driver reserves
@@ -612,8 +626,8 @@ __ReserveChildren(struct __ModelController* model, struct __BrcmL2Controller* ba
 static void
 __TestFlows(struct __ModelController* model)
 {
-    SystemInterruptController_t* cascade = GetInterruptControllerByLine((int)model->FirstSlot);
-    struct __BrcmL2Controller*   backend = cascade->Cascade.Context;
+    SystemInterruptController_t* cascade = InterruptControllerLookupByLine((int)model->FirstSlot);
+    struct __BrcmL2Controller*   backend = cascade->Line.Context;
     struct __TestChild*          focus;
     struct __Expected            expected;
     uint32_t                     enabledMask;
@@ -673,7 +687,7 @@ __TestFlows(struct __ModelController* model)
     CHECK(model->Mask == (enabledMask | focusBit));
 
     // The other CPU enables it again.
-    CHECK(g_brcmL2Operations.SetEnabled(backend, (int)focus->Line, 1) == OS_EOK);
+    CHECK(g_brcmL2Operations.SetEnabled(backend, __ControllerLine((int)focus->Line), 1) == OS_EOK);
     expected.Count = 0;
     __Expect(&expected, ModelWrite, __MaskClear(model), focusBit);
     __CheckEvents(model, &expected);
@@ -729,7 +743,7 @@ __TestFlows(struct __ModelController* model)
 }
 
 // Makes each step of the start fail once. A failed start leaves no parent
-// reservation, no cascade controller and no allocation behind.
+// reservation, no line controller and no allocation behind.
 static void
 __TestFailures(
     _In_ const DeviceTree_t* tree,
@@ -744,7 +758,7 @@ __TestFailures(
 
     // Fail each allocation of the start in turn, until the start makes no
     // more allocations and succeeds. It makes at least three: the
-    // controller, the parent reservation and the cascade controller.
+    // controller, the parent reservation and the line controller.
     CHECK(g_modelCount == 1 && model->Outcome == ModelStart && warnings == 0);
     for (failure = 1;; failure++) {
         __ResetModels();
@@ -788,9 +802,9 @@ __TestFailures(
     CHECK(atomic_load(&__TableEntry(model->Parent)->Descriptor) == NULL);
     CHECK(g_liveDescriptors == baseline);
 
-    // Another cascade controller has the phandle already. The parent is
-    // disabled and removed again.
-    CHECK(CreateInterruptCascadeController(model->Phandle, 1200, 4, &g_brcmL2Operations, NULL) == OS_EOK);
+    // Another line controller has the phandle already. The parent is disabled and
+    // removed again.
+    CHECK(InterruptControllerCreate(model->Phandle, 1200, 4, &g_brcmL2Operations, NULL) == OS_EOK);
     __ResetModels();
     Arm64BrcmL2Initialize(tree, gicId, 1020);
     CHECK(atomic_load(&__TableEntry(model->Parent)->Descriptor) == NULL);
@@ -868,7 +882,7 @@ main(int argc, char** argv)
         __ParseController(argv[i]);
     }
 
-    // The board has registered the GIC before the cascade controllers start.
+    // The board has registered the GIC before the L2 controllers start.
     // It has the parent lines and stays the first controller of the list.
     CHECK(__CreateLineController(gic->Phandle, 0, 1020) == OS_EOK);
     g_gicController = g_interruptControllers;

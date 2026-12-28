@@ -31,7 +31,12 @@
  *   connect <controller> pin=<pin> flags=<flags> line=<gsiv>
  *   disconnect <controller> pin=<pin> <status>
  *   bind id=<id>
+ *   pci-enable <path>
  *   io destroy id=<id>
+ *
+ * A PCI function can enable a controller for the path of its ACPI node
+ * (TestPciEnable). The PCI bus writes the record itself and only asks this bus to
+ * release the waiting devices (bus/pci/acpi-node.c).
  *
  * It also answers the bound driver's manifest: the option
  * windows=<path>:<address>:<length> gives the driver of that device one
@@ -301,6 +306,38 @@ TestRunJobs(void)
         g_jobs[i](NULL, NULL);
     }
     g_jobCount = 0;
+}
+
+// The driver of a PCI function enables the I2C controller of its ACPI node, as
+// PciAcpiNodeController does. The function has no device on this bus, and the ID that a
+// connection answers is that of the function.
+#define TEST_PCI_FUNCTION 0x900
+
+// pci-early=<path>: the enable comes while the bus is being published.
+const char* g_pciEarlyPath;
+
+void
+TestPciEnable(const char* path)
+{
+    for (int i = 0; i < TEST_MAX_CONTROLLERS; i++) {
+        if (g_controllers[i].Path[0] == '\0') {
+            snprintf(g_controllers[i].Path, sizeof(g_controllers[i].Path), "%s", path);
+            g_controllers[i].Kinds = DEVICE_CONTROLLER_I2C;
+            g_controllers[i].DeviceId = TEST_PCI_FUNCTION;
+            break;
+        }
+    }
+    __Print("pci-enable %s\n", path);
+    AcpiConnectionsReleaseWaiting(path);
+    TestRunJobs();
+}
+
+void
+TestPciEnableAtPublication(void)
+{
+    if (g_pciEarlyPath != NULL) {
+        TestPciEnable(g_pciEarlyPath);
+    }
 }
 
 oserr_t

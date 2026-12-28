@@ -483,6 +483,18 @@ ArchMmuSyncCode(
     __AddEvent(__EventSync, memorySpace, address, length);
 }
 
+// No mapping of this test asks for zeroed pages.
+oserr_t
+ArchMmuZeroFrame(
+    _In_ paddr_t      frame,
+    _In_ unsigned int flags)
+{
+    (void)frame;
+    (void)flags;
+    assert(!"a page was zeroed that nobody asked for");
+    return OS_ENOTSUPPORTED;
+}
+
 oserr_t
 ArchMmuSetVirtualPages(
     _In_  MemorySpace_t* memorySpace,

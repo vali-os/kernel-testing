@@ -294,6 +294,14 @@ def irq(*numbers, edge=True, active_high=True, shared=False, wake=False):
     return b'\x23' + struct.pack('<HB', mask, flags)
 
 
+def irq_no_flags(*numbers):
+    """A legacy IRQNoFlags descriptor: edge triggered, active high, not shared."""
+    mask = 0
+    for number in numbers:
+        mask |= 1 << number
+    return b'\x22' + struct.pack('<H', mask)
+
+
 def generic_register(address, space=0):
     """A Generic Register descriptor, as the processor idle states use."""
     return b'\x82' + struct.pack('<HBBBBQ', 12, space, 32, 0, 3, address)

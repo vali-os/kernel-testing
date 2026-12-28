@@ -40,6 +40,7 @@ static unsigned int g_attributes[PAGE_COUNT];
 static int g_failAlloc;
 static unsigned int g_copyCalls;
 static unsigned int g_toUserCalls; // The part of g_copyCalls that wrote to user memory
+static unsigned int g_fillCalls;   // Pages that a copy filled
 static unsigned int g_attributeCalls;
 static unsigned int g_syncCalls;
 static int g_addressOnly;
@@ -50,11 +51,13 @@ static unsigned int g_logCalls;
 static unsigned int g_lockCalls;
 static unsigned int g_tryCalls;
 static unsigned int g_unlockCalls;
+static unsigned int g_contextCalls;
 static int g_mustNotSleep; // Set while a caller runs that must not block
 static oserr_t g_attributeStatus;
 static unsigned int g_codeSyncCalls;
 static uintptr_t g_codeSyncAddress;
 static size_t g_codeSyncLength;
+static int g_copyFails;
 static uint8_t g_table[] = { 1, 2, 3, 4 };
 
 SystemMachine_t* GetMachine(void) { return &g_machine; }
@@ -77,6 +80,7 @@ LookupGlobalHandle(
     _In_ HandleType_t type)
 {
     CHECK(globalHandleID == g_space.GroupGlobalHandleID && type == HandleTypeMSContext);
+    g_contextCalls++;
     return &g_context;
 }
 
@@ -184,28 +188,73 @@ ArchMmuGetPageAttributes(
     return OS_EOK;
 }
 
-void
+// Plays the routines of the architecture with the page fault handler behind them. The copy
+// ends at the first page that the program itself could not use. A page that was never
+// touched is filled when that is allowed. What was copied until then stays.
+static oserr_t
+__CopyByPage(
+    _Out_ uint8_t*       destination,
+    _In_  const uint8_t* source,
+    _In_  size_t         length,
+    _In_  bool           toUser,
+    _In_  bool           mayFill)
+{
+    uintptr_t user = (uintptr_t)(toUser ? destination : source);
+
+    // Filling a page can sleep, and it takes the lock. Without filling, the caller has
+    // checked the pages, and the lock keeps them.
+    CHECK(mayFill ? (!g_locked && !g_mustNotSleep) : g_locked);
+    g_copyCalls++;
+    if (g_copyFails) {
+        // A page went away in the middle.
+        memcpy(destination, source, length / 2);
+        return OS_EINVALPARAMS;
+    }
+    if (g_addressOnly) {
+        return OS_EOK;
+    }
+    for (size_t i = 0; i < length; i++) {
+        unsigned int* attributes = &g_attributes[(user + i - USER_BASE) / PAGE_BYTES];
+
+        CHECK(user + i >= USER_BASE && user + i < USER_END);
+        if (*attributes == NO_TABLE || !(*attributes & MAPPING_USERSPACE) ||
+            (toUser && (*attributes & MAPPING_READONLY))) {
+            return OS_EINVALPARAMS;
+        }
+        if (!(*attributes & MAPPING_COMMIT)) {
+            // Only a handler of the program can fill a trap page.
+            if (!mayFill || (*attributes & MAPPING_TRAPPAGE)) {
+                return OS_EINVALPARAMS;
+            }
+            memset(USER((user + i - USER_BASE) / PAGE_BYTES * PAGE_BYTES), 0, PAGE_BYTES);
+            *attributes |= MAPPING_COMMIT;
+            g_fillCalls++;
+        }
+        destination[i] = source[i];
+    }
+    return OS_EOK;
+}
+
+oserr_t
 ArchCopyFromUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length)
+    _In_  size_t      length,
+    _In_  bool        mayFill)
 {
-    CHECK(g_locked);
-    g_copyCalls++;
-    if (!g_addressOnly) {
-        memcpy(destination, source, length);
-    }
+    return __CopyByPage(destination, source, length, false, mayFill);
 }
 
-void
+oserr_t
 ArchCopyToUser(
     _Out_ void*       destination,
     _In_  const void* source,
-    _In_  size_t      length)
+    _In_  size_t      length,
+    _In_  bool        mayFill)
 {
     // The kernel has two routines, as each one uses its own access checks.
     g_toUserCalls++;
-    ArchCopyFromUser(destination, source, length);
+    return __CopyByPage(destination, source, length, true, mayFill);
 }
 
 // The real AArch64 hook looks up the frame of every page. It must only see
@@ -358,34 +407,21 @@ __TestCopies(void)
     CHECK(MemorySpaceCopyFromUser(copy, USER(0), 0) == OS_EINVALPARAMS);
     CHECK(MemorySpaceCopyToUser(USER(0), copy, 0) == OS_EINVALPARAMS);
     g_attributeStatus = OS_EUNKNOWN;
-    CHECK(MemorySpaceCopyToUser(USER(0), copy, sizeof(copy)) == OS_EUNKNOWN);
+    CHECK(MemorySpaceTryCopyToUser(USER(0), copy, sizeof(copy)) == OS_EUNKNOWN);
     g_attributeStatus = OS_ENOENT;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(0), sizeof(copy)) == OS_EINVALPARAMS);
+    CHECK(MemorySpaceTryCopyToUser(USER(0), copy, sizeof(copy)) == OS_EINVALPARAMS);
     g_attributeStatus = OS_EOK;
     CHECK(MemorySpaceCopyToUser(USER(sizeof(g_bytes) - 1), copy, sizeof(copy)) == OS_EINVALPARAMS);
 
-    // The second page is rejected before the valid first byte is changed.
+    // A kernel thread has no process, so no address is its user memory.
     calls = g_copyCalls;
-    g_bytes[4095] = 0x55;
-    g_attributes[1] |= MAPPING_READONLY;
-    CHECK(MemorySpaceCopyToUser(USER(4095), copy, sizeof(copy)) == OS_EINVALPARAMS);
-    CHECK(g_bytes[4095] == 0x55 && g_copyCalls == calls);
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EOK);
-    g_attributes[1] = 0;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_attributes[1] = MAPPING_USERSPACE;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_attributes[1] = MAPPING_COMMIT;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_TRAPPAGE;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_DEVICE;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EINVALPARAMS);
-    CHECK(MemorySpaceCopyToUser(USER(4095), copy, sizeof(copy)) == OS_EINVALPARAMS);
-    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_NOCACHE;
-    CHECK(MemorySpaceCopyFromUser(copy, USER(4095), sizeof(copy)) == OS_EOK);
-    CHECK(MemorySpaceCopyToUser(USER(4095), copy, sizeof(copy)) == OS_EOK);
-    g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;
+    g_space.GroupGlobalHandleID = UUID_INVALID;
+    CHECK(MemorySpaceCopyFromUser(copy, USER(0), sizeof(copy)) == OS_EINVALPARAMS);
+    CHECK(MemorySpaceCopyToUser(USER(0), copy, sizeof(copy)) == OS_EINVALPARAMS);
+    CHECK(MemorySpaceTryCopyToUser(USER(0), copy, sizeof(copy)) == OS_EINVALPARAMS);
+    CHECK(MemorySpaceSyncUserCode(USER(0), sizeof(copy)) == OS_EINVALPARAMS);
+    g_space.GroupGlobalHandleID = 1;
+    CHECK(g_copyCalls == calls);
 
     // Small and unaligned copies must work even when the heap cannot allocate.
     g_failAlloc = 1;
@@ -406,22 +442,32 @@ __ResetWork(void)
     g_attributeCalls = 0;
     g_copyCalls = 0;
     g_toUserCalls = 0;
+    g_fillCalls = 0;
+    g_contextCalls = 0;
 }
 
-// Checks the work of one copy: the lock is taken and given back once, and each page of
-// the range is looked up once. The stand-ins refuse a call into the allocation records.
-// The bytes go through the arch routine for the direction of the copy.
+// Checks the work of a copy that can sleep: one call of the arch routine for its direction.
+// It takes no lock, and looks up no page and no handle.
 static void
-__ExpectWork(
-    _In_ size_t       offset,
-    _In_ size_t       length,
-    _In_ unsigned int lockCalls,
-    _In_ unsigned int tryCalls,
+__ExpectOnlyCopy(
     _In_ unsigned int toUserCalls)
 {
-    CHECK(g_lockCalls == lockCalls && g_tryCalls == tryCalls && g_unlockCalls == 1);
+    CHECK(g_lockCalls == 0 && g_tryCalls == 0 && g_unlockCalls == 0);
+    CHECK(g_attributeCalls == 0 && g_contextCalls == 0);
+    CHECK(g_copyCalls == 1 && g_toUserCalls == toUserCalls);
+}
+
+// Checks the work of the copy that cannot sleep: the lock is taken and given back once, and
+// each page of the range is looked up once. The stand-ins refuse a call into the
+// allocation records.
+static void
+__ExpectTryWork(
+    _In_ size_t       offset,
+    _In_ size_t       length)
+{
+    CHECK(g_lockCalls == 0 && g_tryCalls == 1 && g_unlockCalls == 1);
     CHECK(g_attributeCalls == (offset + length - 1) / PAGE_BYTES - offset / PAGE_BYTES + 1);
-    CHECK(g_copyCalls == 1 && g_toUserCalls == toUserCalls && !g_locked);
+    CHECK(g_copyCalls == 1 && g_toUserCalls == 1 && g_fillCalls == 0 && !g_locked);
 }
 
 static uint8_t g_kernelBytes[PAGE_COUNT * PAGE_BYTES];
@@ -463,7 +509,7 @@ __ExpectCopied(
     __FillKernelBytes(1);
     __ResetWork();
     CHECK(MemorySpaceCopyToUser(USER(offset), g_kernelBytes, length) == OS_EOK);
-    __ExpectWork(offset, length, 1, 0, 1);
+    __ExpectOnlyCopy(1);
     __ExpectUserBytes(offset, length);
 
     memset(g_bytes, 0xEE, sizeof(g_bytes));
@@ -472,30 +518,35 @@ __ExpectCopied(
     g_mustNotSleep = 1;
     CHECK(MemorySpaceTryCopyToUser(USER(offset), g_kernelBytes, length) == OS_EOK);
     g_mustNotSleep = 0;
-    __ExpectWork(offset, length, 0, 1, 1);
+    __ExpectTryWork(offset, length);
     __ExpectUserBytes(offset, length);
 
     memset(copy, 0, sizeof(copy));
     __ResetWork();
     CHECK(MemorySpaceCopyFromUser(copy, USER(offset), length) == OS_EOK);
-    __ExpectWork(offset, length, 1, 0, 0);
+    __ExpectOnlyCopy(0);
     CHECK(memcmp(copy, g_kernelBytes, length) == 0);
     for (size_t i = length; i < sizeof(copy); i++) {
         CHECK(copy[i] == 0);
     }
 }
 
-// Expects both copies to user memory to refuse a range before they write a byte.
+// Expects both copies to user memory to fail at the bad page. The one that can sleep leaves
+// what it wrote before that page. The other one refuses the range before it writes a byte.
 static void
 __ExpectRefusedWrite(
     _In_ size_t offset,
-    _In_ size_t length)
+    _In_ size_t length,
+    _In_ size_t badPage)
 {
     memset(g_bytes, 0xEE, sizeof(g_bytes));
+    __FillKernelBytes(3);
     __ResetWork();
     CHECK(MemorySpaceCopyToUser(USER(offset), g_kernelBytes, length) == OS_EINVALPARAMS);
-    CHECK(g_copyCalls == 0 && !g_locked && g_lockCalls == 1 && g_unlockCalls == 1);
+    __ExpectOnlyCopy(1);
+    __ExpectUserBytes(offset, badPage * PAGE_BYTES > offset ? badPage * PAGE_BYTES - offset : 0);
 
+    memset(g_bytes, 0xEE, sizeof(g_bytes));
     __ResetWork();
     g_mustNotSleep = 1;
     CHECK(MemorySpaceTryCopyToUser(USER(offset), g_kernelBytes, length) == OS_EINVALPARAMS);
@@ -514,9 +565,11 @@ __ExpectRefusedRead(
     memset(copy, 0x33, sizeof(copy));
     __ResetWork();
     CHECK(MemorySpaceCopyFromUser(copy, USER(offset), length) == OS_EINVALPARAMS);
-    CHECK(g_copyCalls == 0 && !g_locked && g_lockCalls == 1 && g_unlockCalls == 1);
+    __ExpectOnlyCopy(0);
+
+    // Nothing of the program stays in the kernel buffer.
     for (size_t i = 0; i < sizeof(copy); i++) {
-        CHECK(copy[i] == 0x33);
+        CHECK(copy[i] == (i < length ? 0 : 0x33));
     }
 }
 
@@ -558,7 +611,7 @@ __TestNeighbours(void)
         __ExpectCopied(ranges[i].Offset, ranges[i].Length);
     }
 
-    // The code sync checks its range in the same way.
+    // The code sync checks its range as the copy that cannot sleep does.
     __ResetWork();
     CHECK(MemorySpaceSyncUserCode(USER(PAGE_BYTES + 5), 5 * PAGE_BYTES) == OS_EOK);
     CHECK(g_codeSyncAddress == USER_BASE + PAGE_BYTES + 5 && g_codeSyncLength == 5 * PAGE_BYTES);
@@ -569,12 +622,10 @@ static void
 __TestRefusedPages(void)
 {
     static const unsigned int refused[] = {
-        0,                             // A hole
-        NO_TABLE,                      // A hole without a page table
-        MAPPING_USERSPACE,             // Reserved, never touched
-        MAPPING_COMMIT,                // Kernel page
-        USED_PAGE | MAPPING_TRAPPAGE,  // Trap page
-        USED_PAGE | MAPPING_DEVICE     // Device registers
+        0,                                    // A hole
+        NO_TABLE,                             // A hole without a page table
+        MAPPING_COMMIT,                       // Kernel page
+        MAPPING_USERSPACE | MAPPING_TRAPPAGE  // Only a handler of the program can fill it
     };
     static const size_t positions[] = { 1, 2, 3, 4, 5 };
     const size_t        offset = PAGE_BYTES + 9;
@@ -586,17 +637,17 @@ __TestRefusedPages(void)
         for (size_t j = 0; j < sizeof(refused) / sizeof(refused[0]); j++) {
             __SetNeighbours();
             g_attributes[positions[i]] = refused[j];
-            __ExpectRefusedWrite(offset, length);
+            __ExpectRefusedWrite(offset, length, positions[i]);
             __ExpectRefusedRead(offset, length);
         }
 
         // A read-only page can be the source of a copy and never its target.
         __SetNeighbours();
         g_attributes[positions[i]] |= MAPPING_READONLY;
-        __ExpectRefusedWrite(offset, length);
+        __ExpectRefusedWrite(offset, length, positions[i]);
         __ResetWork();
         CHECK(MemorySpaceCopyFromUser(g_kernelBytes, USER(offset), length) == OS_EOK);
-        __ExpectWork(offset, length, 1, 0, 0);
+        __ExpectOnlyCopy(0);
     }
 
     // A bad page next to the range does not matter.
@@ -606,6 +657,46 @@ __TestRefusedPages(void)
     __ExpectCopied(offset, length);
     g_attributes[0] = USED_PAGE;
     g_attributes[1] = USED_PAGE;
+    g_attributes[2] = 0;
+}
+
+// Pages that the program could use, and that the copy which cannot sleep refuses.
+static void
+__TestPagesOfTheProgram(void)
+{
+    static const unsigned int pages[] = {
+        MAPPING_USERSPACE,             // Reserved, never touched
+        USED_PAGE | MAPPING_TRAPPAGE,  // A handler of the program has filled it
+        USED_PAGE | MAPPING_DEVICE     // Device registers of a driver
+    };
+    uint8_t copy[32];
+
+    for (size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
+        for (int toUser = 0; toUser < 2; toUser++) {
+            __SetNeighbours();
+            memset(g_bytes, 0, sizeof(g_bytes));
+            memset(copy, 0x44, sizeof(copy));
+            g_attributes[1] = pages[i];
+            __ResetWork();
+            g_mustNotSleep = 1;
+            CHECK(MemorySpaceTryCopyToUser(USER(PAGE_BYTES - 8), copy, sizeof(copy)) == OS_EINVALPARAMS);
+            g_mustNotSleep = 0;
+            CHECK(g_copyCalls == 0 && g_fillCalls == 0 && g_attributes[1] == pages[i]);
+            CHECK(MemorySpaceSyncUserCode(USER(PAGE_BYTES - 8), sizeof(copy)) == OS_EINVALPARAMS);
+
+            __ResetWork();
+            if (toUser) {
+                CHECK(MemorySpaceCopyToUser(USER(PAGE_BYTES - 8), copy, sizeof(copy)) == OS_EOK);
+                CHECK(g_bytes[PAGE_BYTES] == 0x44 && g_bytes[PAGE_BYTES + 24] == 0);
+            } else {
+                CHECK(MemorySpaceCopyFromUser(copy, USER(PAGE_BYTES - 8), sizeof(copy)) == OS_EOK);
+                CHECK(copy[0] == 0 && copy[31] == 0);
+            }
+            __ExpectOnlyCopy(toUser);
+            CHECK(g_fillCalls == (pages[i] == MAPPING_USERSPACE) && (g_attributes[1] & MAPPING_COMMIT));
+        }
+    }
+    __SetNeighbours();
     g_attributes[2] = 0;
 }
 
@@ -708,13 +799,13 @@ __TestAddressRanges(void)
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x1fff, 2) == OS_EOK);
     CHECK(MemorySpaceCopyToUser((void*)UINTPTR_MAX, &byte, 1) == OS_EOK);
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)UINTPTR_MAX, 1) == OS_EOK);
-    calls = g_attributeCalls;
+    calls = g_copyCalls;
     CHECK(MemorySpaceCopyToUser((void*)UINTPTR_MAX, &byte, 2) == OS_EINVALPARAMS);
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x3000, 1) == OS_EINVALPARAMS);
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x2fff, 2) == OS_EINVALPARAMS);
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x0000800000001000ULL, 1) == OS_EINVALPARAMS);
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x1000, SIZE_MAX) == OS_EINVALPARAMS);
-    CHECK(g_attributeCalls == calls);
+    CHECK(g_copyCalls == calls);
     g_machine.MemoryMap.UserHeap.Start = 0x3000;
     CHECK(MemorySpaceCopyFromUser(&byte, (void*)0x1fff, 4098) == OS_EINVALPARAMS);
     g_addressOnly = 0;
@@ -785,6 +876,30 @@ __TestCodeSync(void)
     g_attributes[0] = MAPPING_USERSPACE | MAPPING_COMMIT;
 }
 
+// The copy fails in the middle, as another thread took a page away. A read must leave nothing
+// of the program in the kernel buffer. A write leaves what it wrote.
+static void
+__TestFailedCopies(void)
+{
+    uint8_t copy[8];
+    size_t  i;
+
+    g_copyFails = 1;
+    memset(g_bytes, 0x55, 64);
+    memset(copy, 0xAA, sizeof(copy));
+    CHECK(MemorySpaceCopyFromUser(copy, USER(0), sizeof(copy) - 1) == OS_EINVALPARAMS && !g_locked);
+    for (i = 0; i < sizeof(copy) - 1; i++) {
+        CHECK(copy[i] == 0);
+    }
+    CHECK(copy[sizeof(copy) - 1] == 0xAA);
+
+    memset(copy, 0xAA, sizeof(copy));
+    CHECK(MemorySpaceCopyToUser(USER(0), copy, sizeof(copy)) == OS_EINVALPARAMS && !g_locked);
+    CHECK(MemorySpaceTryCopyToUser(USER(0), copy, sizeof(copy)) == OS_EINVALPARAMS && !g_locked);
+    CHECK(copy[0] == 0xAA && g_bytes[0] == 0xAA && g_bytes[sizeof(copy) - 1] == 0x55);
+    g_copyFails = 0;
+}
+
 int
 main(void)
 {
@@ -798,8 +913,10 @@ main(void)
     __TestCopies();
     __TestNeighbours();
     __TestRefusedPages();
+    __TestPagesOfTheProgram();
     __TestAddressRanges();
     __TestTryCopy();
+    __TestFailedCopies();
     __TestProtection();
     __TestCodeSync();
     g_attributes[1] = MAPPING_USERSPACE | MAPPING_COMMIT;

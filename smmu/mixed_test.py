@@ -11,6 +11,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import arm64_modules
+import x86_modules
 from dma_bound_test import ROOT, build_host_fixture
 
 WORKER = 'kernel/memory/dma/faults.c'
@@ -21,7 +22,7 @@ def compile_source(flags, original, target, replacement=None):
     """Keep private includes relative to the original source during mutation."""
     compile_flags = [flag for flag in flags if not flag.startswith('-Wl,')]
     compile_flags += arm64_modules.include_flags()
-    compile_flags += ['-I' + str(ROOT / 'kernel/arch/x86/iommu/include')]
+    compile_flags += x86_modules.include_flags('cpu', 'memory', 'iommu', 'vtd')
     # Vali prints uint64_t with %llx. The host typedef is unsigned long.
     # Both are 64 bits here. Keep format checks on generic DMA/SHM code.
     if original.startswith((arm64_modules.module_dir('smmu') + '/', 'kernel/arch/x86/iommu/')):

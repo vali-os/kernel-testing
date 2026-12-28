@@ -56,6 +56,31 @@ static char g_logs[32][256];
 static enum OSSysLogLevel g_levels[32];
 static unsigned int g_logCount;
 
+// A device below a root or below another device, for the lookup of the ACPI node of a
+// function. AdrStatus and StaStatus fail the method when they are set.
+struct Child {
+    uintptr_t   Handle;
+    uintptr_t   Parent;
+    UINT64      Adr;
+    ACPI_STATUS AdrStatus;
+    UINT64      Sta;
+    ACPI_STATUS StaStatus;
+    const char* Path;
+};
+
+static const struct Child* g_children;
+static unsigned int        g_childCount;
+static ACPI_STATUS         g_nameStatus = AE_OK;
+static ACPI_STATUS         g_nextStatus = AE_OK;
+
+static const struct Child* child(ACPI_HANDLE handle)
+{
+    for (unsigned int i = 0; i < g_childCount; i++) {
+        if (g_children[i].Handle == (uintptr_t)handle) return &g_children[i];
+    }
+    return NULL;
+}
+
 static struct Firmware* firmware(ACPI_HANDLE handle)
 {
     uintptr_t index = (uintptr_t)handle - ROOT_HANDLE;
@@ -95,6 +120,12 @@ const char* AcpiFormatException(ACPI_STATUS status) { (void)status; return "erro
 ACPI_STATUS AcpiGetName(ACPI_HANDLE handle, UINT32 type, ACPI_BUFFER* out)
 {
     assert(type == ACPI_FULL_PATHNAME && out->Length >= 12);
+    if (child(handle)) {
+        if (ACPI_FAILURE(g_nameStatus)) return g_nameStatus;
+        assert(strlen(child(handle)->Path) < out->Length);
+        strcpy(out->Pointer, child(handle)->Path);
+        return AE_OK;
+    }
     strcpy(out->Pointer, g_paths[firmware(handle) - g_firmware]);
     return AE_OK;
 }
@@ -107,6 +138,14 @@ ACPI_STATUS AcpiEvaluateObject(ACPI_HANDLE handle, ACPI_STRING name, ACPI_OBJECT
 {
     ACPI_OBJECT* object = out->Pointer;
     object->Type = ACPI_TYPE_INTEGER;
+    if (child(handle)) {
+        const struct Child* node = child(handle);
+        int                 isAdr = !strcmp(name, "_ADR");
+
+        assert(isAdr || !strcmp(name, "_STA"));
+        object->Integer.Value = isAdr ? node->Adr : node->Sta;
+        return isAdr ? node->AdrStatus : node->StaStatus;
+    }
     if (!strcmp(name, "_ADR")) { object->Integer.Value = (UINT64)(uintptr_t)handle << 16; return AE_OK; }
     if (!strcmp(name, "_STA")) { object->Integer.Value = firmware(handle)->Sta; return firmware(handle)->StaStatus; }
     if (!strcmp(name, "_SEG")) { object->Integer.Value = firmware(handle)->Segment; return firmware(handle)->SegmentStatus; }
@@ -144,6 +183,16 @@ ACPI_STATUS AcpiGetDevices(char* hid, ACPI_WALK_CALLBACK cb, void* context, void
 }
 ACPI_STATUS AcpiGetNextObject(ACPI_OBJECT_TYPE type, ACPI_HANDLE parent, ACPI_HANDLE previous, ACPI_HANDLE* next)
 {
+    if (g_children) {
+        unsigned int i = previous ? (unsigned int)(child(previous) - g_children) + 1 : 0;
+
+        assert(type == ACPI_TYPE_DEVICE);
+        if (ACPI_FAILURE(g_nextStatus)) return g_nextStatus;
+        for (; i < g_childCount; i++) {
+            if (g_children[i].Parent == (uintptr_t)parent) { *next = (void*)g_children[i].Handle; return AE_OK; }
+        }
+        return AE_NOT_FOUND;
+    }
     if (previous) return AE_NOT_FOUND;
     *next = (void*)2; return AE_OK;
 }
@@ -536,7 +585,7 @@ static void direct_dma(void)
     assert(result.Root.DmaStatus == OS_EOK && result.Root.Dma.Flags == ACPI_PCI_DMA_DIRECT);
 
     memset(&result, 0xa5, sizeof(result)); before = result;
-    query.Type = AcpiPciQueryMotherboard + 1;
+    query.Type = AcpiPciQueryNode + 1;
     assert(AcpiPciQuery(&query, &result) == OS_EINVALPARAMS);
     assert(!memcmp(&result, &before, sizeof(result)));
     query.Type = AcpiPciQueryRoot;
@@ -588,6 +637,111 @@ static void motherboard(void)
     assert(g_motherboardReads == 0 && AcpiPciQuery(&query, &result) == OS_EOOM);
 }
 
+// Asks for the node of a function behind bridges and expects status. On success the
+// path must be the expected one, and on failure the result must be unchanged.
+static union AcpiPciResult node_query(struct AcpiPciQuery query, oserr_t expected, const char* path)
+{
+    union AcpiPciResult result, before;
+
+    query.Type = AcpiPciQueryNode;
+    query.RootId = 1;
+    memset(&result, 0xa5, sizeof(result)); before = result;
+    assert(AcpiPciQuery(&query, &result) == expected);
+    if (expected != OS_EOK) assert(!memcmp(&result, &before, sizeof(result)));
+    else assert(!strcmp(result.Node.Path, path));
+    return result;
+}
+
+// The ACPI node of a function: the device below the node of its bus with the _ADR of
+// the function.
+static void function_nodes(void)
+{
+    static const struct Child children[] = {
+        {.Handle = 0x10, .Parent = ROOT_HANDLE, .AdrStatus = AE_NOT_FOUND, .Path = "\\_SB_.PCI0.FWCF"},
+        {.Handle = 0x11, .Parent = ROOT_HANDLE, .Adr = 0x00150000, .StaStatus = AE_NOT_FOUND, .Path = "\\_SB_.PCI0.I2C0"},
+        {.Handle = 0x12, .Parent = ROOT_HANDLE, .Adr = 0x00150001, .StaStatus = AE_NOT_FOUND, .Path = "\\_SB_.PCI0.I2C1"},
+        // A root port that _STA hides, with a device behind it.
+        {.Handle = 0x13, .Parent = ROOT_HANDLE, .Adr = 0x001C0000, .Sta = 0, .Path = "\\_SB_.PCI0.RP01"},
+        {.Handle = 0x14, .Parent = 0x13, .Adr = 0, .Sta = 0x0f, .Path = "\\_SB_.PCI0.RP01.PXSX"},
+        // Two devices with one _ADR. Firmware hides the first one.
+        {.Handle = 0x15, .Parent = ROOT_HANDLE, .Adr = 0x00190000, .Sta = 0, .Path = "\\_SB_.PCI0.UA0A"},
+        {.Handle = 0x16, .Parent = ROOT_HANDLE, .Adr = 0x00190000, .Sta = 3, .Path = "\\_SB_.PCI0.UA0B"},
+        // Two usable devices with one _ADR.
+        {.Handle = 0x17, .Parent = ROOT_HANDLE, .Adr = 0x001A0000, .Sta = 0x0f, .Path = "\\_SB_.PCI0.TWOA"},
+        {.Handle = 0x18, .Parent = ROOT_HANDLE, .Adr = 0x001A0000, .Sta = 0x0f, .Path = "\\_SB_.PCI0.TWOB"},
+        // Present but not enabled, enabled but not present, and a _STA that fails.
+        {.Handle = 0x19, .Parent = ROOT_HANDLE, .Adr = 0x001B0000, .Sta = 1, .Path = "\\_SB_.PCI0.OFF0"},
+        {.Handle = 0x1A, .Parent = ROOT_HANDLE, .Adr = 0x001B0001, .Sta = 2, .Path = "\\_SB_.PCI0.OFF1"},
+        {.Handle = 0x1B, .Parent = ROOT_HANDLE, .Adr = 0x001B0002, .Sta = 0x0f, .StaStatus = AE_ERROR,
+         .Path = "\\_SB_.PCI0.BAD0"},
+    };
+    static const struct Child broken[] = {
+        {.Handle = 0x10, .Parent = ROOT_HANDLE, .AdrStatus = AE_ERROR, .Path = "\\_SB_.PCI0.BAD1"},
+        {.Handle = 0x11, .Parent = ROOT_HANDLE, .Adr = 0x00150000, .StaStatus = AE_NOT_FOUND, .Path = "\\_SB_.PCI0.I2C0"},
+    };
+    static struct Child changed[] = {
+        {.Handle = 0x12, .Parent = ROOT_HANDLE, .Adr = 0x00150001, .StaStatus = AE_NOT_FOUND, .Path = "\\_SB_.PCI0.NEW1"},
+    };
+    union AcpiPciResult first, second;
+    unsigned int        allocations;
+
+    reset(); scan(0, 0); g_logCount = 0; g_routeCalls = 0;
+    allocations = g_allocations;
+    g_children = children; g_childCount = SIZEOF_ARRAY(children);
+    first = node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EOK, "\\_SB_.PCI0.I2C1");
+    assert(first.Node.Handle == (void*)0x12 && g_allocations == allocations + 1);
+
+    // The same node gives the same entry, so its path stays where it is.
+    second = node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EOK, "\\_SB_.PCI0.I2C1");
+    assert(second.Node.Path == first.Node.Path && g_allocations == allocations + 1);
+    second = node_query((struct AcpiPciQuery){.Address = {0x15, 0}}, OS_EOK, "\\_SB_.PCI0.I2C0");
+    assert(second.Node.Handle == (void*)0x11 && second.Node.Path != first.Node.Path);
+
+    // A function without a node, a hidden node, and the node behind a bridge. The bridge
+    // is found by its _ADR alone, as for the interrupt routes.
+    node_query((struct AcpiPciQuery){.Address = {0x16, 0}}, OS_ENOENT, NULL);
+    node_query((struct AcpiPciQuery){.Address = {0x1C, 0}}, OS_ENOENT, NULL);
+    node_query((struct AcpiPciQuery){.BridgeCount = 1, .Bridges = {{0x1C, 0}}}, OS_EOK, "\\_SB_.PCI0.RP01.PXSX");
+    node_query((struct AcpiPciQuery){.BridgeCount = 1, .Bridges = {{0x1D, 0}}}, OS_ENOENT, NULL);
+    node_query((struct AcpiPciQuery){.Address = {0x19, 0}}, OS_EOK, "\\_SB_.PCI0.UA0B");
+    node_query((struct AcpiPciQuery){.Address = {0x1A, 0}}, OS_EINVALPARAMS, NULL);
+    for (uint8_t i = 0; i < 3; i++) {
+        node_query((struct AcpiPciQuery){.Address = {0x1B, i}}, OS_ENOENT, NULL);
+    }
+
+    // Bad queries. A pin belongs to an interrupt query only.
+    node_query((struct AcpiPciQuery){.Address = {0x15, 1}, .Pin = 1}, OS_EINVALPARAMS, NULL);
+    node_query((struct AcpiPciQuery){.Address = {32, 0}}, OS_EINVALPARAMS, NULL);
+    node_query((struct AcpiPciQuery){.Address = {0x15, 8}}, OS_EINVALPARAMS, NULL);
+    assert(g_logCount == 0 && g_routeCalls == 0);
+
+    // No memory, and a path that can't be read. Neither leaves an entry behind.
+    allocations = g_allocations;
+    g_failAllocation = g_allocationCalls + 1;
+    node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EOOM, NULL);
+    g_failAllocation = 0;
+    g_nameStatus = AE_BUFFER_OVERFLOW;
+    node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EUNKNOWN, NULL);
+    g_nameStatus = AE_OK;
+    assert(g_logCount == 2 && g_allocations == allocations);
+
+    // A namespace error is no missing node.
+    g_nextStatus = AE_ERROR;
+    node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EUNKNOWN, NULL);
+    g_nextStatus = AE_OK;
+    g_children = broken; g_childCount = SIZEOF_ARRAY(broken);
+    node_query((struct AcpiPciQuery){.Address = {0x15, 0}}, OS_EUNKNOWN, NULL);
+
+    // A handle that ACPICA used again for another device gets an entry of its own, and
+    // the first path is still readable.
+    g_children = changed; g_childCount = SIZEOF_ARRAY(changed);
+    second = node_query((struct AcpiPciQuery){.Address = {0x15, 1}}, OS_EOK, "\\_SB_.PCI0.NEW1");
+    assert(second.Node.Handle == first.Node.Handle && !strcmp(first.Node.Path, "\\_SB_.PCI0.I2C1"));
+
+    g_children = NULL; g_childCount = 0;
+    while (g_pciNodes) { struct __PciNode* node = g_pciNodes; g_pciNodes = node->Next; TestFree(node); }
+}
+
 int main(void)
 {
     struct AcpiPciQuery query = { .Type = AcpiPciQueryRoot };
@@ -615,6 +769,7 @@ int main(void)
     bad_roots();
     no_memory();
     motherboard();
+    function_nodes();
     reset(); g_firmware[0].BbnStatus = AE_NOT_FOUND; g_firmware[0].StaStatus = AE_NOT_FOUND;
     g_firmware[0].SegmentStatus = AE_NOT_FOUND; g_firmware[0].Segment = 0; scan(0, 0); assert(rootCount() == 1);
     reset(); g_firmware[0].Sta = 0; scan(0, 0); assert(!g_pciRoots && g_logCount == 0);

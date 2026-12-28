@@ -29,6 +29,9 @@ ROOT = Path(__file__).resolve().parents[2]
 # stop that has to keep waiting to report so quickly.
 STOP_TIMEOUT_NANOSECONDS = "500000000ULL"
 
+# How long the stack worker waits for the ports to close when it stops in this test.
+CLOSE_TIMEOUT_MILLISECONDS = 2000
+
 # How long an interface query waits for the stack worker in this test.
 QUERY_TIMEOUT_MILLISECONDS = 1000
 
@@ -52,11 +55,12 @@ REGISTRY_FUNCTION = re.compile(r"^__EXTERN [\w ]+\n(NetworkAdapterRegistry\w+)\(
 OTHER_SOURCES = {
     "main.c": ROOT / "services/netd/main.c",
     "netadapter/registry_worker.h": ROOT / "testing/netadapter/registry_worker.h",
+    "registry.c": ROOT / "services/netd/adapters/registry/registry.c",
 }
 
 # Each mutation breaks one rule of the interface query, of the worker loop, of the
-# driver messages, of the start, of the hooks, of the device events or of the calls of
-# the acceptance suites, or one limit of the bridge: its name, the source in RUNTIME or
+# driver messages, of the start, of the stop with its close of the ports, of the hooks,
+# of the device events or of the calls of the acceptance suites, or one limit of the bridge: its name, the source in RUNTIME or
 # OTHER_SOURCES, the text to replace, which must appear exactly once, and the new
 # text.
 MUTATIONS = (
@@ -144,7 +148,7 @@ MUTATIONS = (
      "    if (connectAdapters) {", "    (void)connectAdapters;\n    {"),
     ("a failed start keeps the hooks", "runtime.c",
      "        // The hooks use the stack that is freed next.\n        NetworkAdapterRegistrySetHooks(NULL);\n", ""),
-    ("the hooks are removed while the worker runs", "runtime.c",
+    ("the thread that stops the runtime removes the hooks", "runtime.c",
      "    if (usched_job_join(runtime->Job, &exitCode) != 0) {",
      "    NetworkAdapterRegistrySetHooks(NULL);\n    if (usched_job_join(runtime->Job, &exitCode) != 0) {"),
     ("a stack that has stopped takes a function", "runtime.c",
@@ -204,6 +208,53 @@ MUTATIONS = (
      "        if (waited >= __STOP_TIMEOUT_NANOSECONDS) {", "        if (waited == 0) {"),
     ("the worker leaves before the stack is idle", "worker.c",
      "            oserr = NetCoreShutdown(runtime->Core);", "            (void)NetCoreShutdown(runtime->Core);\n            oserr = OS_EOK;"),
+    ("the worker leaves without closing the ports", "worker.c",
+     "            __StartClosingPorts();\n",
+     "            NetworkAdapterRegistrySetHooks(NULL);\n            break;\n"),
+    ("only the first port is closed", "worker.c",
+     "    while (NetworkAdapterRegistryNextOpenPort(&position, &device, &port)) {\n        oserr =",
+     "    if (NetworkAdapterRegistryNextOpenPort(&position, &device, &port)) {\n        oserr ="),
+    ("the worker leaves while a session is closing", "worker.c",
+     "NETWORK_RUNTIME_CLOSING && __IsDoneWithPorts(now, closeDeadline)) {",
+     "NETWORK_RUNTIME_CLOSING && closeDeadline != 0) {"),
+    ("the worker waits for the ports without a limit", "worker.c",
+     "    if (now != 0 && now < closeDeadline) {", "    if (closeDeadline != 0) {"),
+    ("the worker waits for the ports without a clock", "worker.c",
+     "    if (now != 0 && now < closeDeadline) {", "    if (now < closeDeadline) {"),
+    ("the ports that are still open are not logged", "worker.c",
+     "    __LogOpenPorts();\n    return true;", "    return true;"),
+    ("the hooks stay after a stop", "worker.c",
+     "    NetworkAdapterRegistrySetHooks(NULL);\n    while (", "    while ("),
+    ("the worker closes the ports while a faulted bridge holds records", "worker.c",
+     "        if (state == NETWORK_RUNTIME_STOPPING && oserr == OS_EOK) {",
+     "        if (state == NETWORK_RUNTIME_STOPPING &&\n"
+     "            (oserr == OS_EOK || NetBridgeIsFaulted(NetCoreGetBridge(runtime->Core)))) {"),
+    ("a stop never finishes once the bridge was faulted", "worker.c",
+     "        if (state == NETWORK_RUNTIME_STOPPING && oserr == OS_EOK) {",
+     "        if (state == NETWORK_RUNTIME_STOPPING && oserr == OS_EOK &&\n"
+     "            !NetBridgeIsFaulted(NetCoreGetBridge(runtime->Core))) {"),
+    ("the thread that stops the runtime closes the ports", "runtime.c",
+     "        thrd_sleep(&(struct timespec) { .tv_nsec = __STOP_POLL_NANOSECONDS }, NULL);\n",
+     "        for (uint32_t position = 0, port = 0, device = 0;\n"
+     "             NetworkAdapterRegistryNextOpenPort(&position, &device, &port);) {\n"
+     "            NetworkAdapterRegistryClose(device, port);\n        }\n"
+     "        thrd_sleep(&(struct timespec) { .tv_nsec = __STOP_POLL_NANOSECONDS }, NULL);\n"),
+    ("a stop does not log the fault of the bridge", "runtime.c",
+     "        ERROR(\"NET-RUNTIME: the bridge is faulted", "        TRACE(\"NET-RUNTIME: the bridge is faulted"),
+    ("a quarantined port is not closed", "registry.c",
+     "    if (entry->State == ADAPTER_ENTRY_ATTACHED || entry->PendingDriver",
+     "    if ((entry->State == ADAPTER_ENTRY_ATTACHED && entry->Adapter->State != NET_ADAPTER_QUARANTINED) ||\n"
+     "        entry->PendingDriver"),
+    ("a port that waits for its driver is not closed", "registry.c",
+     "    if (entry->State == ADAPTER_ENTRY_ATTACHED || entry->PendingDriver != UUID_INVALID) {",
+     "    if (entry->State == ADAPTER_ENTRY_ATTACHED) {"),
+    ("a quarantined port counts as open", "registry.c",
+     "           entry->Adapter->State != NET_ADAPTER_FAILED &&\n"
+     "           entry->Adapter->State != NET_ADAPTER_QUARANTINED;\n",
+     "           entry->Adapter->State != NET_ADAPTER_FAILED;\n"),
+    ("a closed session with a held packet counts as open", "registry.c",
+     "    return entry->Adapter->State != NET_ADAPTER_CLOSED &&\n           entry->Adapter->State != NET_ADAPTER_FAILED &&\n",
+     "    return entry->Adapter->State != NET_ADAPTER_FAILED &&\n"),
     ("a failed start closes the events of the registry", "runtime.c",
      "    // The worker never ran, so nothing outside this function has seen the stack.\n    __DestroyUnstartedCore(runtime);\n",
      "    __DestroyUnstartedCore(runtime);\n    __CloseEvents(runtime);\n"),
@@ -217,6 +268,7 @@ MUTATIONS = (
 
 # The mutations that call the registry from a wrong thread while the worker uses it.
 RACES = (
+    "the thread that stops the runtime closes the ports",
     "a discovery calls the registry on the server loop",
     "a removal calls the registry on the server loop",
 )
@@ -224,7 +276,7 @@ RACES = (
 # The production sources of the stack, by layer/directory.
 STACK = {
     "base/types": ["netaddr"],
-    "base/util": ["slot", "indexlist", "ring", "timer", "scheduler"],
+    "base/util": ["slot", "indexlist", "timer", "scheduler"],
     "base/packet": ["context", "storage", "packet", "builder", "metadata", "checksum", "frame"],
     "routing/tables": ["interface", "route", "address"],
     "routing/output": ["neighbor", "output", "output-select", "output-send"],
@@ -299,6 +351,8 @@ def build(directory, sanitizers, mutated=None, options=()):
                "-Wno-sign-compare", "-Wno-format", "-fsanitize=" + sanitizers, "-fno-sanitize-recover=all",
                "-fno-omit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-DVALI", "-DTIME_MONOTONIC=2", "-fasm-blocks", "-DSERVICEAPI=static inline",
                "-DSERVICEABI=", "-DNET_CORE_TEST_HOOKS", "-D__STOP_TIMEOUT_NANOSECONDS=" + STOP_TIMEOUT_NANOSECONDS,
+               f"-DCLOSE_TIMEOUT_MILLISECONDS={CLOSE_TIMEOUT_MILLISECONDS}",
+               f"-D__CLOSE_TIMEOUT_NANOSECONDS={CLOSE_TIMEOUT_MILLISECONDS * 1000000}ULL",
                f"-DQUERY_TIMEOUT_MILLISECONDS={QUERY_TIMEOUT_MILLISECONDS}",
                f"-D__QUERY_TIMEOUT_MICROSECONDS={QUERY_TIMEOUT_MILLISECONDS * 1000}ULL",
                f"-DNET_TEST_CALL_TIMEOUT_MILLISECONDS={CALL_TIMEOUT_MILLISECONDS}", *options]

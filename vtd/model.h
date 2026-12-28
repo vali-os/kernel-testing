@@ -83,6 +83,8 @@
 #define VTD_MODEL_COHERENT     0x1U // The coherency bit of the extended capability register is set.
 #define VTD_MODEL_CACHING_MODE 0x2U // Caching mode, as with QEMU's caching-mode=on.
 #define VTD_MODEL_39BIT        0x4U // 39-bit addresses and 3 level tables only, as with QEMU's aw-bits=39.
+#define VTD_MODEL_57BIT        0x8U // The unit also lists 5 level tables.
+#define VTD_MODEL_NO_PASS      0x10U // The unit can't pass a device through (extended capability bit 6 is clear).
 
 // The direction of a device access.
 enum VTDModelAccess {
@@ -217,6 +219,44 @@ typedef struct VTDModelFaults {
     uint32_t Reads;
 } VTDModelFaults_t;
 
+// Register writes that the model keeps, enough for a start.
+#define VTD_MODEL_WRITE_ENTRIES 32U
+
+// One register write of the backend.
+typedef struct VTDModelWriteEntry {
+    uint32_t Offset;
+    uint64_t Value;
+} VTDModelWriteEntry_t;
+
+/**
+ * @brief What the model knows about functions that are passed through.
+ *
+ * The test fills RequesterIDs and Count with the functions that the unit must
+ * pass through at its start. When the backend gives the unit the root table, the
+ * tables must hold a complete pass through entry for each of them and nothing
+ * else. With Count 0 the root table must be empty.
+ * These entries have domain ID 1. While Count is not 0, no other entry may use it.
+ */
+typedef struct VTDModelPassThrough {
+    uint32_t Count;
+    uint16_t RequesterIDs[VTD_MAX_PASS_THROUGH];
+} VTDModelPassThrough_t;
+
+/**
+ * @brief A device that sends reads all the time.
+ *
+ * While Running is true and translation is on, every barrier and every cache
+ * flush of the backend sends one read of Address from RequesterID. Answers holds
+ * one letter for each change of the answer: 'u' when the read went to Address
+ * itself, 't' when it went to another address, 'r' when it was refused.
+ */
+typedef struct VTDModelProbe {
+    bool     Running;
+    uint16_t RequesterID;
+    uint64_t Address;
+    char     Answers[16];
+} VTDModelProbe_t;
+
 /**
  * @brief State of the model unit.
  *
@@ -243,29 +283,35 @@ typedef struct VTDModelFaults {
  * cache flush of the backend reads the context entry of WatchRequester as
  * the unit sees it, and asserts that it is either not present or complete.
  * A context entry that the unit could see half written stops the test.
+ *
+ * WriteLog holds the first register writes since the model was reset, in order.
+ * Writes counts all of them.
  */
 typedef struct VTDModel {
-    uint32_t         Registers[VTD_MODEL_REGISTER_LENGTH / 4U];
-    uint64_t         Now;
-    uint64_t         TimeStep;
-    uint64_t         AllocationDelayNs;
-    bool             Clock;
-    uint32_t         StatusDelay;
-    uint32_t         HeldStatus;
-    bool             CommandPending;
-    uint32_t         PendingStatus;
-    uint32_t         RemainingReads;
-    bool             RootAddressWritten;
-    uint32_t         Writes;
-    uint32_t         CommandWrites;
-    uint32_t         TailWrites;
-    uint32_t         Barriers;
-    bool             BarrierAfterAccess;
-    bool             Watch;
-    uint16_t         WatchRequester;
-    VTDModelQueue_t  Queue;
-    VTDModelCaches_t Caches;
-    VTDModelFaults_t Faults;
+    uint32_t              Registers[VTD_MODEL_REGISTER_LENGTH / 4U];
+    uint64_t              Now;
+    uint64_t              TimeStep;
+    uint64_t              AllocationDelayNs;
+    bool                  Clock;
+    uint32_t              StatusDelay;
+    uint32_t              HeldStatus;
+    bool                  CommandPending;
+    uint32_t              PendingStatus;
+    uint32_t              RemainingReads;
+    bool                  RootAddressWritten;
+    uint32_t              Writes;
+    uint32_t              CommandWrites;
+    uint32_t              TailWrites;
+    uint32_t              Barriers;
+    bool                  BarrierAfterAccess;
+    bool                  Watch;
+    uint16_t              WatchRequester;
+    VTDModelQueue_t       Queue;
+    VTDModelCaches_t      Caches;
+    VTDModelFaults_t      Faults;
+    VTDModelPassThrough_t PassThrough;
+    VTDModelProbe_t       Probe;
+    VTDModelWriteEntry_t  WriteLog[VTD_MODEL_WRITE_ENTRIES];
 } VTDModel_t;
 
 extern VTDModel_t g_vtdModel;
@@ -286,6 +332,8 @@ extern char   g_lastError[512];
 extern char   g_firstError[512];
 extern size_t g_debugLines;
 extern char   g_lastDebug[512];
+extern size_t g_warnings;
+extern char   g_lastWarning[512];
 
 /**
  * @brief Resets registers, the queue and the caches to the QEMU defaults.
@@ -320,9 +368,15 @@ void VTDModelSetFaultRecords(uint32_t count);
  * unit in caching mode also caches "not present" answers. A refused access is
  * recorded in the fault records (VTDModelFaults_t).
  *
+ * A pass through entry (translation type 2) answers with the device address and
+ * is cached like any other entry. QEMU does not keep the translations of such an
+ * entry in its IOTLB. The model does, tagged with the domain ID of the entry, so a
+ * missing IOTLB invalidation shows.
+ *
  * Asserts on a context entry the backend never writes: fault processing
- * turned off, a translation type other than 0, or domain ID 0 or a domain ID
- * above the unit's count.
+ * turned off, a translation type other than 0 and 2, domain ID 0 or a domain ID
+ * above the unit's count. A pass through entry must also have no table address
+ * and the largest table depth of the unit, and the unit must support it.
  *
  * @param requesterID   PCI requester ID of the device.
  * @param deviceAddress Address the device sends.
@@ -381,6 +435,12 @@ VTDUnit_t* VTDModelStart(void);
 // VTDModelBegin, the options (VTD_MODEL_COHERENT and the others) applied to
 // the registers, and VTDModelStart.
 VTDUnit_t* VTDModelStartWith(unsigned int options);
+// The same, with a list of count functions that the unit passes through.
+VTDUnit_t* VTDModelStartPassThrough(unsigned int options, const uint16_t* requesterIDs, uint32_t count);
+// The first two steps of VTDModelStartWith.
+void VTDModelBeginWith(unsigned int options);
+// Lets the model expect these functions at the start of the unit.
+void VTDModelExpectPassThrough(const uint16_t* requesterIDs, uint32_t count);
 // Runs test in a child process, for a unit whose memory stays pinned.
 void VTDModelPinned(void (*test)(void));
 // Number of pages of the unit's table memory pool that are allocated.
@@ -400,11 +460,13 @@ VTDMapping_t* VTDModelMap(VTDSpace_t* space, uint64_t deviceAddress, uint64_t ph
 // Removes and destroys a mapping made by VTDModelMap.
 void VTDModelUnmap(VTDSpace_t* space, VTDMapping_t* mapping);
 
-// Test groups (backend_test.c, table_test.c, context_test.c, fault_test.c).
+// Test groups (backend_test.c, table_test.c, context_test.c, fault_test.c,
+// pass_through_test.c).
 void VTDUnitTests(void);
 void VTDQueueTests(void);
 void VTDTableTests(void);
 void VTDContextTests(void);
 void VTDFaultTests(void);
+void VTDPassThroughTests(void);
 
 #endif //!__VTD_TEST_MODEL_H__

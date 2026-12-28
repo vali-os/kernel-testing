@@ -20,7 +20,7 @@
  *   AArch64 hook (kernel/arch/aarch64/common/power-psci.c), built in
  *   system_power_psci.c.
  * - POWER_HOOK_X86: the shared code with the x86 hook
- *   (kernel/arch/x86/components/power.c), built in system_power_x86.c.
+ *   (kernel/arch/x86/power/power.c), built in system_power_x86.c.
  * - POWER_HOOK_RPI: the shared code with the Raspberry Pi hook
  *   (kernel/arch/aarch64/rpi/power.c), built in system_power_rpi.c with the
  *   real device tree code. The runner passes RPI_FIRMWARE_DIR, the bundled
@@ -182,7 +182,7 @@ LogAppendMessage(
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     TestStep(StepInterruptDisable);
     return 0;

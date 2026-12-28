@@ -15,8 +15,9 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  *
- * Host test for the release list of the stack worker (lifecycle.c), and for
- * what the stack tells its modules: interface events and the end of a pass.
+ * Host test for how the stack worker applies the reports of the adapters
+ * (lifecycle.c), and for what the stack tells its modules: interface events and the
+ * end of a pass.
  *
  * The bridge has a fixed number of bindings. The binding of an adapter instance
  * that is gone must be handed back, or the bridge runs out of them. It must not
@@ -34,6 +35,22 @@
 #define MAX_PORTS 4
 
 static uint64_t g_now = 100;
+
+// A test can make the removal of an interface fail. The runner links the calls of the
+// stack to the function below.
+static bool g_failRemove;
+
+oserr_t __real_NetInterfaceTableRemove(NetInterfaceTable_t* table, const NetInterfaceRef_t* ref);
+oserr_t __wrap_NetInterfaceTableRemove(NetInterfaceTable_t* table, const NetInterfaceRef_t* ref);
+
+oserr_t
+__wrap_NetInterfaceTableRemove(NetInterfaceTable_t* table, const NetInterfaceRef_t* ref)
+{
+    if (g_failRemove) {
+        return OS_EUNKNOWN;
+    }
+    return __real_NetInterfaceTableRemove(table, ref);
+}
 
 static uint64_t
 Clock(void* context)
@@ -308,6 +325,67 @@ TestReplacedInstancesUseOneEntry(void)
     CheckIdle(core);
 }
 
+// Tells if the interface of a device has this interface reference.
+static bool
+IsInterface(
+    NetCore_t*               core,
+    uuid_t                   device,
+    const NetInterfaceRef_t* expected)
+{
+    NetInterfaceRef_t ref;
+
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(core), device, 0, &ref));
+    return ref.Slot == expected->Slot && ref.Generation == expected->Generation;
+}
+
+// A physical removal whose interface could not be removed is tried again with the next
+// report of the device, whatever that report is. Here it already describes the instance
+// that was discovered after the removal, which must get an interface of its own.
+static void
+TestFailedRemovalIsTriedAgain(void)
+{
+    NetCore_t*        core = NewCore();
+    NetInterfaceRef_t old;
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(core), 1, 0, &old));
+
+    g_failRemove = true;
+    NetTestOnRemoved(NetCoreGetBridge(core), 1, 0, 1);
+    Settle(core);
+    CHECK(IsInterface(core, 1, &old) && !IsAttached(core, 1, 1));
+    Report(core, 1, 2, NET_ADAPTER_RUNNING);
+    CHECK(IsInterface(core, 1, &old) && !IsAttached(core, 1, 2));
+
+    g_failRemove = false;
+    Report(core, 1, 2, NET_ADAPTER_RUNNING);
+    CHECK(IsAttached(core, 1, 2) && !IsInterface(core, 1, &old));
+
+    // The removal was applied, so the reports that follow leave the new interface alone.
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(core), 1, 0, &old));
+    Report(core, 1, 2, NET_ADAPTER_PRIME);
+    CHECK(IsAttached(core, 1, 2) && IsInterface(core, 1, &old));
+    CheckIdle(core);
+}
+
+// The device is found again before the worker has read the removal. The old interface
+// still goes first, with the state that the old device had.
+static void
+TestRemovalBeforeRediscoveryIsKept(void)
+{
+    NetCore_t*         core = NewCore();
+    NetAdapterStatus_t running = { .State = NET_ADAPTER_RUNNING, .Mtu = 1500 };
+    NetInterfaceRef_t  old;
+
+    Report(core, 1, 1, NET_ADAPTER_RUNNING);
+    CHECK_OK(NetInterfaceTableFind(NetCoreGetInterfaces(core), 1, 0, &old));
+    NetTestOnRemoved(NetCoreGetBridge(core), 1, 0, 1);
+    NetTestOnState(NetCoreGetBridge(core), 1, 0, 2, &running);
+    Settle(core);
+    CHECK(IsAttached(core, 1, 2) && !IsInterface(core, 1, &old));
+    CheckIdle(core);
+}
+
 // A new interface gets the route 255.255.255.255/32 without a next hop, and
 // the route goes away with the interface.
 static void
@@ -344,7 +422,7 @@ TestInterfaceWithoutRoomForBroadcastRoute(void)
     // adds the interface with its route.
     Report(core, 1, 1, NET_ADAPTER_CLOSED);
     CHECK_OK(Remove(core, 1));
-    Report(core, 2, 2, NET_ADAPTER_STOPPED);
+    Report(core, 2, 2, NET_ADAPTER_PRIME);
     Report(core, 2, 2, NET_ADAPTER_RUNNING);
     CHECK(HasBroadcastRoute(core, 2) && IsAttached(core, 2, 2));
     CheckIdle(core);
@@ -387,7 +465,7 @@ TestModulesSeeInterfaceEvents(void)
     CHECK(log.Last.Config.Device == 1 && log.Last.Binding.InstanceId == 1 && log.LastNow != 0);
 
     // A new state of the same adapter is not an event.
-    Report(core, 1, 1, NET_ADAPTER_STOPPED);
+    Report(core, 1, 1, NET_ADAPTER_PRIME);
     CHECK(log.Count == 2);
 
     // The driver is replaced: the old adapter is detached and the new one is
@@ -448,10 +526,10 @@ TestModulesSeeLinkEvents(void)
     ReportLink(core, 1, 1, true);
     CHECK(log.Count == 3);
 
-    // The adapter stops, and runs again.
-    Report(core, 1, 1, NET_ADAPTER_STOPPED);
+    // The adapter reports a state in which it does not run, and runs again.
+    Report(core, 1, 1, NET_ADAPTER_PRIME);
     CHECK(log.Count == 4 && log.Kinds[3] == NET_INTERFACE_EVENT_LINK_DOWN);
-    CHECK(log.Last.Binding.AdapterState == NET_INTERFACE_ADAPTER_STOPPED);
+    CHECK(log.Last.Binding.AdapterState == NET_INTERFACE_ADAPTER_UNAVAILABLE);
     Report(core, 1, 1, NET_ADAPTER_RUNNING);
     CHECK(log.Count == 5 && log.Kinds[4] == NET_INTERFACE_EVENT_LINK_UP);
 
@@ -556,6 +634,8 @@ main(void)
     TestRemoveCommandHandsBindingBack();
     TestBindingWithoutInterfaceIsHandedBack();
     TestReplacedInstancesUseOneEntry();
+    TestRemovalBeforeRediscoveryIsKept();
+    TestFailedRemovalIsTriedAgain();
     TestInterfaceHasBroadcastRoute();
     TestInterfaceWithoutRoomForBroadcastRoute();
     TestModulesSeeInterfaceEvents();

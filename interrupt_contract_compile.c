@@ -12,12 +12,12 @@ _Static_assert(sizeof(InterruptMessageControllerIdentity_t) == 16, "domain query
 _Static_assert(offsetof(InterruptMessageControllerIdentity_t, FirmwareNode) == 8, "firmware identity offset");
 _Static_assert(offsetof(InterruptGroupRequest_t, ControllerID) == 0, "allocation controller offset");
 _Static_assert(offsetof(InterruptBindRequest_t, Resources) == _Alignof(InterruptResourceTable_t), "child resource offset");
-_Static_assert(sizeof(struct InterruptBusVector) == 16, "provider vector wire size");
-_Static_assert(offsetof(struct InterruptBusVector, Message) == 4, "provider message offset");
+_Static_assert(sizeof(struct InterruptBusVector) == 16, "bus vector wire size");
+_Static_assert(offsetof(struct InterruptBusVector, Message) == 4, "bus message offset");
 _Static_assert(offsetof(struct InterruptBusAttachRequest, Vectors) ==
-    (sizeof(void*) == 8 ? 24 : 20), "provider attachment array offset");
+    (sizeof(void*) == 8 ? 24 : 20), "bus attachment array offset");
 _Static_assert(sizeof(struct InterruptBusAttachRequest) ==
-    (sizeof(void*) == 8 ? 40 : 32), "provider attachment wire size");
+    (sizeof(void*) == 8 ? 40 : 32), "bus attachment wire size");
 
 _Static_assert(sizeof(InterruptLineSourceIdentity_t) == 16, "line identity wire size");
 _Static_assert(offsetof(InterruptLineSourceIdentity_t, FirmwareController) == 4, "line controller offset");

@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../kernel/arch/x86/components/memory.c"
+#include "../../kernel/arch/x86/memory/memory.c"
 
 static SystemMachine_t machine;
 static PageTable_t table __attribute__((aligned(4096)));

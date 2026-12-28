@@ -11,7 +11,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= -DSERVICEAPI= -DSERVIC
 for include in kernel/include \
                kernel/interrupts/resources/include \
                kernel/interrupts/controller/include \
-               kernel/interrupts/chain/include \
+               kernel/interrupts/bus_handler/include \
                kernel/interrupts/core/include \
                kernel/interrupts/core \
                kernel/interrupts/controller \

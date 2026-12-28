@@ -1,6 +1,6 @@
 // The one-shot interrupt line (docs/interrupt-oneshot-design.md, stage 1):
 // the reservation rules, the dispatch, the driver's acknowledge through
-// InterruptEnable (row 19), the end of a hold on every way out of a
+// ArchIrqStateEnable (row 19), the end of a hold on every way out of a
 // reservation, the kernel's default handler and DeviceInterruptAcknowledge.
 //
 // The test line is g_testResolveIndex. g_lineOpen models the one bit that
@@ -192,7 +192,9 @@ __TestOneShotReservation(void)
         .Flags = INTERRUPT_ONESHOT, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceLine
     };
     InterruptGroupResult_t         result;
-    SystemInterruptController_t    cascade = { .Type = SystemInterruptControllerCascade };
+    SystemInterruptController_t    cascade = {
+        .Type = SystemInterruptControllerLine, .Line.Operations = g_testCascadeOperations
+    };
     InterruptControllerResource_t  cascadeLine = { .Controller = &cascade, .TableIndex = g_testIndex };
     InterruptMessage_t             message;
     uuid_t                         first;
@@ -206,8 +208,8 @@ __TestOneShotReservation(void)
     __CheckEmpty();
     g_oneShotCheck = OS_EOK;
 
-    // Kernel handlers, software interrupts, messages and cascade lines are
-    // refused by the shared code, without asking the architecture.
+    // Kernel handlers, software interrupts, messages and the lines of a
+    // controller without one-shot operations are refused by the shared code.
     checks = g_oneShotChecks;
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_KERNEL, &first) == OS_ENOTSUPPORTED);
     CHECK(InterruptReserve(&descriptor, INTERRUPT_ONESHOT | INTERRUPT_SOFT, &first) == OS_ENOTSUPPORTED);
@@ -251,7 +253,7 @@ __TestOneShotReservation(void)
 }
 
 // One delivery, a delivery nobody handled, a delivery while held and the
-// acknowledge through InterruptEnable (O2, O4, O13).
+// acknowledge through ArchIrqStateEnable (O2, O4, O13).
 static void
 __TestOneShotDispatch(void)
 {
@@ -290,13 +292,13 @@ __TestOneShotDispatch(void)
     CHECK(__HoldState() == __HOLD_IDLE);
     g_oneShotAnswer = IRQSTATUS_HANDLED;
 
-    // The acknowledge takes no Updating mark: deviced's status call or
-    // another operation on the group does not make it fail.
+    // The acknowledge does not take the mutex of the group: it does not wait for
+    // deviced's status call or another operation on the group.
     __Deliver();
     CHECK(!g_lineOpen);
-    __FindGroup(handle)->Updating = 1;
+    __HoldGroup(__FindGroup(handle));
     CHECK(ScInterruptEnable(handle) == OS_EOK);
-    __FindGroup(handle)->Updating = 0;
+    __LetGroupGo(__FindGroup(handle));
     CHECK(g_lineOpen && g_lineUnmasks == 3 && __HoldState() == __HOLD_IDLE);
 
     // The acknowledge from another CPU while the dispatch still runs waits for
@@ -305,15 +307,15 @@ __TestOneShotDispatch(void)
     CHECK(ScInterruptEnable(handle) == OS_EOK);
     CHECK(g_syncCalls == 1 && g_lineOpen && g_lineUnmasks == 4 && __HoldState() == __HOLD_IDLE);
 
-    // Another process can't acknowledge the line, also while the group is busy.
-    // The group refuses it, so InterruptEndHold is not asked. It would answer
-    // OS_ENOENT.
+    // Another process can't acknowledge the line, also while another thread holds
+    // the group. The group refuses it, so InterruptEndHold is not asked. It would
+    // answer OS_ENOENT.
     __Deliver();
     g_currentSpace = 3;
     CHECK(ScInterruptEnable(handle) == OS_EPERMISSIONS);
-    __FindGroup(handle)->Updating = 1;
+    __HoldGroup(__FindGroup(handle));
     CHECK(ScInterruptEnable(handle) == OS_EPERMISSIONS);
-    __FindGroup(handle)->Updating = 0;
+    __LetGroupGo(__FindGroup(handle));
     CHECK(InterruptEndHold(vector) == OS_ENOENT);
     g_currentSpace = 2;
     CHECK(!g_lineOpen && g_lineUnmasks == 4 && __HoldState() == __HOLD_STATE(__HoldHeld, vector));
@@ -335,13 +337,12 @@ __TestOneShotDispatch(void)
     __CheckEmpty();
 
     // An enable of an enabled group that is not one-shot keeps its old
-    // meaning too, its OS_EBUSY included. Its line is never masked.
+    // meaning too, and waits for another operation. Its line is never masked.
     handle = __EnableOneShotGroup(0, __CountHandler);
     enables = g_enableCalls;
     CHECK(ScInterruptEnable(handle) == OS_EOK && g_enableCalls == enables);
-    __FindGroup(handle)->Updating = 1;
-    CHECK(ScInterruptEnable(handle) == OS_EBUSY);
-    __FindGroup(handle)->Updating = 0;
+    __HoldGroupUntilWait(__FindGroup(handle));
+    CHECK(ScInterruptEnable(handle) == OS_EOK && g_enableCalls == enables && g_mutexWaitAction == NULL);
     enables = g_lineMasks;
     __Deliver();
     CHECK(g_lineMasks == enables && g_lineOpen);
@@ -366,7 +367,7 @@ __TestOneShotDispatch(void)
     CHECK(InterruptUnregister(plain) == OS_EOK);
     __CheckEmpty();
     g_identityClone = 0;
-    puts("One-shot lines: mask before the handlers, hold, acknowledge without Updating, "
+    puts("One-shot lines: mask before the handlers, hold, acknowledge without the group's mutex, "
          "wait for a running dispatch, old enable and release race passed");
 }
 
@@ -712,7 +713,7 @@ __TestActiveLineEnable(void)
     yields = g_yields;
     g_failEnableCall = g_enableCalls + 1;
     g_holdReader = 1;
-    atomic_fetch_add(&g_interruptReaders, 1);
+    __EnterWalk(1);
     CHECK(ScInterruptEnable(handle) == OS_EUNKNOWN);
     g_failEnableCall = 0;
     CHECK(!g_holdReader && g_yields == yields + 1);

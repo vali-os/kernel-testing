@@ -57,7 +57,7 @@ _start(void)
         for (index = 0; index < sizeof(kernel); index++) {
             kernel[index] = 0xcc;
         }
-        ArchCopyFromUser(kernel, pages + 4096 - length, length);
+        __Check(ArchCopyFromUser(kernel, pages + 4096 - length, length, (length & 1) != 0) == OS_EOK, 7);
         for (index = 0; index < length; index++) {
             __Check(kernel[index] == (uint8_t)(4096 - length + index), 3);
         }
@@ -69,7 +69,7 @@ _start(void)
         for (index = 0; index < 4096; index++) {
             pages[index] = 0xcc;
         }
-        ArchCopyToUser(pages + 4096 - length, kernel, length);
+        __Check(ArchCopyToUser(pages + 4096 - length, kernel, length, (length & 1) != 0) == OS_EOK, 8);
         for (index = 0; index < length; index++) {
             __Check(pages[4096 - length + index] == kernel[index], 5);
         }

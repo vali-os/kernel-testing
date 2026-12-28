@@ -76,6 +76,7 @@ Module = namedtuple('Module', 'handlers passed', defaults=(False,))
 HANDLERS = {
     'ahci': Module(['OnFastInterrupt']),
     'bcm-display': Module(['BcmDisplayPvFastInterrupt', 'BcmDisplayHotplugFastInterrupt']),
+    'designware-i2c': Module(['DesignwareFastInterrupt']),
     'deviced': Module(['AcpiSciFastHandler', '__Rp1CompleteInterrupt'], passed=True),
     'e1000e': Module(['E1000eFastInterrupt']),
     'edu-intx': Module(['__Interrupt']),

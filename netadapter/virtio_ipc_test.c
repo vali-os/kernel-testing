@@ -12,10 +12,13 @@ static atomic_uint g_tx;
 static atomic_uint g_rx;
 static atomic_bool g_failed;
 static uuid_t      g_device;
+static uuid_t      g_driver;
 static uint8_t     g_mac[6];
 static NetAdapterTxPacket_t g_closePacket;
 static NetAdapterRxPacket_t g_heldRx[2];
 static atomic_uint g_heldRxCount;
+// The session of the last retained reply. Only the stack worker uses it.
+static uint64_t    g_heldInstance;
 #define CHECK(condition)                                                                           \
     do {                                                                                           \
         if (!(condition)) {                                                                        \
@@ -57,9 +60,8 @@ CheckReply(
 }
 
 /** Check every ARP reply and publish accepted RX ownership to the test thread.
- * It deliberately retains the first reply through restart and both replies
- * through remote close. A later reply is checked and counted, then declined,
- * so the adapter drops it.
+ * It deliberately retains the first reply of each session through its remote close. A
+ * later reply is checked and counted, then declined, so the adapter drops it.
  */
 static bool
 ReceivePacket(void* context, uuid_t device, uint32_t port, uint64_t instance, const NetAdapterRxPacket_t* packet)
@@ -70,11 +72,12 @@ ReceivePacket(void* context, uuid_t device, uint32_t port, uint64_t instance, co
         return false;
     }
     unsigned index = atomic_load(&g_heldRxCount);
-    if (index >= 2) {
+    if (index >= 2 || (index == 1 && instance == g_heldInstance)) {
         CheckReply(frame);
         return false;
     }
     g_heldRx[index] = *packet;
+    g_heldInstance = instance;
     atomic_store(&g_heldRxCount, index + 1);
     CheckReply(frame);
     return true;
@@ -98,32 +101,61 @@ Transmitted(
     atomic_fetch_add(&g_tx, 1);
 }
 
+// Wait until a session newer than the given instance runs.
 static int
-WaitState(
-        enum NetAdapterState state,
-        uint64_t             run)
+WaitRunning(
+        uint64_t instance)
 {
-    NetAdapterSnapshot_t snapshot;
+    NetAdapterSnapshot_t snapshot = {0};
     for (unsigned retry = 0; retry < 3000; ++retry) {
         oserr_t status = NetTestRegistrySnapshot(g_device, 0, &snapshot);
-        if (state == NET_ADAPTER_CLOSED && status == OS_ENOENT && !g_closePacket.Data && !atomic_load(&g_heldRxCount)) {
-            return 0; // Safe destruction may already have removed the entry.
-        }
-        CHECK(status == OS_EOK);
-        if (snapshot.State == state && (!run || snapshot.Run == run)) {
+        CHECK(status == OS_EOK || status == OS_ENOENT);
+        if (status == OS_EOK && snapshot.State == NET_ADAPTER_RUNNING && snapshot.InstanceId > instance) {
             return 0;
         }
-        if (snapshot.State == NET_ADAPTER_FAILED || snapshot.State == NET_ADAPTER_QUARANTINED) {
+        if (status == OS_EOK && (snapshot.State == NET_ADAPTER_FAILED || snapshot.State == NET_ADAPTER_QUARANTINED)) {
             ERROR("VIRTIO NET state=%u error=%u", snapshot.State, snapshot.LastError);
             CHECK(false);
         }
         Pause();
     }
-    ERROR("VIRTIO NET timeout state=%u wanted=%u run=%llu",
+    ERROR("VIRTIO NET timeout state=%u instance=%llu",
           snapshot.State,
-          state,
-          (unsigned long long)snapshot.Run);
+          (unsigned long long)snapshot.InstanceId);
     CHECK(false);
+}
+
+// Close the port and wait until the driver has let go of its session. The registry keeps
+// the closed session while the test holds a packet of it.
+static int
+ClosePort(
+        void)
+{
+    NetAdapterSnapshot_t snapshot = {0};
+    CHECK(NetTestRegistryClose(g_device, 0) == OS_EOK);
+    for (unsigned retry = 0; retry < 3000; ++retry) {
+        oserr_t status = NetTestRegistrySnapshot(g_device, 0, &snapshot);
+        if (status == OS_ENOENT || (status == OS_EOK && snapshot.State == NET_ADAPTER_CLOSED)) {
+            return 0;
+        }
+        CHECK(status == OS_EOK && snapshot.State != NET_ADAPTER_FAILED && snapshot.State != NET_ADAPTER_QUARANTINED);
+        Pause();
+    }
+    ERROR("VIRTIO NET timeout state=%u while closing", snapshot.State);
+    CHECK(false);
+}
+
+// Check a retained reply that outlived its session, and give it back.
+static int
+ReleaseReply(
+        unsigned index)
+{
+    CHECK(atomic_load(&g_heldRxCount) == index + 1);
+    const uint8_t* data = g_heldRx[index].Data;
+    CHECK(g_heldRx[index].Length >= 42 && data[12] == 8 && data[13] == 6 && data[21] == 2);
+    CHECK(!memcmp(data + 32, g_mac, 6));
+    CHECK(NetTestRegistryRxRelease(g_device, 0, Instance(), &g_heldRx[index]) == OS_EOK);
+    return 0;
 }
 
 static int
@@ -133,7 +165,7 @@ Exercise(
     NOTICE("VIRTIO NET START");
     bool found = false;
     for (unsigned retry = 0; retry < 3000; ++retry) {
-        if (NetTestRegistryTestFindVirtual(&g_device) == OS_EOK) {
+        if (NetTestRegistryTestFindVirtual(&g_device, &g_driver) == OS_EOK) {
             found = true;
             break;
         }
@@ -147,17 +179,18 @@ Exercise(
     memcpy(g_mac, address, sizeof(g_mac));
     NetworkAdapterRegistryHooks_t hooks = {.Transmitted = Transmitted, .ReceivePacket = ReceivePacket};
     CHECK(NetTestRegistrySetHooks(&hooks) == OS_EOK);
-    for (unsigned run = 1; run <= 2; ++run) {
-        CHECK(WaitState(NET_ADAPTER_RUNNING, run) == 0);
+    uint64_t instance = 0;
+    for (unsigned round = 1; round <= 2; ++round) {
+        CHECK(WaitRunning(instance) == 0);
         // Deliberately short: driver must append initialized Ethernet padding
         // without changing the client-visible 42-byte completion length.
-        // Construct the second run directly in registered TX storage. The first
+        // Construct the frame of the second session directly in shared TX storage. The first
         // copies a finished frame into a TX buffer through NetTestRegistrySend.
         NetAdapterTxPacket_t packet = {0};
         uint8_t copiedFrame[42] = {0};
         uint8_t* frame = copiedFrame;
-        if (run == 2) {
-            // This second builder stays unsubmitted through stop and close.
+        if (round == 2) {
+            // This second builder stays unsubmitted through the close.
             CHECK(NetTestRegistryTxAcquire(g_device, 0, Instance(), &g_closePacket) == OS_EOK);
             CHECK(NetTestRegistryTxAcquire(g_device, 0, Instance(), &packet) == OS_EOK);
             CHECK(packet.Capacity >= sizeof(copiedFrame));
@@ -180,37 +213,43 @@ Exercise(
         frame[38] = 10;
         frame[40] = 2;
         frame[41] = 2;
-        if (run == 2) {
-            oserr_t status = NetTestRegistryTxSubmit(g_device, 0, Instance(), &packet, sizeof(copiedFrame), run);
+        if (round == 2) {
+            oserr_t status = NetTestRegistryTxSubmit(g_device, 0, Instance(), &packet, sizeof(copiedFrame), round);
             if (status != OS_EOK) {
                 (void)NetTestRegistryTxCancel(g_device, 0, Instance(), &packet);
             }
             CHECK(status == OS_EOK && packet.Data == NULL);
         } else {
-            CHECK(NetTestRegistrySend(g_device, 0, Instance(), frame, sizeof(copiedFrame), run) == OS_EOK);
+            CHECK(NetTestRegistrySend(g_device, 0, Instance(), frame, sizeof(copiedFrame), round) == OS_EOK);
         }
         for (unsigned retry = 0;
-             retry < 1000 && (atomic_load(&g_tx) < run || atomic_load(&g_rx) < run);
+             retry < 1000 && (atomic_load(&g_tx) < round || atomic_load(&g_rx) < round);
              ++retry) {
             Pause();
         }
-        CHECK(!atomic_load(&g_failed) && atomic_load(&g_tx) == run && atomic_load(&g_rx) >= run);
-        CHECK(NetTestRegistrySetRunning(g_device, 0, false) == OS_EOK);
-        CHECK(WaitState(NET_ADAPTER_STOPPED, run) == 0);
+        CHECK(!atomic_load(&g_failed) && atomic_load(&g_tx) == round && atomic_load(&g_rx) >= round);
         CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
-        CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.Buffers.RxOutstanding &&
-              !snapshot.PendingBatches);
-        for (unsigned retry = 0; retry < 300 && snapshot.Counters.tx_packets < run; ++retry) {
+        for (unsigned retry = 0; retry < 300 && (snapshot.Counters.tx_packets < 1 || snapshot.PendingBatches ||
+                                                 snapshot.Buffers.TxOutstanding); ++retry) {
             Pause();
             CHECK(NetTestRegistrySnapshot(g_device, 0, &snapshot) == OS_EOK);
         }
-        CHECK(snapshot.Counters.tx_packets == run &&
-              snapshot.Counters.tx_bytes == run * sizeof(copiedFrame));
-        CHECK(snapshot.Counters.rx_packets >= run && !snapshot.Counters.tx_errors &&
+        CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.PendingBatches);
+        CHECK(snapshot.Counters.tx_packets == 1 && snapshot.Counters.tx_bytes == sizeof(copiedFrame));
+        CHECK(snapshot.Counters.rx_packets >= 1 && !snapshot.Counters.tx_errors &&
               !snapshot.Counters.rx_errors);
-        NOTICE("VIRTIO NET PASS run %u: discovered PCI, ARP TX/RX, DMA stop and retirement", run);
-        if (run == 1) {
-            CHECK(NetTestRegistrySetRunning(g_device, 0, true) == OS_EOK);
+        instance = snapshot.InstanceId;
+        CHECK(ClosePort() == 0);
+        if (round == 2) {
+            // Remote close fences DMA but must preserve our local writable lease.
+            memset(g_closePacket.Data, 0x5a, g_closePacket.Capacity);
+            CHECK(NetTestRegistryTxCancel(g_device, 0, Instance(), &g_closePacket) == OS_EOK);
+        }
+        CHECK(ReleaseReply(round - 1) == 0);
+        NOTICE("VIRTIO NET PASS session %u: discovered PCI, ARP TX/RX, DMA stop and safe close", round);
+        if (round == 1) {
+            // A closed port attaches again when its driver is announced.
+            CHECK(NetTestRegistryDiscover(g_device, g_driver) == OS_EOK);
         }
     }
     return 0;
@@ -221,44 +260,18 @@ Run(
         void* unused)
 {
     (void)unused;
-    int result = Exercise();
-    if (g_device) {
-        if (NetTestRegistryClose(g_device, 0) != OS_EOK || WaitState(NET_ADAPTER_CLOSED, 0)) {
-            result = -1;
+    if (Exercise()) {
+        // A failed check can leave the port open. Failure does not grant permission to free
+        // an uncertain session.
+        if (g_device && NetTestRegistryClose(g_device, 0) != OS_EOK) {
+            ERROR("VIRTIO NET FAIL closing the port after a failure");
         }
+        return -1;
     }
-    if (g_closePacket.Data) {
-        // Remote close fences DMA but must preserve our local writable lease.
-        memset(g_closePacket.Data, 0x5a, g_closePacket.Capacity);
-        oserr_t status = NetTestRegistryTxCancel(g_device, 0, Instance(), &g_closePacket);
-        if (status != OS_EOK) {
-            ERROR("VIRTIO NET FAIL returning packet after close: %i", status);
-            result = -1;
-        }
-    }
-    unsigned retained = atomic_load(&g_heldRxCount);
-    if (!result && retained != 2) {
-        ERROR("VIRTIO NET FAIL expected two retained RX replies, got %u", retained);
-        result = -1;
-    }
-    for (unsigned i = 0; i < retained; ++i) {
-        const uint8_t* data = g_heldRx[i].Data;
-        if (g_heldRx[i].Length < 42 || data[12] != 8 || data[13] != 6 || data[21] != 2 ||
-            memcmp(data + 32, g_mac, 6)) {
-            ERROR("VIRTIO NET FAIL retained RX data changed across close");
-            result = -1;
-        }
-        if (NetTestRegistryRxRelease(g_device, 0, Instance(), &g_heldRx[i]) != OS_EOK) {
-            ERROR("VIRTIO NET FAIL releasing retained RX after close");
-            result = -1;
-        }
-    }
-    if (!result) {
-        NOTICE("VIRTIO NET PASS retained RX: replies survive restart and safe close");
-        NOTICE("VIRTIO NET PASS direct TX: pool construction and held view across close");
-        NOTICE("VIRTIO NET PASS all: discovery, real virtqueues, IRQ, restart and safe close");
-    }
-    return result;
+    NOTICE("VIRTIO NET PASS retained RX: replies survive a safe close");
+    NOTICE("VIRTIO NET PASS direct TX: pool construction and held view across close");
+    NOTICE("VIRTIO NET PASS all: discovery, real virtqueues, IRQ, reopen and safe close");
+    return 0;
 }
 
 void

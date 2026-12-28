@@ -1,4 +1,4 @@
-/** Deterministic v3 controller model: batches and events are independently queued.
+/** Deterministic controller model: batches and events are independently queued.
  * Tests can delay/reorder/drop delivery without changing driver execution. Real
  * session/pool code owns all leases; the fake maps actual mock SHM for RX/TX.
  */
@@ -20,22 +20,23 @@ static const struct ctt_netadapter_session Session = {10,42};
 struct Cached { NetAdapterRequest_t Request; NetAdapterEvent_t Event; };
 struct Fake {
     NetAdapterSession_t* Adapter;
-    uint64_t Now, Run, Consumed, Retired, Highest, AckCompletion;
+    uint64_t Now, Consumed, Retired, Highest, AckCompletion;
     struct ctt_netadapter_pool Pools[2];
     struct ctt_netadapter_packet Rx[16];
     uint32_t RxCount, Published, TxCallbacks, RxCallbacks, Events, Drains;
     uint64_t Cookies[64]; oserr_t Status[64];
     uint32_t States; enum NetAdapterState StateOrder[32]; NetAdapterStatus_t LastStatus;
-    bool Running, StopGate, RejectOne, Busy, FailClose, DropAck, DropPush;
+    bool Running, Closed, RejectOne, Busy, FailClose, DropAck, DropPush;
     // Checksum model: features the driver offers, what OPEN asked for, the
     // result put on RX completions, and the last result ReceivePacket saw.
     // AnyTx skips the TX byte check for frames whose checksum netd filled.
     uint64_t Features, OpenFeatures; uint32_t RxFlags, SeenFlags; uint16_t RxSum, SeenSum;
     bool AnyTx; struct ctt_netadapter_packet LastTx;
-    // Link model: GET_LINK reports NewLink once its sequence is set, and
-    // LinkRequests counts the GET_LINK requests. HoldTx keeps accepted TX
-    // packets at the driver without a completion.
-    struct ctt_netadapter_link NewLink; uint32_t LinkRequests; bool HoldTx;
+    // What the driver puts into each drain end: NewLink once its sequence is
+    // set, else the link of OPEN, and its fault. A test that changes them sends
+    // no event, so the event counts as lost. Links counts the Link callbacks.
+    // HoldTx keeps accepted TX packets at the driver without a completion.
+    struct ctt_netadapter_link NewLink; oserr_t Fault; uint32_t Links; bool HoldTx;
     // RX packets that RxPacket accepted. Deliver releases them after each event.
     NetAdapterRxPacket_t Held[16]; uint32_t HeldCount;
     struct Cached Cache[MAX];
@@ -52,6 +53,9 @@ static void State(void* context, const NetAdapterStatus_t* status)
     struct Fake* f = context; CHECK(f->States < 32);
     f->StateOrder[f->States++] = status->State; f->LastStatus = *status;
 }
+static void Link(void* context, const struct ctt_netadapter_link* link)
+{ (void)link; ((struct Fake*)context)->Links++; }
+static const struct ctt_netadapter_link OpenLink={1,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_FULL,1000000000};
 // Checks the bytes and the driver's checksum result of a received frame, and
 // keeps the packet. It must not call into the session, so Deliver releases it.
 static bool RxPacket(void* context, const NetAdapterRxPacket_t* packet)
@@ -68,20 +72,17 @@ static void ReleaseHeld(struct Fake* f)
 }
 static struct ctt_netadapter_info Info(void)
 {
-    return (struct ctt_netadapter_info){ .port_count=1, .min_version=3, .max_version=3,
-        .framing=CTT_NETADAPTER_FRAMING_ETHERNET, .medium=CTT_NETADAPTER_MEDIUM_VIRTUAL,
+    return (struct ctt_netadapter_info){ .port_count=1, .medium=CTT_NETADAPTER_MEDIUM_VIRTUAL,
         .min_mtu=576, .max_mtu=1500, .current_mtu=1500, .max_frame_size=1514,
         .buffer_alignment=64, .required_headroom=17, .required_tailroom=7,
-        .max_pools=2, .max_pool_bytes=131072, .max_registered_bytes=262144,
-        .max_slots_per_pool=16, .max_queue_pairs=1, .max_segments=1,
-        .max_batch_size=2, .max_pending_batches=4, .max_outstanding_tx=8,
-        .max_outstanding_rx=8, .max_unacked_completions=16, .min_rx_slots=2 };
+        .max_pool_bytes=131072, .max_slots_per_pool=16, .max_batch_size=2, .max_pending_batches=4,
+        .max_unacked_completions=16, .min_rx_slots=2 };
 }
 static void Create(struct Fake* f)
 {
     memset(f,0,sizeof(*f)); NetAdapterConfig_t c; NetAdapterConfigInitializeDefault(&c);
     c.TxSlots=c.RxSlots=8; c.RetryMilliseconds=20; c.PollMilliseconds=c.IdlePollMilliseconds=30;
-    NetAdapterCallbacks_t cb={.ReceivePacket=RxPacket,.Transmitted=Tx,.State=State,.Context=f};
+    NetAdapterCallbacks_t cb={.ReceivePacket=RxPacket,.Transmitted=Tx,.State=State,.Link=Link,.Context=f};
     OK(NetAdapterCreate(1,2,0,&c,&cb,&f->Adapter));
 }
 static struct ctt_netadapter_progress Progress(struct Fake* f)
@@ -133,24 +134,16 @@ static void Handle(struct Fake* f, const NetAdapterRequest_t* request)
         switch(r.Operation) {
             case OP(GET_INFO): reply.Info=Info(); reply.Info.supported_features=f->Features; break;
             case OP(OPEN):
+                // Both pools exist by now, and no poll or batch came before the session.
+                CHECK(g_netShm.Live>=2 && !f->Drains && !f->Consumed && r.Mtu==1500);
+                CHECK(NetTestTokenData(r.TxPool.buffer.token.export_id) && NetTestTokenData(r.RxPool.buffer.token.export_id));
                 CHECK(!(r.Value & ~f->Features)); f->OpenFeatures=r.Value; reply.Value=r.Value;
-                reply.Session=Session; reply.Link=(struct ctt_netadapter_link){1,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_FULL,1000000000}; break;
-            case OP(REGISTER_POOL): f->Pools[r.Pool.direction==TX?0:1]=r.Pool; reply.PoolId=r.Pool.direction==TX?100:101; break;
-            case OP(CONFIGURE): break;
-            case OP(PREPARE_RUN): CHECK(r.Run==f->Run+1); f->Run=r.Run; f->StopGate=false; break;
-            case OP(START_RUN): CHECK(r.Run==f->Run && r.Value==f->Consumed && f->RxCount>=2); f->Running=true; break;
-            case OP(STOP_RUN):
-                CHECK(r.Run==f->Run && r.Value==f->Consumed);
-                f->StopGate=true; f->Running=false;
-                while(f->RxCount) Record(f,&f->Rx[--f->RxCount],true,true);
-                reply.Value=f->Highest; break;
+                f->Pools[0]=r.TxPool; f->Pools[1]=r.RxPool;
+                reply.Session=Session; reply.Link=OpenLink; break;
+            case OP(START): CHECK(!f->Running && f->RxCount>=2); f->Running=true; break;
             case OP(CLOSE):
                 if(f->FailClose) reply.Status=OS_EDEVFAULT;
-                else { f->StopGate=true; f->RxCount=0; }
-                break;
-            case OP(GET_LINK):
-                f->LinkRequests++; reply.Link=(struct ctt_netadapter_link){1,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_FULL,1000000000};
-                if(f->NewLink.sequence) reply.Link=f->NewLink;
+                else { f->Closed=true; f->RxCount=0; }
                 break;
             case OP(GET_COUNTERS): break;
             default: CHECK(false);
@@ -172,12 +165,13 @@ static void Handle(struct Fake* f, const NetAdapterRequest_t* request)
             Enqueue(f,e);
         }
         Enqueue(f,(NetAdapterEvent_t){.Operation=OP(EVENT_DRAIN_END),.Id=r.Value,.After=r.After,
-            .Through=r.After+count,.Count=count,.Highest=f->Highest});
+            .Through=r.After+count,.Count=count,.Highest=f->Highest,
+            .Link=f->NewLink.sequence?f->NewLink:OpenLink,.Fault=f->Fault});
     } else {
         CHECK(r.Operation==OP(POST_RX_BATCH) || r.Operation==OP(SUBMIT_TX_BATCH));
         CHECK(r.Value<MAX);
-        NetAdapterEvent_t e={.Operation=OP(EVENT_BATCH_ADMITTED),.Id=r.Value,.Run=r.Run};
-        if(r.Value<=f->Retired || r.Run!=f->Run) e.Status=OS_ENOENT;
+        NetAdapterEvent_t e={.Operation=OP(EVENT_BATCH_ADMITTED),.Id=r.Value};
+        if(r.Value<=f->Retired) e.Status=OS_ENOENT;
         else if(r.Value<=f->Consumed) {
             struct Cached* cache=&f->Cache[r.Value];
             CHECK(cache->Request.Operation==r.Operation && cache->Request.Count==r.Count);
@@ -185,7 +179,7 @@ static void Handle(struct Fake* f, const NetAdapterRequest_t* request)
             e=cache->Event;
         } else if(f->Busy || r.Value!=f->Consumed+1 || f->Consumed-f->Retired>=4) e.Status=OS_EBUSY;
         else {
-            CHECK(!f->StopGate); if(r.Operation==OP(SUBMIT_TX_BATCH)) CHECK(f->Running);
+            CHECK(!f->Closed); if(r.Operation==OP(SUBMIT_TX_BATCH)) CHECK(f->Running);
             f->Consumed++; e.Count=r.Count;
             for(uint32_t i=0;i<r.Count;++i) {
                 e.Admissions[i].id=r.Packets[i].id;
@@ -238,9 +232,9 @@ static void Cleanup(struct Fake* f)
 static void TestStateCallback(void)
 {
     struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); Create(f); Until(f,NET_ADAPTER_RUNNING); Settle(f);
-    CHECK(f->States >= 3 && f->StateOrder[f->States-1]==NET_ADAPTER_RUNNING);
-    for(uint32_t i=1;i<f->States;++i) CHECK(f->StateOrder[i]!=f->StateOrder[i-1]);
-    CHECK(f->StateOrder[0]==NET_ADAPTER_OPEN);
+    // A new session is in INFO, which nobody has to be told.
+    const enum NetAdapterState order[]={NET_ADAPTER_OPEN,NET_ADAPTER_PRIME,NET_ADAPTER_START,NET_ADAPTER_RUNNING};
+    CHECK(f->States==4 && !memcmp(f->StateOrder,order,sizeof(order)));
     NetAdapterSnapshot_t snapshot=Snapshot(f);
     CHECK(f->LastStatus.Mtu==snapshot.Mtu && snapshot.Mtu==1500);
     // The status names the slots of the TX pool: the eight that were asked
@@ -249,13 +243,9 @@ static void TestStateCallback(void)
     CHECK(f->LastStatus.Mac[0]==snapshot.Info.current_mac.octet0);
     CHECK(f->LastStatus.Mac[5]==snapshot.Info.current_mac.octet5);
     CHECK(f->RxCallbacks==0 && f->TxCallbacks==0);
-    // Stops and starts are reported too. They are changed by the scheduler.
-    uint32_t before=f->States; NetAdapterStop(f->Adapter); Until(f,NET_ADAPTER_STOPPED);
-    CHECK(f->States>before && f->StateOrder[f->States-1]==NET_ADAPTER_STOPPED);
-    OK(NetAdapterStart(f->Adapter)); Until(f,NET_ADAPTER_RUNNING); Settle(f);
-    CHECK(f->StateOrder[f->States-1]==NET_ADAPTER_RUNNING);
-    uint32_t seen=f->States; NetAdapterClose(f->Adapter); Until(f,NET_ADAPTER_CLOSED);
-    CHECK(f->States>seen && f->StateOrder[f->States-1]==NET_ADAPTER_CLOSED);
+    // The steps of a close are reported too.
+    NetAdapterClose(f->Adapter); Until(f,NET_ADAPTER_CLOSED);
+    CHECK(f->States==6 && f->StateOrder[4]==NET_ADAPTER_CLOSING && f->StateOrder[5]==NET_ADAPTER_CLOSED);
     OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
 }
 
@@ -295,10 +285,9 @@ static void TestReplayAndRecovery(void)
     Record(f,&f->Rx[--f->RxCount],true,false);
     for(int i=0;i<300 && !f->RxCallbacks;++i) Step(f);
     CHECK(f->RxCallbacks==1);
-    Settle(f); NetAdapterStop(f->Adapter); Until(f,NET_ADAPTER_STOPPED);
-    uint64_t run=Snapshot(f).Run; OK(NetAdapterStart(f->Adapter)); Until(f,NET_ADAPTER_RUNNING); Settle(f);
-    CHECK(Snapshot(f).Run==run+1);
-    NetAdapterEvent_t stale={.Operation=OP(EVENT_BATCH_ADMITTED),.Session=Session,.Run=run,.Id=first.Value,.Progress=Progress(f)};
+    // The admission that was dropped arrives after all, when the batch is retired.
+    Settle(f); CHECK(Snapshot(f).RetiredBatch>=first.Value);
+    NetAdapterEvent_t stale={.Operation=OP(EVENT_BATCH_ADMITTED),.Session=Session,.Id=first.Value,.Progress=Progress(f)};
     CHECK(NetAdapterEvent(f->Adapter,2,&stale,f->Now)==OS_ENOENT);
     Cleanup(f); free(f);
 }
@@ -347,6 +336,8 @@ static void TestQuarantine(void)
     NetAdapterTestLogReset();
     for(int i=0;i<100;++i) { f->Now++; if(Next(f,&r)) CHECK(r.Operation==OP(OPEN) && r.Serial==serial); }
     CHECK(Snapshot(f).State==NET_ADAPTER_QUARANTINED); CHECK(NetAdapterDestroy(&f->Adapter)==OS_EBUSY);
+    // The driver may have mapped the pools that came with OPEN.
+    CHECK(g_netShm.Live==2);
     CHECK(NetAdapterTestLogContains("did not answer request") && NetAdapterTestLogContains("is quarantined"));
     CHECK(NetAdapterTestLogCount("ERROR")==2);
     // The driver has ended before it opened anything. The late reply to the
@@ -429,8 +420,20 @@ static void TestBusyAndSetupFailure(void)
     struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); Create(f); Until(f,NET_ADAPTER_RUNNING); Settle(f);
     f->Busy=true; Send(f,3); Until(f,NET_ADAPTER_CLOSED);
     CHECK(f->TxCallbacks==1 && f->Status[0]==OS_ECANCELLED); OK(NetAdapterDestroy(&f->Adapter));
-    Create(f); g_netShm.FailCall=g_netShm.Calls+2; Until(f,NET_ADAPTER_CLOSED);
+    // The pools are created before OPEN, so there is no session to close.
+    Create(f); g_netShm.FailCall=g_netShm.Calls+2; Until(f,NET_ADAPTER_FAILED); CHECK(!Snapshot(f).Buffers.TxFree);
     g_netShm.FailCall=0; OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
+}
+// The first packets of both directions have the same ID, and can complete in one event.
+static void TestSameIdInBothDirections(void)
+{
+    struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); Create(f); f->DropPush=true; Until(f,NET_ADAPTER_RUNNING); Settle(f);
+    Record(f,&f->Rx[0],true,false); f->Rx[0]=f->Rx[--f->RxCount]; Send(f,8);
+    for(int i=0;i<100 && !f->TxCallbacks;++i) Step(f);
+    const struct ctt_netadapter_completion* received=&f->Journal[1], *sent=&f->Journal[2];
+    CHECK(received->direction==RX && sent->direction==TX && f->Highest==2);
+    CHECK(received->id.slot_id==sent->id.slot_id && received->id.submission_sequence==sent->id.submission_sequence);
+    CHECK(f->TxCallbacks==1 && f->Status[0]==OS_EOK && f->RxCallbacks==1); Cleanup(f); free(f);
 }
 static void TestIdleAckReplay(void)
 {
@@ -512,7 +515,58 @@ static void TestDrainStaysOpenUntilItsEnd(void)
     Cleanup(f); free(f);
 }
 
-static void TestStopWindowAndLink(void)
+// The deadline tests use other intervals than Create, so each deadline has a
+// time of its own.
+#define RETRY_MS 20
+#define POLL_MS  70
+#define IDLE_MS  500
+
+// Does everything that is due at the current time, like the worker does before
+// it sleeps, and returns the next deadline. A session that keeps reporting work
+// without doing any would make the worker spin, and is caught by the limit.
+static uint64_t Rest(struct Fake* f)
+{
+    for(int i=0;i<200;++i) {
+        NetAdapterRequest_t r;
+        if(f->Events) { Deliver(f,0); continue; }
+        if(Next(f,&r)) { Handle(f,&r); continue; }
+        uint64_t deadline=NetAdapterNextDeadline(f->Adapter,f->Now);
+        if(deadline>f->Now) return deadline;
+    }
+    CHECK(false); return 0;
+}
+static void CreateForDeadlines(struct Fake* f)
+{
+    Create(f); f->Adapter->Config.RetryMilliseconds=RETRY_MS;
+    f->Adapter->Config.PollMilliseconds=POLL_MS; f->Adapter->Config.IdlePollMilliseconds=IDLE_MS;
+    f->Now=1000;
+}
+static void RunForDeadlines(struct Fake* f)
+{ CreateForDeadlines(f); Until(f,NET_ADAPTER_RUNNING); Settle(f); (void)Rest(f); CHECK(Snapshot(f).State==NET_ADAPTER_RUNNING); }
+// Checks that nothing is sent before the deadline, and that the request it
+// belongs to is sent when the time comes. The request is not handled.
+// line is the line of the caller, which names the case that failed.
+static NetAdapterRequest_t CheckDueAt(struct Fake* f, uint64_t expected, uint8_t operation, int line)
+{
+    NetAdapterRequest_t r; uint64_t deadline=NetAdapterNextDeadline(f->Adapter,f->Now);
+    bool due=deadline==expected && deadline>f->Now;
+    if(due) {
+        f->Now=deadline-1; due=!Next(f,&r) && NetAdapterNextDeadline(f->Adapter,f->Now)==expected;
+        f->Now=deadline; due=due && Next(f,&r) && r.Operation==operation;
+    }
+    if(!due) { fprintf(stderr,"%s:%d: request %u is not due at its time\n",__FILE__,line,operation); abort(); }
+    return r;
+}
+#define CheckDue(f,expected,operation) CheckDueAt(f,expected,operation,__LINE__)
+// Sends what is due until the given request comes. That one is not handled.
+static NetAdapterRequest_t Find(struct Fake* f, uint8_t operation)
+{
+    NetAdapterRequest_t r;
+    for(int i=0;i<100;++i) { CHECK(Next(f,&r)); if(r.Operation==operation) return r; Handle(f,&r); }
+    CHECK(false); return r;
+}
+
+static void TestCloseWindowAndLink(void)
 {
     struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); Create(f); Until(f,NET_ADAPTER_RUNNING); Settle(f);
     struct ctt_netadapter_link link={2,CTT_NETADAPTER_LINK_STATUS_DOWN,CTT_NETADAPTER_DUPLEX_FULL,0};
@@ -526,23 +580,88 @@ static void TestStopWindowAndLink(void)
     uint32_t batches=0;
     while(batches<2) { NetAdapterRequest_t r; CHECK(Next(f,&r)); Handle(f,&r); batches+=r.Operation==OP(SUBMIT_TX_BATCH); }
     Send(f,99); // locally queued work must be cancelled rather than published
-    NetAdapterStop(f->Adapter);
-    NetAdapterRequest_t r;
-    if(Next(f,&r)) { CHECK(r.Operation!=OP(STOP_RUN)); Handle(f,&r); }
-    CHECK(f->TxCallbacks==1 && f->Cookies[0]==99 && f->Status[0]==OS_ECANCELLED);
-    // Asking to stop again after the driver answered STOP_RUN changes nothing,
-    // so the driver gets STOP_RUN exactly once.
-    uint32_t stops=0;
-    for(int i=0;i<1000 && Snapshot(f).State!=NET_ADAPTER_STOPPED;++i) {
-        if(f->Events) Deliver(f,0);
-        if(Next(f,&r)) { stops+=r.Operation==OP(STOP_RUN); Handle(f,&r); }
-        if(f->StopGate) NetAdapterStop(f->Adapter);
-        f->Now++;
+    NetAdapterTxPacket_t building; OK(NetAdapterTxAcquire(f->Adapter,&building));
+    NetAdapterClose(f->Adapter);
+    // Nothing new is taken from here on, and CLOSE is the next request. It is sent
+    // once, however often the caller asks.
+    CHECK(NetTestSessionSend(f->Adapter,bytes,64,0)==OS_ENOTCONNECTED);
+    CHECK(NetAdapterTxSubmit(f->Adapter,&building,64,7)==OS_ENOTCONNECTED);
+    NetAdapterRequest_t r; CHECK(Next(f,&r) && r.Operation==OP(CLOSE)); NetAdapterClose(f->Adapter);
+    CHECK(!Next(f,&r) && !f->TxCallbacks); // no frame ends before the driver has let go
+    r=f->Adapter->Control.Request; Handle(f,&r);
+    CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED && f->Closed && !Next(f,&r));
+    CHECK(f->TxCallbacks==5); for(int i=0;i<5;++i) CHECK(f->Status[i]==OS_ECANCELLED);
+    // The builder keeps the memory until it gives the packet back.
+    CHECK(g_netShm.Live==2 && NetAdapterDestroy(&f->Adapter)==OS_EBUSY);
+    OK(NetAdapterTxCancel(f->Adapter,&building)); OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live);
+    // The port runs again in a session of its own.
+    Create(f); Until(f,NET_ADAPTER_RUNNING); Settle(f); Send(f,5);
+    for(int i=0;i<100 && !f->TxCallbacks;++i) Step(f);
+    CHECK(f->TxCallbacks==1 && f->Cookies[0]==5 && f->Status[0]==OS_EOK); Cleanup(f); free(f);
+}
+
+// Takes a new session to its OPEN, which is not handled.
+static NetAdapterRequest_t CreateToOpen(struct Fake* f)
+{ CreateForDeadlines(f); return Find(f,OP(OPEN)); }
+
+// The driver refuses OPEN, so it has no session and uses neither pool. The memory goes
+// without a CLOSE. A close that was asked for in the meantime ends the same way.
+static void TestOpenRefused(void)
+{
+    for(int closing=0;closing<2;++closing) {
+        struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r=CreateToOpen(f), again;
+        CHECK(g_netShm.Live==2 && Snapshot(f).State==NET_ADAPTER_OPEN && !Snapshot(f).Buffers.TxOutstanding);
+        // The driver may have the pools now, so they cannot go before it answers.
+        CHECK(NetAdapterDestroy(&f->Adapter)==OS_EBUSY);
+        if(closing) { NetAdapterClose(f->Adapter); CHECK(!Next(f,&again) && Snapshot(f).State==NET_ADAPTER_OPEN); }
+        // A repeat asks for the same pools.
+        again=CheckDue(f,f->Now+RETRY_MS,OP(OPEN)); CHECK(again.Serial==r.Serial && again.Value==r.Value && again.Mtu==r.Mtu);
+        CHECK(again.TxPool.buffer.token.export_id==r.TxPool.buffer.token.export_id);
+        CHECK(again.RxPool.buffer.token.export_id==r.RxPool.buffer.token.export_id);
+        CHECK(again.TxPool.slot_count==8 && again.RxPool.slot_count==8 && again.TxPool.slot_size==r.TxPool.slot_size);
+        NetAdapterReply_t refused={.Status=OS_EDEVFAULT}; NetAdapterTestLogReset();
+        CHECK(NetAdapterHandleRequest(f->Adapter,2,r.Serial,&refused,f->Now)==OS_EDEVFAULT);
+        CHECK(Snapshot(f).State==NET_ADAPTER_FAILED && Snapshot(f).LastError==OS_EDEVFAULT && !Next(f,&r));
+        CHECK(NetAdapterTestLogContains("the driver refused request") && NetAdapterTestLogContains("it has no session to close"));
+        OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
     }
-    CHECK(Snapshot(f).State==NET_ADAPTER_STOPPED && stops==1);
-    CHECK(f->TxCallbacks==5 && f->StopGate && !f->RxCount);
-    OK(NetAdapterStart(f->Adapter)); Until(f,NET_ADAPTER_RUNNING); Settle(f);
-    CHECK(Snapshot(f).Run==2); Cleanup(f); free(f);
+}
+
+// Nobody knows if the driver has a session with the pools. They stay until the driver
+// has ended, also when the device is removed before OPEN has run out of attempts. An
+// answer that comes later changes nothing.
+static void TestOpenWithoutAnswer(void)
+{
+    for(int step=0;step<3;++step) {
+        struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r=CreateToOpen(f);
+        NetAdapterReply_t late={.Session=Session,.Link=OpenLink};
+        if(step==1) { while(Snapshot(f).State!=NET_ADAPTER_QUARANTINED) { f->Now+=RETRY_MS; (void)Next(f,&r); } }
+        if(step==2) {
+            late.Session.generation=0; CHECK(NetAdapterHandleRequest(f->Adapter,2,r.Serial,&late,f->Now)==OS_EPROTOCOL);
+            CHECK(Snapshot(f).State==NET_ADAPTER_QUARANTINED); late.Session=Session;
+        }
+        CHECK(g_netShm.Live==2 && NetAdapterDestroy(&f->Adapter)==OS_EBUSY);
+        OK(NetAdapterDriverEnded(f->Adapter)); CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED);
+        CHECK(NetAdapterHandleRequest(f->Adapter,2,r.Serial,&late,f->Now)==OS_ENOENT);
+        CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED && !Next(f,&r));
+        OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
+    }
+    // The answer comes while a close waits for it. The session is closed then.
+    struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r=CreateToOpen(f), next;
+    NetAdapterClose(f->Adapter); CHECK(!Next(f,&next)); Handle(f,&r);
+    CHECK(Next(f,&next) && next.Operation==OP(CLOSE) && g_netShm.Live==2); Handle(f,&next);
+    CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED); OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
+}
+
+// A session with other features than netd asked for is closed, and the pools stay until
+// the driver has answered that.
+static void TestOpenWithOtherFeatures(void)
+{
+    struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r=CreateToOpen(f);
+    NetAdapterReply_t opened={.Session=Session,.Link=OpenLink,.Value=CTT_NETADAPTER_FEATURE_TX_CHECKSUM};
+    CHECK(NetAdapterHandleRequest(f->Adapter,2,r.Serial,&opened,f->Now)==OS_EPROTOCOL);
+    CHECK(Next(f,&r) && r.Operation==OP(CLOSE) && g_netShm.Live==2); Handle(f,&r);
+    CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED); OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live); free(f);
 }
 
 static void TestMalformedAdmissionAndProgress(void)
@@ -698,52 +817,6 @@ static void TestRetentionLimit(void)
     puts("Retention limit: a quarter of the RX pool stays with the driver passed");
 }
 
-// The deadline tests use other intervals than Create, so each deadline has a
-// time of its own.
-#define RETRY_MS 20
-#define POLL_MS  70
-#define IDLE_MS  500
-
-// Does everything that is due at the current time, like the worker does before
-// it sleeps, and returns the next deadline. A session that keeps reporting work
-// without doing any would make the worker spin, and is caught by the limit.
-static uint64_t Rest(struct Fake* f)
-{
-    for(int i=0;i<200;++i) {
-        NetAdapterRequest_t r;
-        if(f->Events) { Deliver(f,0); continue; }
-        if(Next(f,&r)) { Handle(f,&r); continue; }
-        uint64_t deadline=NetAdapterNextDeadline(f->Adapter,f->Now);
-        if(deadline>f->Now) return deadline;
-    }
-    CHECK(false); return 0;
-}
-static void CreateForDeadlines(struct Fake* f)
-{
-    Create(f); f->Adapter->Config.RetryMilliseconds=RETRY_MS;
-    f->Adapter->Config.PollMilliseconds=POLL_MS; f->Adapter->Config.IdlePollMilliseconds=IDLE_MS;
-    f->Now=1000;
-}
-static void RunForDeadlines(struct Fake* f)
-{ CreateForDeadlines(f); Until(f,NET_ADAPTER_RUNNING); Settle(f); (void)Rest(f); CHECK(Snapshot(f).State==NET_ADAPTER_RUNNING); }
-// Checks that nothing is sent before the deadline, and that the request it
-// belongs to is sent when the time comes. The request is not handled.
-static NetAdapterRequest_t CheckDue(struct Fake* f, uint64_t expected, uint8_t operation)
-{
-    NetAdapterRequest_t r; uint64_t deadline=NetAdapterNextDeadline(f->Adapter,f->Now);
-    CHECK(deadline==expected && deadline>f->Now);
-    f->Now=deadline-1; CHECK(!Next(f,&r)); CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)==expected);
-    f->Now=deadline; CHECK(Next(f,&r) && r.Operation==operation);
-    return r;
-}
-// Sends what is due until the given request comes. That one is not handled.
-static NetAdapterRequest_t Find(struct Fake* f, uint8_t operation)
-{
-    NetAdapterRequest_t r;
-    for(int i=0;i<100;++i) { CHECK(Next(f,&r)); if(r.Operation==operation) return r; Handle(f,&r); }
-    CHECK(false); return r;
-}
-
 static void TestRequestDeadlines(void)
 {
     struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r;
@@ -781,18 +854,16 @@ static void TestRequestDeadlines(void)
     (void)Rest(f); CHECK(!f->RejectOne);
     CheckDue(f,f->Now+RETRY_MS,OP(POST_RX_BATCH)); Cleanup(f);
 
-    // A stop is due at once. STOP_RUN is sent again like every control request.
-    RunForDeadlines(f); NetAdapterStop(f->Adapter); CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now);
-    (void)Find(f,OP(STOP_RUN)); r=CheckDue(f,f->Now+RETRY_MS,OP(STOP_RUN)); Handle(f,&r);
-    // A stopped session holds no packets at the driver and waits for its caller.
-    CHECK(Rest(f)==NET_ADAPTER_DEADLINE_NONE && Snapshot(f).State==NET_ADAPTER_STOPPED);
-    NetAdapterRefreshCounters(f->Adapter); CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now);
-    CHECK(Rest(f)==NET_ADAPTER_DEADLINE_NONE); Cleanup(f);
+    // A query is due at once. It is sent again like every control request.
+    RunForDeadlines(f); NetAdapterRefreshCounters(f->Adapter); CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now);
+    (void)Find(f,OP(GET_COUNTERS)); r=CheckDue(f,f->Now+RETRY_MS,OP(GET_COUNTERS)); Handle(f,&r);
+    CHECK(Rest(f)==f->Adapter->Drain.NextIdlePoll);
 
     // A close drops any other pending request and is due at once.
-    RunForDeadlines(f); NetAdapterStop(f->Adapter); (void)Find(f,OP(STOP_RUN)); NetAdapterClose(f->Adapter);
-    CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now); Cleanup(f); free(f);
-    puts("Deadlines: control, batch, ACK, RX refill, stop and close passed");
+    NetAdapterRefreshCounters(f->Adapter); (void)Find(f,OP(GET_COUNTERS)); NetAdapterClose(f->Adapter);
+    CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now); CHECK(Next(f,&r) && r.Operation==OP(CLOSE));
+    Handle(f,&r); Cleanup(f); free(f);
+    puts("Deadlines: control, batch, ACK, RX refill, query and close passed");
 }
 
 static void TestPollDeadlines(void)
@@ -802,11 +873,11 @@ static void TestPollDeadlines(void)
     CHECK(c.PollMilliseconds==100 && c.IdlePollMilliseconds==2000);
     c.IdlePollMilliseconds=0; CHECK(NetAdapterCreate(1,2,0,&c,NULL,&f->Adapter)==OS_EINVALPARAMS);
 
-    // With only RX buffers at the driver the idle poll is all that is left. Its
-    // drain end does not ask for the link.
-    RunForDeadlines(f); uint32_t links=f->LinkRequests, drains=f->Drains;
+    // With only RX buffers at the driver the idle poll is all that is left. The
+    // link it brings is the one that netd has, so nothing is reported.
+    RunForDeadlines(f); uint32_t links=f->Links, drains=f->Drains;
     r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r);
-    CHECK(Rest(f)==f->Now+IDLE_MS && f->LinkRequests==links && f->Drains==drains+1);
+    CHECK(Rest(f)==f->Now+IDLE_MS && f->Links==links && f->Drains==drains+1);
     f->Adapter->Drain.NextIdlePoll=NET_ADAPTER_DEADLINE_NONE;
     CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)==NET_ADAPTER_DEADLINE_NONE);
     f->Adapter->Drain.NextIdlePoll=f->Now+IDLE_MS;
@@ -816,31 +887,133 @@ static void TestPollDeadlines(void)
     f->Now+=200; start=f->Now; f->HoldTx=true; Send(f,1); CHECK(Rest(f)==start+POLL_MS);
     f->Now+=10; Send(f,2); CHECK(Rest(f)==start+POLL_MS && f->Drains==drains+1);
     r=CheckDue(f,start+POLL_MS,OP(DRAIN)); Handle(f,&r);
-    CHECK(Rest(f)==f->Now+POLL_MS && f->LinkRequests==links); Cleanup(f);
+    CHECK(Rest(f)==f->Now+POLL_MS && f->Links==links); Cleanup(f);
 
     // A frame that completes leaves the idle poll alone.
     RunForDeadlines(f); start=f->Adapter->Drain.NextIdlePoll; Send(f,3); CHECK(Rest(f)==start); Cleanup(f);
 
-    // A drain without an answer is sent again. That is a recovery, so its end
-    // asks for the link.
-    RunForDeadlines(f); links=f->LinkRequests; CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN));
+    // A drain without an answer is sent again, and the next poll comes after the
+    // usual interval.
+    RunForDeadlines(f); CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN));
     r=CheckDue(f,f->Now+RETRY_MS,OP(DRAIN)); Handle(f,&r); (void)Rest(f);
-    CHECK(f->LinkRequests==links+1);
-    // The next poll is an ordinary one again.
-    r=CheckDue(f,f->Now+IDLE_MS,OP(DRAIN)); Handle(f,&r); (void)Rest(f); CHECK(f->LinkRequests==links+1);
+    r=CheckDue(f,f->Now+IDLE_MS,OP(DRAIN)); Handle(f,&r); (void)Rest(f);
 
-    // Completions that are missing start a drain at once, and it asks for the
-    // link too.
+    // Completions that are missing start a drain at once.
     f->DropPush=true; for(int i=0;i<4;++i) Record(f,&f->Rx[--f->RxCount],true,false);
     f->DropPush=false; Record(f,&f->Rx[--f->RxCount],true,false); f->RxCallbacks=0; drains=f->Drains;
     Deliver(f,0); CHECK(NetAdapterNextDeadline(f->Adapter,f->Now)<=f->Now);
-    CHECK(Rest(f)==f->Now+IDLE_MS && f->Drains>drains && f->LinkRequests>links+1 && f->RxCallbacks==5);
+    CHECK(Rest(f)==f->Now+IDLE_MS && f->Drains>drains && f->RxCallbacks==5);
     // One drain only fetches the records of one batch. While the driver is known
     // to have more, the next poll comes after the short interval, although only
     // RX buffers are out.
     f->Adapter->Window.Highest++; CheckDue(f,f->Now+POLL_MS,OP(DRAIN));
-    Cleanup(f); free(f);
-    puts("Deadlines: polls, drains and the link request passed");
+    Cleanup(f);
+
+    // The poll also runs while the driver holds no packets at all.
+    RunForDeadlines(f); f->Adapter->Rx.Target=0;
+    while(f->RxCount) Record(f,&f->Rx[--f->RxCount],true,false);
+    (void)Rest(f); CHECK(!Snapshot(f).Buffers.RxOutstanding && !Snapshot(f).Buffers.TxOutstanding);
+    r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r);
+    CHECK(Rest(f)==f->Now+IDLE_MS); Cleanup(f); free(f);
+    puts("Deadlines: polls and drains passed");
+}
+
+// Takes a session to its next poll and lets the driver answer it. A TX packet at
+// the driver makes the short interval count.
+static void Poll(struct Fake* f, bool traffic)
+{
+    NetAdapterRequest_t r=CheckDue(f,traffic?f->Adapter->Drain.NextPoll:f->Adapter->Drain.NextIdlePoll,OP(DRAIN));
+    Handle(f,&r); (void)Rest(f);
+}
+
+// The event about a link change is lost. The next poll brings the change, on a port
+// without traffic and on one with a TX packet at the driver. A link that netd knows
+// is not reported again.
+static void TestLostLinkIsRepaired(void)
+{
+    unsigned char bytes[64]={0};
+    for(int traffic=0;traffic<2;++traffic) {
+        struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); RunForDeadlines(f);
+        if(traffic) { f->HoldTx=true; Send(f,1); (void)Rest(f); }
+        CHECK(f->Links==1 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_UP);
+        f->NewLink=(struct ctt_netadapter_link){2,CTT_NETADAPTER_LINK_STATUS_DOWN,CTT_NETADAPTER_DUPLEX_UNKNOWN,0};
+        Poll(f,traffic);
+        CHECK(Snapshot(f).Link.sequence==2 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_DOWN);
+        CHECK(NetTestSessionSend(f->Adapter,bytes,64,0)==OS_ENOTCONNECTED);
+        f->NewLink=(struct ctt_netadapter_link){3,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_HALF,100000000};
+        Poll(f,traffic);
+        CHECK(Snapshot(f).Link.sequence==3 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_UP);
+        CHECK(Snapshot(f).Link.duplex==CTT_NETADAPTER_DUPLEX_HALF && Snapshot(f).Link.speed_bps==100000000);
+        CHECK(f->Links==3);
+        NetAdapterTestLogReset(); Poll(f,traffic); CHECK(f->Links==3);
+        for(int i=0;i<5;++i) CHECK(!NetAdapterTestLogCount((const char*[]){"ERROR","WARN","NOTICE","DEBUG","TRACE"}[i]));
+        f->HoldTx=false; f->AnyTx=true; OK(NetTestSessionSend(f->Adapter,bytes,64,2));
+        Cleanup(f); free(f);
+    }
+}
+
+// An answer that is older than the last event must not bring the old link back. A
+// failed drain carries the link too.
+static void TestLinkOfADrainEnd(void)
+{
+    struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r; RunForDeadlines(f);
+    f->NewLink=(struct ctt_netadapter_link){2,CTT_NETADAPTER_LINK_STATUS_DOWN,CTT_NETADAPTER_DUPLEX_UNKNOWN,0};
+    r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r); CHECK(f->Events==1);
+    struct ctt_netadapter_link newer={3,CTT_NETADAPTER_LINK_STATUS_UP,CTT_NETADAPTER_DUPLEX_FULL,0};
+    OK(NetAdapterLinkChanged(f->Adapter,2,&Session,&newer)); Deliver(f,0);
+    CHECK(Snapshot(f).Link.sequence==3 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_UP);
+
+    (void)Rest(f); f->NewLink.sequence=4; r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r);
+    f->Queue[0].Status=OS_EINVALPARAMS; Deliver(f,0);
+    CHECK(Snapshot(f).Link.sequence==4 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_DOWN);
+    (void)Rest(f); Cleanup(f);
+
+    // A link or a fault that the contract does not know fails the session.
+    for(int fault=0;fault<2;++fault) {
+        RunForDeadlines(f); r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r);
+        NetAdapterEvent_t e=Pop(f,0); NetAdapterTestLogReset();
+        if(fault) e.Fault=(oserr_t)__OS_ECOUNT; else e.Link.status=(enum ctt_netadapter_link_status)99;
+        CHECK(NetAdapterEvent(f->Adapter,2,&e,f->Now)==OS_EPROTOCOL);
+        CHECK(NetAdapterTestLogContains(fault?"has a fault that is not a status code":"which netd does not know"));
+        CHECK(Snapshot(f).LastError==OS_EPROTOCOL); Cleanup(f);
+    }
+    free(f);
+}
+
+// The fault event is lost. The next poll fails the session with the fault, on an idle
+// port, with a TX packet at the driver and with no packet there at all. The fault is
+// taken once, whichever report comes first.
+static void TestLostFaultFailsTheSession(void)
+{
+    const struct ctt_netadapter_fault fault={.status=OS_EDEVFAULT}, later={.status=OS_EBUSY};
+    for(int port=0;port<3;++port) {
+        struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r; RunForDeadlines(f);
+        if(port==1) { f->HoldTx=true; Send(f,1); (void)Rest(f); }
+        if(port==2) {
+            f->Adapter->Rx.Target=0; while(f->RxCount) Record(f,&f->Rx[--f->RxCount],true,false);
+            (void)Rest(f);
+        }
+        f->Fault=OS_EDEVFAULT; NetAdapterTestLogReset();
+        r=CheckDue(f,port==1?f->Adapter->Drain.NextPoll:f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r);
+        CHECK(Snapshot(f).State==NET_ADAPTER_RUNNING);
+        Deliver(f,0); CHECK(Snapshot(f).LastError==OS_EDEVFAULT);
+        CHECK(NetAdapterTestLogContains("the driver reported fault") && NetAdapterTestLogContains("(from a drain end)"));
+        CHECK(NetAdapterTestLogCount("ERROR")==1);
+        // The event arrives after all, and another fault behind it.
+        NetAdapterReportFault(f->Adapter,&fault,""); NetAdapterReportFault(f->Adapter,&later,"");
+        CHECK(NetAdapterTestLogCount("ERROR")==1 && Snapshot(f).LastError==OS_EDEVFAULT);
+        CHECK(Next(f,&r) && r.Operation==OP(CLOSE)); Handle(f,&r);
+        CHECK(Snapshot(f).State==NET_ADAPTER_CLOSED && Snapshot(f).LastError==OS_EDEVFAULT);
+        OK(NetAdapterDestroy(&f->Adapter)); CHECK(!g_netShm.Live);
+
+        // The event comes first here, and the drain end behind it changes nothing.
+        RunForDeadlines(f); f->Fault=OS_EDEVFAULT;
+        r=CheckDue(f,f->Adapter->Drain.NextIdlePoll,OP(DRAIN)); Handle(f,&r); NetAdapterTestLogReset();
+        NetAdapterReportFault(f->Adapter,&fault,""); CHECK(!NetAdapterTestLogContains("drain end"));
+        NetAdapterEvent_t e=Pop(f,0); CHECK(NetAdapterEvent(f->Adapter,2,&e,f->Now)==OS_ENOENT);
+        CHECK(NetAdapterTestLogCount("ERROR")==1); Cleanup(f); free(f);
+    }
+    puts("Lost events: a lost link change and a lost fault are found by the next poll");
 }
 
 // Loses requests and events at random. The session must do nothing before its
@@ -858,7 +1031,7 @@ static void TestNothingBeforeTheDeadline(void)
             if(state==NET_ADAPTER_QUARANTINED) { OK(NetAdapterDriverEnded(f->Adapter)); break; }
             if(state==NET_ADAPTER_RUNNING && action<3 && Snapshot(f).Buffers.TxFree) Send(f,0);
             if(state==NET_ADAPTER_RUNNING && action==4 && f->RxCount) Record(f,&f->Rx[--f->RxCount],true,false);
-            if(state==NET_ADAPTER_RUNNING && action==5 && i>30) NetAdapterStop(f->Adapter);
+            if(state==NET_ADAPTER_RUNNING && action==5) NetAdapterRefreshCounters(f->Adapter);
             if(action==6 && i>40) NetAdapterClose(f->Adapter);
             f->DropAck=RANDOM(4)==0; f->DropPush=RANDOM(4)==0; f->HoldTx=false; f->TxCallbacks=0;
             for(int turn=0;turn<200;++turn) {
@@ -882,17 +1055,21 @@ static void TestNothingBeforeTheDeadline(void)
     puts("Deadlines: a session with random losses does nothing before its deadline");
 }
 
-// The link can change between OPEN and the time the registry can match events.
-// That event is lost, so the session asks for the link once by itself.
-static void TestLinkIsAskedForAfterOpen(void)
+// The link can change and the driver can fault between OPEN and the time the registry
+// can match events. Those events are lost, so the first poll follows OPEN at once.
+static void TestFirstPollFollowsOpen(void)
 {
-    struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); CreateForDeadlines(f);
-    f->NewLink=(struct ctt_netadapter_link){2,CTT_NETADAPTER_LINK_STATUS_DOWN,CTT_NETADAPTER_DUPLEX_FULL,0};
-    Until(f,NET_ADAPTER_REGISTER_TX); CHECK(Snapshot(f).Link.sequence==1);
-    Until(f,NET_ADAPTER_RUNNING); (void)Rest(f);
-    CHECK(f->LinkRequests==1 && Snapshot(f).Link.sequence==2);
-    CHECK(Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_DOWN);
-    Cleanup(f); free(f);
+    for(int fault=0;fault<2;++fault) {
+        struct Fake* f=calloc(1,sizeof(*f)); CHECK(f); NetAdapterRequest_t r; CreateForDeadlines(f);
+        f->NewLink=(struct ctt_netadapter_link){2,CTT_NETADAPTER_LINK_STATUS_DOWN,CTT_NETADAPTER_DUPLEX_FULL,0};
+        if(fault) f->Fault=OS_EDEVFAULT;
+        r=Find(f,OP(OPEN)); Handle(f,&r); CHECK(Snapshot(f).Link.sequence==1);
+        CHECK(Next(f,&r) && r.Operation==OP(DRAIN)); Handle(f,&r); Deliver(f,0);
+        CHECK(Snapshot(f).Link.sequence==2 && Snapshot(f).Link.status==CTT_NETADAPTER_LINK_STATUS_DOWN);
+        if(fault) CHECK(Snapshot(f).LastError==OS_EDEVFAULT && Next(f,&r) && r.Operation==OP(CLOSE));
+        else { Until(f,NET_ADAPTER_RUNNING); CHECK(f->Drains<=2); }
+        Cleanup(f); free(f);
+    }
 }
 
 int main(void)
@@ -900,9 +1077,12 @@ int main(void)
     TestStateCallback(); TestPipeline(); TestReplayAndRecovery(); TestAckLossAndPartialAdmission();
     TestMalformedAndForeign(); TestQuarantine(); TestBusyAndSetupFailure();
     TestDriverEnded(); TestDriverEndedInEveryState();
-    TestIdleAckReplay(); TestDrainLoss(); TestDrainStaysOpenUntilItsEnd(); TestStopWindowAndLink();
+    TestSameIdInBothDirections(); TestIdleAckReplay(); TestDrainLoss(); TestDrainStaysOpenUntilItsEnd();
+    TestLostLinkIsRepaired(); TestLinkOfADrainEnd(); TestLostFaultFailsTheSession(); TestFirstPollFollowsOpen();
+    TestCloseWindowAndLink();
+    TestOpenRefused(); TestOpenWithoutAnswer(); TestOpenWithOtherFeatures();
     TestMalformedAdmissionAndProgress();
     TestChecksumOffload(); TestDirtySlotChecksum(); TestRetentionLimit();
-    TestRequestDeadlines(); TestPollDeadlines(); TestNothingBeforeTheDeadline(); TestLinkIsAskedForAfterOpen();
-    puts("net_adapter_test: v3 sessions passed"); return 0;
+    TestRequestDeadlines(); TestPollDeadlines(); TestNothingBeforeTheDeadline();
+    puts("net_adapter_test: sessions passed"); return 0;
 }

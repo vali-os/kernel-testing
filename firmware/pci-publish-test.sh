@@ -90,6 +90,30 @@ mutations = (
      "    PciCriticalSectionEnter();\n    device->Handler->PrepareHardware(device->Attachment, result);\n"
      "    PciCriticalSectionLeave();\n",
      "    device->Handler->PrepareHardware(device->Attachment, result);\n"),
+    # The ACPI nodes of the functions (__PublicationAcpiNodes).
+    ("node-not-found", "    PciAcpiNodeFind(pciDevice);\n", ""),
+    ("node-found-with-lock", "    PciAcpiNodeFind(pciDevice);\n",
+     "    PciCriticalSectionEnter();\n    PciAcpiNodeFind(pciDevice);\n    PciCriticalSectionLeave();\n"),
+    ("node-found-after-registration", "    if (status != OS_EOK) {\n        ERROR(\"__PublishPciDevice: DmPublicationAdd failed",
+     "    PciAcpiNodeFind(pciDevice);\n    if (status != OS_EOK) {\n        ERROR(\"__PublishPciDevice: DmPublicationAdd failed"),
+    # The power step (__PublicationPowerStep).
+    ("not-switched-on", "    return PciPowerOn(pciDevice);", "    return OS_EOK;"),
+    ("bridge-switched-on", "if (!PciDeviceAllowsDriverBinding(pciDevice) || !__HasMatchingDriver(device)) {", "if (!__HasMatchingDriver(device)) {"),
+    ("switched-on-without-driver", "if (!PciDeviceAllowsDriverBinding(pciDevice) || !__HasMatchingDriver(device)) {",
+     "if (!PciDeviceAllowsDriverBinding(pciDevice)) {"),
+    ("class-not-compared", "        .Class = device->Base.Class,\n", ""),
+    ("bound-after-power-failure", "    allowBinding = status == OS_EOK && PciDeviceAllowsDriverBinding(pciDevice);",
+     "    allowBinding = PciDeviceAllowsDriverBinding(pciDevice);"),
+    ("host-goes-on-after-lost-registers", "    if (status != OS_EOK && pciDevice->Host->Status.State == PciHostConfigurationUnknown) {",
+     "    if (0) {"),
+    ("switched-on-before-node", "    PciAcpiNodeFind(pciDevice);\n\n    // Keep the I/O", "    (void)__SwitchOnForDriver(pciDevice, device);\n    PciAcpiNodeFind(pciDevice);\n\n    // Keep the I/O"),
+    ("nodes-not-removed", "    status = __PciRemoveAcpiNodes(device);\n", "    status = OS_EOK;\n"),
+    ("nodes-in-use-ignored", "    status = __PciRemoveAcpiNodes(device);\n    if (status != OS_EOK) {",
+     "    status = __PciRemoveAcpiNodes(device);\n    if (0) {"),
+    ("nodes-of-children-kept", "        status = __PciRemoveAcpiNodes(element->value);", "        status = OS_EOK;"),
+    ("node-failure-of-child-ignored",
+     "        status = __PciRemoveAcpiNodes(element->value);\n        if (status != OS_EOK) {",
+     "        status = __PciRemoveAcpiNodes(element->value);\n        if (0) {"),
 )
 # A BAR without an address (__PublicationUnplacedBars), in publish.c, device.c
 # and bar-assignment.c.

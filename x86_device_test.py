@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DEVICE = Path("kernel/arch/x86/components/device.c")
+DEVICE = Path("kernel/arch/x86/memory/device.c")
 
 ARCHITECTURES = {
     "amd64": ["-D__amd64__", '-DPRIxIN="lx"'],
@@ -118,13 +118,14 @@ def build(output, architecture):
              "-DSERVICEABI=", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ARCHITECTURES[architecture]
-    for directory in ("testing/include", "kernel/include", "librt/libos/include"):
+    for directory in ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include",
+                      "kernel/arch/x86/memory/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     binary = output / f"x86-device-{architecture}"
     sources = [ROOT / "testing/x86_device_test.c", output / DEVICE,
-               ROOT / "kernel/arch/x86/components/memory-map.c"]
+               ROOT / "kernel/arch/x86/memory/memory-map.c"]
     subprocess.run(flags + [str(path) for path in sources] +
                    ["-Wl,--wrap=ArchFirmwareClassifyMemory", "-o", str(binary)], check=True)
     return binary

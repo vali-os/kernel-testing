@@ -10,12 +10,11 @@ __TestBufferCacheAlignment(void)
     const uint32_t strides[] = { 2048, 2048, 2048, 2048, 2048 };
     const size_t invalidLines[] = { 0, 3, 8192 };
     struct ctt_netadapter_info info;
-    struct ctt_netadapter_pool pool;
+    struct ctt_netadapter_pool pools[2];
     NetBufferConfig_t          config = Config();
     NetBufferManager_t*        manager = NULL;
     NetBufferLease_t           leases[4];
     NetBufferView_t            view;
-    uint64_t                  key;
     uintptr_t                 previousLast;
     uintptr_t                 first;
     unsigned int              calls;
@@ -28,10 +27,10 @@ __TestBufferCacheAlignment(void)
         info.required_headroom = i < 2 ? 0 : 17;
         info.required_tailroom = i < 2 ? 0 : 7;
         g_netCpu.CacheLineSize = lines[i];
-        OK(NetBuffersCreate(&g_session, &info, &config, &manager));
-        OK(NetBuffersBeginRegistration(manager, RX, &key, &pool));
-        CHECK(pool.slot_size == strides[i]);
-        OK(NetBuffersRegistered(manager, &g_session, RX, 100));
+        OK(NetBuffersCreate(&info, &config, &manager));
+        OK(NetBuffersOffer(manager, &pools[0], &pools[1]));
+        CHECK(pools[0].slot_size == strides[i] && pools[1].slot_size == strides[i]);
+        OK(NetBuffersOpened(manager, &g_session));
 
         // Actual frame addresses must not share cache lines with their neighbors.
         previousLast = 0;
@@ -54,15 +53,15 @@ __TestBufferCacheAlignment(void)
     calls = g_netShm.Calls;
     for (i = 0; i < sizeof(invalidLines) / sizeof(invalidLines[0]); i++) {
         g_netCpu.CacheLineSize = invalidLines[i];
-        CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_EINVALPARAMS);
+        CHECK(NetBuffersCreate(&info, &config, &manager) == OS_EINVALPARAMS);
         CHECK(manager == NULL && g_netShm.Calls == calls);
     }
     g_netCpu.CacheLineSize = 64;
     g_netCpu.QueryBytes = 0;
-    CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_EINVALPARAMS);
+    CHECK(NetBuffersCreate(&info, &config, &manager) == OS_EINVALPARAMS);
     g_netCpu.QueryBytes = sizeof(OSSystemCPUInfo_t);
     g_netCpu.QueryStatus = OS_ENOTSUPPORTED;
-    CHECK(NetBuffersCreate(&g_session, &info, &config, &manager) == OS_ENOTSUPPORTED);
+    CHECK(NetBuffersCreate(&info, &config, &manager) == OS_ENOTSUPPORTED);
     g_netCpu.QueryStatus = OS_EOK;
     CHECK(manager == NULL && g_netShm.Calls == calls);
     puts("Packet alignment: independent cache lines, hardware alignment and query failures passed");

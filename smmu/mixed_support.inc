@@ -18,8 +18,8 @@
  * and VT-d backends.
  */
 
-#include <arch/x86/cpu.h>
-#include <arch/x86/device.h>
+#include <x86/cpu.h>
+#include <x86/device.h>
 #include <component/timer.h>
 
 #define __MIXED_POOL_BASE 0x80000000ULL

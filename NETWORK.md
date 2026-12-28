@@ -40,5 +40,5 @@ These tests cover local sockets. IPv4/IPv6 and Ethernet integration remain
 unfinished; rejecting those domains is intentional.
 
 The separate [netadapter IPC suite](../docs/netadapter-ipc-tests.md) uses
-`VALI_NET_ADAPTER_TESTS=ON` to run netd's v2 sessions against a software controller
+`VALI_NET_ADAPTER_TESTS=ON` to run netd's sessions against a software controller
 in another process. It is independent of the local-socket tests above.

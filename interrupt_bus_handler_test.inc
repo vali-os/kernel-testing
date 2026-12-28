@@ -1,38 +1,38 @@
 #include <os/types/interrupt_group.h>
-// Production completion, group and syscall paths; only hardware and VM are mocked.
-static int g_completionChildHandled;
-static unsigned int g_otherCompletionCalls;
+// Production bus handler, group and syscall paths; only hardware and VM are mocked.
+static int g_busHandlerChildHandled;
+static unsigned int g_otherBusHandlerCalls;
 
 static irqstatus_t
-__OtherCompletionCallback(
+__OtherBusHandler(
     _In_ InterruptFunctionTable_t* functions,
     _In_ void*                     context)
 {
     (void)functions;
     (void)context;
-    CHECK(g_handlerCalls == g_completionHandlerBefore + 1);
-    CHECK(g_ackCalls == g_completionParentBefore);
-    g_otherCompletionCalls++;
+    CHECK(g_handlerCalls == g_handlerCallsBefore + 1);
+    CHECK(g_ackCalls == g_ackCallsBefore);
+    g_otherBusHandlerCalls++;
     return IRQSTATUS_HANDLED;
 }
 
 static irqstatus_t
-__CompletionChild(
+__BusHandlerChild(
     _In_ InterruptFunctionTable_t* functions,
     _In_ void*                     context)
 {
     __CountHandler(functions, context);
-    return g_completionChildHandled ? IRQSTATUS_HANDLED : IRQSTATUS_NOT_HANDLED;
+    return g_busHandlerChildHandled ? IRQSTATUS_HANDLED : IRQSTATUS_NOT_HANDLED;
 }
 
 static irqstatus_t
-__CompletionCallback(
+__BusHandler(
     _In_ InterruptFunctionTable_t* functions,
     _In_ void*                     context)
 {
     InterruptResourceTable_t* resources = context;
 
-    // Arbitrary test registers prove that the core invokes provider code;
+    // Arbitrary test registers prove that the core runs the bus handler;
     // no register layout or trigger encoding belongs in the generic kernel.
     functions->WriteIoSpace(resources->IoResources[0], 24, 0x5a, 4);
     functions->ReadIoSpace(resources->IoResources[0], 28, 4);
@@ -40,7 +40,7 @@ __CompletionCallback(
 }
 
 static void
-__TestCompletionBindings(void)
+__TestBusHandlerBindings(void)
 {
     InterruptGroupRequest_t allocation = {
         .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
@@ -48,14 +48,14 @@ __TestCompletionBindings(void)
     InterruptGroupResult_t first;
     DeviceInterruptMessage_t firstMessage, secondMessage;
     InterruptGroupResult_t second;
-    InterruptBindRequest_t bind = { .Resources.Handler = __CompletionChild };
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptBindRequest_t bind = { .Resources.Handler = __BusHandlerChild };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[2] = { 0 };
-    struct InterruptBusAttachRequest provider = {
+    struct InterruptBusAttachRequest attach = {
         .Principal = 2, .Device = 42, .Count = 1, .Vectors = vectors
     };
     uuid_t closeHandle;
-    uuid_t completion;
+    uuid_t busHandler;
     uuid_t failed;
     uuid_t id;
     unsigned int handled;
@@ -63,18 +63,18 @@ __TestCompletionBindings(void)
     g_identityClone = 1;
     g_messageVectors = 2;
     allocation.ControllerID = g_testMessageDomain;
-    provider.ControllerID = g_testMessageDomain;
-    g_completionIo = (DeviceIo_t) {
+    attach.ControllerID = g_testMessageDomain;
+    g_busHandlerIo = (DeviceIo_t) {
         .Id = 900, .Type = DeviceIoMemoryBased,
         .Access.Memory.Length = 64, .Access.Memory.VirtualBase = 0x1000
     };
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
     g_currentSpace = 3;
     // __TestInterruptHostCapability covers each bus call. Here a driver's
     // capabilities are refused before anything is changed.
     g_callerCapabilities = __TEST_DRIVER_CAPABILITIES;
     CHECK(DeviceInterruptBusHandlerCreate(&failed) == OS_EPERMISSIONS);
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusStatus(0, 2, 42) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusClose(0, 2, 42) == OS_EPERMISSIONS);
     g_callerCapabilities = CAPABILITY_ALL;
@@ -95,35 +95,35 @@ __TestCompletionBindings(void)
     g_failIo = 0;
     CHECK(DeviceInterruptBusHandlerRelease(failed) == OS_EOK);
     CHECK(g_liveMappings == 0);
-    CHECK(DeviceInterruptBusHandlerCreate(&completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completion, &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandler, &resources) == OS_EOK);
     CHECK(g_liveIo == 1);
     g_currentSpace = 4;
-    CHECK(DeviceInterruptBusHandlerRelease(completion) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandler) == OS_EPERMISSIONS);
 
     g_currentSpace = 2;
     CHECK(ScInterruptAllocate(&allocation, &first) == OS_EOK);
     CHECK(ScInterruptGetMessage(first.Handle, 0, &firstMessage) == OS_EOK);
     id = g_groups->Vectors[0].Id;
-    provider.Allocation = first.Handle;
+    attach.Allocation = first.Handle;
     g_currentSpace = 3;
-    provider.Allocation++;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_ENOENT);
-    provider.Allocation--;
-    provider.Principal = 9;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
-    provider.Principal = 2;
-    provider.Count = 2;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EINVALPARAMS);
-    provider.Count = 1;
-    provider.ControllerID++;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EINVALPARAMS);
-    provider.ControllerID--;
-    vectors[0].Completion = completion;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EOK);
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EOK);
+    attach.Allocation++;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_ENOENT);
+    attach.Allocation--;
+    attach.Principal = 9;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
+    attach.Principal = 2;
+    attach.Count = 2;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
+    attach.Count = 1;
+    attach.ControllerID++;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
+    attach.ControllerID--;
+    vectors[0].Completion = busHandler;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     g_currentSpace = 4;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusStatus(first.Handle, 2, 42) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusClose(first.Handle, 2, 42) == OS_EPERMISSIONS);
     g_currentSpace = 3;
@@ -131,15 +131,15 @@ __TestCompletionBindings(void)
     CHECK(DeviceInterruptBusClose(first.Handle, 9, 42) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusStatus(first.Handle, 2, 43) == OS_EPERMISSIONS);
     CHECK(DeviceInterruptBusClose(first.Handle, 2, 43) == OS_EPERMISSIONS);
-    provider.Device++;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EPERMISSIONS);
-    provider.Device--;
+    attach.Device++;
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
+    attach.Device--;
     g_failCopyOut = 1;
-    CHECK(DeviceInterruptBusAttach(&provider) != OS_EOK);
+    CHECK(DeviceInterruptBusAttach(&attach) != OS_EOK);
     g_failCopyOut = 0;
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_EOK);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     CHECK(vectors[0].Message.Data == firstMessage.Data);
-    CHECK(DeviceInterruptBusHandlerRelease(completion) == OS_EBUSY);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandler) == OS_EBUSY);
     closeHandle = first.Handle;
 
     g_currentSpace = 2;
@@ -147,25 +147,25 @@ __TestCompletionBindings(void)
     CHECK(ScInterruptRelease(first.Handle) == OS_EBUSY);
     CHECK(ScInterruptEnable(first.Handle) == OS_EOK);
     for (handled = 0; handled < 2; handled++) {
-        g_completionChildHandled = handled;
-        g_completionAcks = g_completionReads = 0;
-        g_completionHandlerBefore = g_handlerCalls;
-        g_completionParentBefore = g_ackCalls;
+        g_busHandlerChildHandled = handled;
+        g_busHandlerAcks = g_busHandlerReads = 0;
+        g_handlerCallsBefore = g_handlerCalls;
+        g_ackCallsBefore = g_ackCalls;
         InterruptHandle(NULL, firstMessage.Data);
-        CHECK(g_completionAcks == 1 && g_completionReads == 1);
-        CHECK(g_ackCalls == g_completionParentBefore + 1);
+        CHECK(g_busHandlerAcks == 1 && g_busHandlerReads == 1);
+        CHECK(g_ackCalls == g_ackCallsBefore + 1);
     }
     g_currentSpace = 3;
     CHECK(DeviceInterruptBusClose(closeHandle, 2, 42) == OS_EBUSY);
     g_currentSpace = 2;
-    InterruptReadEnter();
+    __EnterWalk(1);
     g_holdReader = 1;
     CHECK(ScInterruptDisable(first.Handle) == OS_EOK);
     CHECK(!g_holdReader && g_liveIo == 1);
     g_currentSpace = 3;
     CHECK(DeviceInterruptBusClose(closeHandle, 2, 42) == OS_EOK);
     CHECK(DeviceInterruptBusClose(closeHandle, 2, 42) == OS_EOK);
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_ENOENT);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_ENOENT);
 
     // Closing a newer allocation must not erase the older one's closed state.
     g_currentSpace = 2;
@@ -174,22 +174,22 @@ __TestCompletionBindings(void)
     g_currentSpace = 3;
     closeHandle = second.Handle;
     CHECK(DeviceInterruptBusClose(closeHandle, 2, 42) == OS_EOK);
-    CHECK(DeviceInterruptBusAttach(&provider) == OS_ENOENT);
+    CHECK(DeviceInterruptBusAttach(&attach) == OS_ENOENT);
     g_currentSpace = 2;
     CHECK(ScInterruptRelease(second.Handle) == OS_EOK);
     CHECK(ScInterruptRelease(first.Handle) == OS_EOK);
     CHECK(InterruptUnregister(id) == OS_EOK);
     g_currentSpace = 3;
     g_failUnmap = 1;
-    CHECK(DeviceInterruptBusHandlerRelease(completion) == OS_EUNKNOWN);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandler) == OS_EUNKNOWN);
     g_failUnmap = 0;
-    CHECK(DeviceInterruptBusHandlerRelease(completion) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandler) == OS_EOK);
     CHECK(g_busHandlers == NULL);
 
     g_identityClone = 0;
     g_messageVectors = 0;
     __CheckEmpty();
-    puts("Provider completions: callback/EOI order, ownership, replay and mapping failure passed");
+    puts("Bus handlers: handler/EOI order, ownership, replay and mapping failure passed");
 }
 
 static void
@@ -199,15 +199,15 @@ __TestGroupAttachment(void)
         .Minimum = 3, .Optimal = 3, .Kind = InterruptSourceMessage
     };
     InterruptGroupResult_t result;
-    InterruptBindRequest_t bind = { .Resources.Handler = __CompletionChild };
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptBindRequest_t bind = { .Resources.Handler = __BusHandlerChild };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[3] = { 0 };
     struct InterruptBusAttachRequest attach = {
         .Principal = 2, .Device = 42,
         .Count = 3, .Vectors = vectors
     };
     DeviceInterruptMessage_t message;
-    uuid_t completions[2];
+    uuid_t busHandlers[2];
     uuid_t ids[3];
     uuid_t foreign;
     uuid_t unready;
@@ -218,13 +218,13 @@ __TestGroupAttachment(void)
     g_messageVectors = 3;
     allocation.ControllerID = g_testMessageDomain;
     attach.ControllerID = g_testMessageDomain;
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(&completions[0]) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completions[0], &resources) == OS_EOK);
-    resources.Handler = __OtherCompletionCallback;
-    CHECK(DeviceInterruptBusHandlerCreate(&completions[1]) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completions[1], &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandlers[0]) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandlers[0], &resources) == OS_EOK);
+    resources.Handler = __OtherBusHandler;
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandlers[1]) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandlers[1], &resources) == OS_EOK);
     CHECK(DeviceInterruptBusHandlerCreate(&unready) == OS_EOK);
     g_currentSpace = 4;
     CHECK(DeviceInterruptBusHandlerCreate(&foreign) == OS_EOK);
@@ -234,8 +234,8 @@ __TestGroupAttachment(void)
     CHECK(ScInterruptAllocate(&allocation, &result) == OS_EOK);
     attach.Allocation = result.Handle;
     g_currentSpace = 3;
-    vectors[0].Completion = completions[0];
-    vectors[2].Completion = completions[1];
+    vectors[0].Completion = busHandlers[0];
+    vectors[2].Completion = busHandlers[1];
     attach.Count = 0;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
     attach.Count = INTERRUPT_BUS_MAX_VECTORS + 1;
@@ -251,20 +251,20 @@ __TestGroupAttachment(void)
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
     g_failCopyAddress = NULL;
 
-    // Failure at the last entry must undo the first reference and the claim,
-    // including when the middle vector intentionally has no completion.
+    // Failure at the last entry must undo the first reference and the attachment,
+    // including when the middle vector intentionally has no bus handler.
     vectors[2].Completion = UINT32_MAX;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_ENOENT);
     vectors[2].Completion = foreign;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EPERMISSIONS);
     vectors[2].Completion = unready;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EBUSY);
-    CHECK(DeviceInterruptBusHandlerRelease(completions[0]) == OS_EOK);
-    resources.Handler = __CompletionCallback;
-    CHECK(DeviceInterruptBusHandlerCreate(&completions[0]) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completions[0], &resources) == OS_EOK);
-    vectors[0].Completion = completions[0];
-    vectors[2].Completion = completions[1];
+    CHECK(DeviceInterruptBusHandlerRelease(busHandlers[0]) == OS_EOK);
+    resources.Handler = __BusHandler;
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandlers[0]) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandlers[0], &resources) == OS_EOK);
+    vectors[0].Completion = busHandlers[0];
+    vectors[2].Completion = busHandlers[1];
     g_currentSpace = 2;
     CHECK(ScInterruptRelease(result.Handle) == OS_EOK);
     CHECK(ScInterruptAllocate(&allocation, &result) == OS_EOK);
@@ -283,15 +283,15 @@ __TestGroupAttachment(void)
     g_failCopyOut = 1;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EINVALPARAMS);
     g_failCopyOut = 0;
-    CHECK(DeviceInterruptBusHandlerRelease(completions[0]) == OS_EBUSY);
-    CHECK(DeviceInterruptBusHandlerRelease(completions[1]) == OS_EBUSY);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandlers[0]) == OS_EBUSY);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandlers[1]) == OS_EBUSY);
     for (i = 0; i < 3; i++) {
         vectors[i].Message = (DeviceInterruptMessage_t) { 123, 456, 789 };
     }
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     CHECK(DeviceInterruptBusStatus(result.Handle, 2, 42) == OS_EBUSY);
-    vectors[1].Completion = completions[0];
+    vectors[1].Completion = busHandlers[0];
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EBUSY);
     vectors[1].Completion = UUID_INVALID;
 
@@ -308,17 +308,17 @@ __TestGroupAttachment(void)
         CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
         CHECK(DeviceInterruptBusStatus(result.Handle, 2, 42) == OS_EOK);
         for (i = 0; i < 3; i++) {
-            g_completionChildHandled = cycle;
-            g_completionAcks = 0;
-            g_completionReads = 0;
-            g_otherCompletionCalls = 0;
-            g_completionHandlerBefore = g_handlerCalls;
-            g_completionParentBefore = g_ackCalls;
+            g_busHandlerChildHandled = cycle;
+            g_busHandlerAcks = 0;
+            g_busHandlerReads = 0;
+            g_otherBusHandlerCalls = 0;
+            g_handlerCallsBefore = g_handlerCalls;
+            g_ackCallsBefore = g_ackCalls;
             InterruptHandle(NULL, vectors[i].Message.Data);
-            CHECK(g_handlerCalls == g_completionHandlerBefore + 1);
-            CHECK(g_ackCalls == g_completionParentBefore + 1);
-            CHECK(g_completionAcks == (i == 0 ? 1U : 0U));
-            CHECK(g_otherCompletionCalls == (i == 2 ? 1U : 0U));
+            CHECK(g_handlerCalls == g_handlerCallsBefore + 1);
+            CHECK(g_ackCalls == g_ackCallsBefore + 1);
+            CHECK(g_busHandlerAcks == (i == 0 ? 1U : 0U));
+            CHECK(g_otherBusHandlerCalls == (i == 2 ? 1U : 0U));
         }
         g_currentSpace = 2;
         CHECK(ScInterruptDisable(result.Handle) == OS_EOK);
@@ -328,8 +328,8 @@ __TestGroupAttachment(void)
     CHECK(DeviceInterruptBusClose(result.Handle, 2, 42) == OS_EOK);
     CHECK(DeviceInterruptBusClose(result.Handle, 2, 42) == OS_EOK);
     CHECK(DeviceInterruptBusAttach(&attach) == OS_ENOENT);
-    CHECK(DeviceInterruptBusHandlerRelease(completions[0]) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerRelease(completions[1]) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandlers[0]) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandlers[1]) == OS_EOK);
     CHECK(DeviceInterruptBusHandlerRelease(unready) == OS_EOK);
     g_currentSpace = 4;
     CHECK(DeviceInterruptBusHandlerRelease(foreign) == OS_EOK);
@@ -341,14 +341,14 @@ __TestGroupAttachment(void)
     g_identityClone = 0;
     g_messageVectors = 0;
     __CheckEmpty();
-    puts("Group attachment: atomic rollback, copied arrays, retries, per-vector completion selection and rebind passed");
+    puts("Group attachment: atomic rollback, copied arrays, retries, per-vector bus handler selection and rebind passed");
 }
 
 static SystemInterrupt_t*          g_bindingEntry;
 static struct InterruptBusHandler* g_bindingCallback;
 
 // Runs each time the table lock is dropped. No other CPU may see the handler of
-// the reservation without its bus callback.
+// the reservation without its bus handler.
 static void
 __CheckBoundCallback(void)
 {
@@ -357,7 +357,7 @@ __CheckBoundCallback(void)
     }
 }
 
-// The bind of a group stores the bus callback together with the handler. A bind
+// The bind of a group stores the bus handler together with the device handler. A bind
 // that fails stores none, and an unbind or a disable clears it.
 static void
 __TestBindBusHandler(void)
@@ -366,10 +366,10 @@ __TestBindBusHandler(void)
         .ControllerID = g_testMessageDomain, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
     };
     InterruptBindRequest_t bind = {
-        .Resources.Handler = __CompletionChild, .Resources.HandleResource = UUID_INVALID,
+        .Resources.Handler = __BusHandlerChild, .Resources.HandleResource = UUID_INVALID,
         .Resources.MemoryResources[0] = { .Address = 0x2005, .Length = 128 }
     };
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[1] = { 0 };
     struct InterruptBusAttachRequest attach = {
         .Principal = 2, .Device = 42, .Count = 1, .Vectors = vectors
@@ -377,23 +377,23 @@ __TestBindBusHandler(void)
     InterruptGroupResult_t result;
     InterruptDescriptor_t  descriptor = { .Line = (int)g_testIndex };
     SystemInterrupt_t*     entry;
-    uuid_t                 completion;
+    uuid_t                 busHandler;
     uuid_t                 plain;
 
     g_identityClone = 1;
     g_messageVectors = 1;
     attach.ControllerID = g_testMessageDomain;
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(&completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completion, &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandler, &resources) == OS_EOK);
     g_currentSpace = 2;
     CHECK(ScInterruptAllocate(&allocation, &result) == OS_EOK);
     entry = InterruptGet(__FindGroup(result.Handle)->Vectors[0].Id);
     CHECK(entry != NULL);
     g_currentSpace = 3;
     attach.Allocation = result.Handle;
-    vectors[0].Completion = completion;
+    vectors[0].Completion = busHandler;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     g_currentSpace = 2;
     CHECK(g_busHandlers != NULL && entry->BusHandler == NULL);
@@ -426,14 +426,14 @@ __TestBindBusHandler(void)
     CHECK(InterruptBind(entry->Id, &bind.Resources, NULL) == OS_EBUSY);
     CHECK(entry->BusHandler == g_busHandlers);
 
-    // Unbind and disable clear it, and a new bind stores it again.
-    CHECK(InterruptGroupUnbind(InterruptGroupCallerProcess, result.Handle) == OS_EOK);
+    // A disable clears it, and a new bind stores it again.
+    CHECK(ScInterruptDisable(result.Handle) == OS_EOK);
     CHECK(entry->BusHandler == NULL);
     CHECK(ScInterruptBind(result.Handle, &bind) == OS_EOK && entry->BusHandler == g_busHandlers);
     CHECK(ScInterruptDisable(result.Handle) == OS_EOK && entry->BusHandler == NULL);
     InterruptPut(entry);
 
-    // Without a bus callback the bind stores none.
+    // Without a bus handler the bind stores none.
     CHECK(InterruptReserve(&descriptor, 0, &plain) == OS_EOK);
     CHECK(InterruptBind(plain, &bind.Resources, NULL) == OS_EOK);
     entry = InterruptGet(plain);
@@ -443,13 +443,13 @@ __TestBindBusHandler(void)
 
     g_currentSpace = 3;
     CHECK(DeviceInterruptBusClose(result.Handle, 2, 42) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerRelease(completion) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerRelease(busHandler) == OS_EOK);
     g_currentSpace = 2;
     CHECK(ScInterruptRelease(result.Handle) == OS_EOK);
     g_messageVectors = 0;
     g_identityClone = 0;
     __CheckEmpty();
-    puts("Bus callbacks: stored with the handler by the bind, none after a failed bind or an unbind passed");
+    puts("Bus handlers: stored with the handler by the bind, none after a failed bind or an unbind passed");
 }
 
 // The cleanup after a process runs in the janitor thread, which belongs to no
@@ -534,7 +534,7 @@ __TestProcessExit(void)
     // yield fake checks that mappings still exist while the release waits.
     g_currentSpace = __JANITOR_SPACE;
     yields = g_yields;
-    InterruptReadEnter();
+    __EnterWalk(1);
     g_holdReader = 1;
     __CaptureDiagnostics("InterruptReleaseProcess: process 2: released 2 groups and 0 bus callbacks, "
                          "disabled 0 groups of other processes, 0 failures", OSSYSLOGLEVEL_DEBUG);
@@ -575,7 +575,7 @@ __TestProcessExit(void)
 }
 
 // When a bus process ends, the groups of live drivers attached to it are
-// disabled and lose the bus callbacks, and then the callbacks are released.
+// disabled and lose the bus handlers, and then the bus handlers are released.
 // Each driver keeps its group: enable and bind answer OS_EPERMISSIONS, and
 // disable and release still work without the bus closing the attachment.
 static void
@@ -586,8 +586,8 @@ __TestBusProcessExit(void)
     };
     InterruptGroupResult_t enabled;
     InterruptGroupResult_t attached;
-    InterruptBindRequest_t bind = { .Resources.Handler = __CompletionChild };
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptBindRequest_t bind = { .Resources.Handler = __BusHandlerChild };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[1] = { 0 };
     struct InterruptBusAttachRequest attach = {
         .Principal = 2, .Device = 42, .Count = 1, .Vectors = vectors
@@ -595,7 +595,7 @@ __TestBusProcessExit(void)
     DeviceInterruptMessage_t enabledMessage;
     DeviceInterruptMessage_t attachedMessage;
     SystemInterrupt_t* entry;
-    uuid_t completion;
+    uuid_t busHandler;
     uuid_t foreign;
     uuid_t id;
     unsigned int calls;
@@ -607,7 +607,7 @@ __TestBusProcessExit(void)
     g_messageVectors = 2;
     allocation.ControllerID = g_testMessageDomain;
     attach.ControllerID = g_testMessageDomain;
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
 
     // Bus process 3 has one callback. Driver 2 has an enabled group and
     // driver 4 a group that is only attached, both on that callback. Another
@@ -616,8 +616,8 @@ __TestBusProcessExit(void)
     CHECK(DeviceInterruptBusHandlerCreate(&foreign) == OS_EOK);
     CHECK(DeviceInterruptBusHandlerBind(foreign, &resources) == OS_EOK);
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(&completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completion, &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandler, &resources) == OS_EOK);
     g_currentSpace = 2;
     CHECK(ScInterruptAllocate(&allocation, &enabled) == OS_EOK);
     CHECK(ScInterruptGetMessage(enabled.Handle, 0, &enabledMessage) == OS_EOK);
@@ -626,7 +626,7 @@ __TestBusProcessExit(void)
     CHECK(ScInterruptAllocate(&allocation, &attached) == OS_EOK);
     CHECK(ScInterruptGetMessage(attached.Handle, 0, &attachedMessage) == OS_EOK);
     g_currentSpace = 3;
-    vectors[0].Completion = completion;
+    vectors[0].Completion = busHandler;
     attach.Allocation = enabled.Handle;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
     attach.Allocation = attached.Handle;
@@ -635,19 +635,19 @@ __TestBusProcessExit(void)
     g_currentSpace = 2;
     CHECK(ScInterruptBind(enabled.Handle, &bind) == OS_EOK);
     CHECK(ScInterruptEnable(enabled.Handle) == OS_EOK);
-    g_completionChildHandled = 1;
-    g_completionAcks = g_completionReads = 0;
-    g_completionHandlerBefore = g_handlerCalls;
-    g_completionParentBefore = g_ackCalls;
+    g_busHandlerChildHandled = 1;
+    g_busHandlerAcks = g_busHandlerReads = 0;
+    g_handlerCallsBefore = g_handlerCalls;
+    g_ackCallsBefore = g_ackCalls;
     InterruptHandle(NULL, enabledMessage.Data);
-    CHECK(g_completionAcks == 1);
+    CHECK(g_busHandlerAcks == 1);
     CHECK(g_liveMappings == 3 && g_liveIo == 2);
 
     // The bus process ends while driver 2's handler runs on another CPU.
     g_currentSpace = __JANITOR_SPACE;
     disables = g_disableCalls;
     yields = g_yields;
-    InterruptReadEnter();
+    __EnterWalk(1);
     g_holdReader = 1;
     __CaptureDiagnostics("InterruptReleaseProcess: process 3: released 0 groups and 1 bus callbacks, "
                          "disabled 2 groups of other processes, 0 failures", OSSYSLOGLEVEL_DEBUG);
@@ -669,9 +669,9 @@ __TestBusProcessExit(void)
           entry->BusHandler == NULL && !atomic_load(&entry->Enabled));
     InterruptPut(entry);
     calls = g_handlerCalls;
-    acks = g_completionAcks;
+    acks = g_busHandlerAcks;
     InterruptHandle(NULL, enabledMessage.Data);
-    CHECK(g_handlerCalls == calls && g_completionAcks == acks);
+    CHECK(g_handlerCalls == calls && g_busHandlerAcks == acks);
 
     // The drivers live on. Enable and bind are refused, so nothing can run
     // without the bus. Disable and release need no close from the bus.
@@ -696,25 +696,15 @@ __TestBusProcessExit(void)
     puts("Bus process exit: attached groups disabled and closed, callbacks detached and released passed");
 }
 
-// Updating marks one group or callback operation of another thread. The
-// cleanup waits for it (ArchThreadYield) and then does its work, so nothing
-// is skipped and nothing waits forever.
-static struct __InterruptGroup*    g_updatingGroup;
+// The cleanup waits for a group that another thread works on (its mutex) and for
+// a callback that another thread changes (Updating, with ArchThreadYield). Then
+// it does its work, so nothing is skipped and nothing waits forever.
 static struct InterruptBusHandler* g_updatingCallback;
 
 static void
 __FinishCallbackUpdate(void)
 {
     g_updatingCallback->Updating = 0;
-}
-
-static void
-__FinishGroupUpdate(void)
-{
-    g_updatingGroup->Updating = 0;
-    if (g_updatingCallback != NULL) {
-        g_yieldAction = __FinishCallbackUpdate;
-    }
 }
 
 static void
@@ -725,57 +715,55 @@ __TestProcessExitWaits(void)
     };
     InterruptGroupResult_t driver;
     InterruptGroupResult_t attached;
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[1] = { 0 };
     struct InterruptBusAttachRequest attach = {
         .Principal = 4, .Device = 42, .Count = 1, .Vectors = vectors
     };
     DeviceInterruptMessage_t message;
-    uuid_t completion;
+    unsigned int waits;
+    uuid_t busHandler;
 
     g_identityClone = 1;
     g_messageVectors = 2;
     allocation.ControllerID = g_testMessageDomain;
     attach.ControllerID = g_testMessageDomain;
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
 
     // The bus of driver 2 is changing its group when the driver ends.
     g_currentSpace = 2;
     CHECK(ScInterruptAllocate(&allocation, &driver) == OS_EOK);
     CHECK(ScInterruptGetMessage(driver.Handle, 0, &message) == OS_EOK);
-    g_updatingGroup = g_groups;
-    g_updatingGroup->Updating = 1;
-    g_yieldAction = __FinishGroupUpdate;
-    g_updateYields = 0;
+    waits = g_mutexWaits;
+    __HoldGroupUntilWait(g_groups);
     g_currentSpace = __JANITOR_SPACE;
     InterruptReleaseProcess(2);
-    CHECK(g_updateYields == 1 && g_yieldAction == NULL && g_groups == NULL);
+    CHECK(g_mutexWaits == waits + 1 && g_mutexWaitAction == NULL && g_groups == NULL);
     __CheckMessageRetired(message.Data);
 
     // Bus 3 ends while driver 4 changes its attached group, and while the
     // callback is still marked by a call that is finishing.
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(&completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completion, &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandler, &resources) == OS_EOK);
     g_currentSpace = 4;
     CHECK(ScInterruptAllocate(&allocation, &attached) == OS_EOK);
     CHECK(ScInterruptGetMessage(attached.Handle, 0, &message) == OS_EOK);
     g_currentSpace = 3;
-    vectors[0].Completion = completion;
+    vectors[0].Completion = busHandler;
     attach.Allocation = attached.Handle;
     CHECK(DeviceInterruptBusAttach(&attach) == OS_EOK);
-    g_updatingGroup = g_groups;
-    g_updatingGroup->Updating = 1;
+    __HoldGroupUntilWait(g_groups);
     g_updatingCallback = g_busHandlers;
     g_updatingCallback->Updating = 1;
-    g_yieldAction = __FinishGroupUpdate;
+    g_yieldAction = __FinishCallbackUpdate;
     g_updateYields = 0;
     g_currentSpace = __JANITOR_SPACE;
     InterruptReleaseProcess(3);
-    CHECK(g_updateYields == 2 && g_yieldAction == NULL);
-    CHECK(g_busHandlers == NULL && g_groups->Bus.State == __InterruptBusLeaseClosed &&
+    CHECK(g_mutexWaits == waits + 2 && g_mutexWaitAction == NULL);
+    CHECK(g_updateYields == 1 && g_yieldAction == NULL);
+    CHECK(g_busHandlers == NULL && g_groups->Bus.State == __InterruptBusAttachmentClosed &&
           g_groups->Vectors[0].BusHandler == NULL);
-    g_updatingGroup = NULL;
     g_updatingCallback = NULL;
 
     g_currentSpace = 4;
@@ -794,20 +782,20 @@ __AttachEndedBusGroup(
     _In_  InterruptResourceTable_t*         resources,
     _In_  struct InterruptBusAttachRequest* attach,
     _In_  InterruptBindRequest_t*           bind,
-    _Out_ uuid_t*                           completion,
+    _Out_ uuid_t*                           busHandler,
     _Out_ InterruptGroupResult_t*           attached,
     _Out_ DeviceInterruptMessage_t*         message)
 {
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(*completion, resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(*busHandler, resources) == OS_EOK);
     g_currentSpace = 4;
     CHECK(ScInterruptAllocate(&(InterruptGroupRequest_t) {
         .ControllerID = g_testMessageDomain, .Minimum = 1, .Optimal = 1, .Kind = InterruptSourceMessage
     }, attached) == OS_EOK);
     CHECK(ScInterruptGetMessage(attached->Handle, 0, message) == OS_EOK);
     g_currentSpace = 3;
-    attach->Vectors[0].Completion = *completion;
+    attach->Vectors[0].Completion = *busHandler;
     attach->Allocation = attached->Handle;
     CHECK(DeviceInterruptBusAttach(attach) == OS_EOK);
     g_currentSpace = 4;
@@ -826,8 +814,8 @@ __TestProcessExitFailures(void)
     };
     InterruptGroupResult_t driver;
     InterruptGroupResult_t attached;
-    InterruptBindRequest_t bind = { .Resources.Handler = __CompletionChild };
-    InterruptResourceTable_t resources = { .Handler = __CompletionCallback };
+    InterruptBindRequest_t bind = { .Resources.Handler = __BusHandlerChild };
+    InterruptResourceTable_t resources = { .Handler = __BusHandler };
     struct InterruptBusVector vectors[1] = { 0 };
     struct InterruptBusAttachRequest attach = {
         .Principal = 4, .Device = 42, .Count = 1, .Vectors = vectors
@@ -835,7 +823,7 @@ __TestProcessExitFailures(void)
     DeviceInterruptMessage_t driverMessage;
     DeviceInterruptMessage_t attachedMessage;
     SystemInterrupt_t* entry;
-    uuid_t completion;
+    uuid_t busHandler;
     unsigned int calls;
     unsigned int acks;
     char expected[160];
@@ -844,7 +832,7 @@ __TestProcessExitFailures(void)
     g_messageVectors = 2;
     allocation.ControllerID = g_testMessageDomain;
     attach.ControllerID = g_testMessageDomain;
-    resources.IoResources[0] = &g_completionIo;
+    resources.IoResources[0] = &g_busHandlerIo;
 
     // The unmap of driver 2's handler fails. Its group stays, disabled.
     g_currentSpace = 2;
@@ -874,7 +862,7 @@ __TestProcessExitFailures(void)
     // so the group drops its reference and the callback is freed at once.
     // The error is logged once and counted. Nothing runs, and enable stays
     // refused. Driver 4's own disable stops the controller later.
-    __AttachEndedBusGroup(&resources, &attach, &bind, &completion, &attached, &attachedMessage);
+    __AttachEndedBusGroup(&resources, &attach, &bind, &busHandler, &attached, &attachedMessage);
     CHECK(g_busHandlers != NULL && g_busHandlers->References == 1);
     g_currentSpace = __JANITOR_SPACE;
     g_failConfigure = 1;
@@ -886,11 +874,11 @@ __TestProcessExitFailures(void)
     g_captureDiagnostics = 0;
     g_failConfigure = 0;
     CHECK(g_busHandlers == NULL && g_liveIo == 0 && g_liveMappings == 1);
-    CHECK(g_groups->Bus.State == __InterruptBusLeaseClosed && g_groups->Vectors[0].BusHandler == NULL);
+    CHECK(g_groups->Bus.State == __InterruptBusAttachmentClosed && g_groups->Vectors[0].BusHandler == NULL);
     calls = g_handlerCalls;
-    acks = g_completionAcks;
+    acks = g_busHandlerAcks;
     InterruptHandle(NULL, attachedMessage.Data);
-    CHECK(g_handlerCalls == calls && g_completionAcks == acks);
+    CHECK(g_handlerCalls == calls && g_busHandlerAcks == acks);
     g_currentSpace = 4;
     CHECK(ScInterruptEnable(attached.Handle) == OS_EPERMISSIONS);
     CHECK(ScInterruptDisable(attached.Handle) == OS_EOK);
@@ -900,13 +888,13 @@ __TestProcessExitFailures(void)
     // Driver 4's vector is being changed, so the detach changes nothing. The
     // group keeps its reference, and the callback record stays without
     // mappings until the driver releases the group.
-    __AttachEndedBusGroup(&resources, &attach, &bind, &completion, &attached, &attachedMessage);
+    __AttachEndedBusGroup(&resources, &attach, &bind, &busHandler, &attached, &attachedMessage);
     entry = InterruptGet(g_groups->Vectors[0].Id);
     CHECK(entry != NULL);
     entry->Updating = 1;
     g_currentSpace = __JANITOR_SPACE;
     snprintf(expected, sizeof(expected), "InterruptBusHandlerReleaseProcess: callback %u of process 3 is still used",
-             completion);
+             busHandler);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     InterruptReleaseProcess(3);
     CHECK(g_matchingDiagnostics == 1);
@@ -914,11 +902,11 @@ __TestProcessExitFailures(void)
     entry->Updating = 0;
     InterruptPut(entry);
     CHECK(g_busHandlers != NULL && g_busHandlers->References == 1 && g_busHandlers->Resources.Handler == NULL);
-    CHECK(g_liveIo == 0 && g_liveMappings == 1 && g_groups->Bus.State == __InterruptBusLeaseClosed);
+    CHECK(g_liveIo == 0 && g_liveMappings == 1 && g_groups->Bus.State == __InterruptBusAttachmentClosed);
     calls = g_handlerCalls;
-    acks = g_completionAcks;
+    acks = g_busHandlerAcks;
     InterruptHandle(NULL, attachedMessage.Data);
-    CHECK(g_handlerCalls == calls && g_completionAcks == acks);
+    CHECK(g_handlerCalls == calls && g_busHandlerAcks == acks);
     g_currentSpace = 4;
     CHECK(ScInterruptEnable(attached.Handle) == OS_EPERMISSIONS);
     CHECK(ScInterruptDisable(attached.Handle) == OS_EOK);
@@ -931,12 +919,12 @@ __TestProcessExitFailures(void)
 
     // The unmap of bus 3's callback fails. Its record and mapping stay.
     g_currentSpace = 3;
-    CHECK(DeviceInterruptBusHandlerCreate(&completion) == OS_EOK);
-    CHECK(DeviceInterruptBusHandlerBind(completion, &resources) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerCreate(&busHandler) == OS_EOK);
+    CHECK(DeviceInterruptBusHandlerBind(busHandler, &resources) == OS_EOK);
     g_currentSpace = __JANITOR_SPACE;
     g_failUnmap = 1;
     snprintf(expected, sizeof(expected), "InterruptBusHandlerReleaseProcess: releasing callback %u of process 3 failed: %u",
-             completion, OS_EUNKNOWN);
+             busHandler, OS_EUNKNOWN);
     __CaptureDiagnostics(expected, OSSYSLOGLEVEL_ERROR);
     InterruptReleaseProcess(3);
     CHECK(g_matchingDiagnostics == 1);

@@ -46,12 +46,9 @@ MUTATIONS = (
      "        adapter->Control.Request.Operation == SERVICE_CTT_NETADAPTER_CLOSE_ID)) {",
      "    if (adapter->Control.Pending) {"),
     ("setup step is not due", "request-scheduler.c",
-     "        case NET_ADAPTER_PREPARE:\n            return true;", "        case NET_ADAPTER_PREPARE:\n            return false;"),
+     "        case NET_ADAPTER_OPEN:\n            return true;", "        case NET_ADAPTER_OPEN:\n            return false;"),
     ("query is not due", "request-scheduler.c",
-     "            return adapter->Intent.CountersNeeded || adapter->Intent.LinkNeeded;", "            return false;"),
-    ("stop is not due", "request-scheduler.c",
-     "    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {\n        return true;",
-     "    if (adapter->Intent.Stop != ADAPTER_STOP_NONE && __IsAdapterStoppable(adapter)) {\n        return false;"),
+     "            return adapter->Intent.CountersNeeded;", "            return false;"),
     ("dead session has a deadline", "request-scheduler.c",
      "    if (adapter == NULL || __IsAdapterDead(adapter)) {", "    if (adapter == NULL) {"),
     ("idle port is polled like one with TX", "request-scheduler.c",
@@ -64,18 +61,32 @@ MUTATIONS = (
     ("TX after an idle time is polled at once", "request-scheduler.c",
      "            if (!stats.TxOutstanding &&\n", "            if (false &&\n"),
     ("more TX moves the poll", "request-scheduler.c", "            if (!stats.TxOutstanding &&\n", "            if (true &&\n"),
-    ("repeated drain counts as a poll", "request-scheduler.c",
-     "        if (adapter->Drain.Needed || adapter->Drain.State != ADAPTER_DRAIN_IDLE) {",
-     "        if (adapter->Drain.Needed) {"),
-    ("needed drain counts as a poll", "request-scheduler.c",
-     "        if (adapter->Drain.Needed || adapter->Drain.State != ADAPTER_DRAIN_IDLE) {",
-     "        if (adapter->Drain.State != ADAPTER_DRAIN_IDLE) {"),
-    ("poll asks for the link", "events.c",
-     "    if (adapter->Drain.Reason == ADAPTER_DRAIN_RECOVERY) {", "    if (true) {"),
-    ("recovery does not ask for the link", "events.c",
-     "    if (adapter->Drain.Reason == ADAPTER_DRAIN_RECOVERY) {", "    if (false) {"),
-    ("link is not asked for after open", "session.c",
-     "            adapter->Intent.LinkNeeded = true;\n", ""),
+    ("no poll while the driver holds nothing", "request-scheduler.c",
+     "    if (stats->TxOutstanding || adapter->Window",
+     "    if (!stats->TxOutstanding && !stats->RxOutstanding) {\n        return NET_ADAPTER_DEADLINE_NONE;\n    }\n"
+     "    if (stats->TxOutstanding || adapter->Window"),
+    ("link of a drain end is not taken", "events.c",
+     "    oserr = NetAdapterUpdateLink(adapter, &event->Link);\n", "    oserr = OS_EOK;\n"),
+    ("link of a failed drain is not taken", "events.c",
+     "    oserr = NetAdapterUpdateLink(adapter, &event->Link);\n",
+     "    oserr = event->Status == OS_EOK ? NetAdapterUpdateLink(adapter, &event->Link) : OS_EOK;\n"),
+    ("older link undoes a newer one", "session.c",
+     "    if (link->sequence < adapter->Link.sequence) {\n        return OS_EOK;\n    }\n", ""),
+    ("known link is reported again", "session.c",
+     "            return OS_EPROTOCOL;\n        }\n        return OS_EOK;\n    }\n    adapter->Link = *link;",
+     "            return OS_EPROTOCOL;\n        }\n    }\n    adapter->Link = *link;"),
+    ("fault of a drain end is not taken", "events.c",
+     "    if (event->Fault != OS_EOK) {\n", "    if (false) {\n"),
+    ("fault is taken twice", "session.c",
+     "    if (adapter == NULL || adapter->Fault != OS_EOK) {", "    if (adapter == NULL) {"),
+    ("fault is not kept as the last error", "session.c", "    adapter->LastError = fault->status;\n", ""),
+    ("fault does not close the session", "session.c",
+     "    adapter->LastError = fault->status;\n    NetAdapterClose(adapter);\n", "    adapter->LastError = fault->status;\n"),
+    ("fault of a drain end is not checked", "events.c",
+     "    if (!OSERR_VALID(event->Fault)) {", "    if (false) {"),
+    ("first poll does not follow the open", "session.c",
+     "            adapter->Drain.NextIdlePoll = now;\n",
+     "            adapter->Drain.NextIdlePoll = __NetAdapterDeadline(now, adapter->Config.IdlePollMilliseconds);\n"),
     ("quarantine outlives the driver", "session.c",
      "    if (adapter->State == NET_ADAPTER_CLOSED || adapter->State == NET_ADAPTER_FAILED) {\n        return OS_EOK;",
      "    if (adapter->State == NET_ADAPTER_CLOSED || adapter->State == NET_ADAPTER_FAILED ||\n"
@@ -92,21 +103,45 @@ MUTATIONS = (
     ("frames of an ended driver get no result", "session.c",
      "        oserr = __CancelWorkerLeases(adapter);\n", "        oserr = OS_EOK;\n"),
     ("held packet does not keep the memory", "buffers.c",
-     "        if ((pool->State != POOL_LOCAL && pool->State != POOL_RETIRED) ||\n"
-     "            pool->FreeCount != pool->Description.slot_count)\n",
-     "        if (pool->State != POOL_LOCAL && pool->State != POOL_RETIRED)\n"),
+     "        if (pool->FreeCount != pool->Description.slot_count) {\n",
+     "        if (pool->FreeCount > pool->Description.slot_count) {\n"),
+    ("pools go while the driver may have them", "buffers.c",
+     "    if ((*manager)->State != BUFFERS_LOCAL && (*manager)->State != BUFFERS_CLOSED) {\n", "    if (false) {\n"),
+    ("offered pools count as unknown to the driver", "buffers.c",
+     "    manager->State = BUFFERS_OFFERED;\n", ""),
+    ("refused open keeps the pools", "session.c",
+     "            status = NetBuffersClosed(adapter->Buffers);\n", "            status = OS_EOK;\n"),
+    ("session with other features is kept", "session.c",
+     "            if (reply->Value != adapter->Features) {", "            if (false) {"),
+    ("slots are posted before the session is open", "session.c",
+     "    NetAdapterSetState(adapter, NET_ADAPTER_OPEN);\n", "    NetAdapterSetState(adapter, NET_ADAPTER_PRIME);\n"),
+    ("driver is polled without a session", "request-scheduler.c",
+     "    // Without a session there is nobody to poll.\n    if (!adapter->Session.id) {\n        return OS_ENOENT;\n    }\n", ""),
+    ("poll without a session has a time", "request-scheduler.c",
+     "    // Without a session there is nobody to poll.\n    if (!adapter->Session.id) {\n        return NET_ADAPTER_DEADLINE_NONE;\n    }\n", ""),
+    ("completion of the other direction ends a packet", "buffers.c",
+     "    pool = &manager->Pools[index];\n    if (id->slot_id", "    pool = &manager->Pools[__POOL_COUNT - 1 - index];\n    if (id->slot_id"),
+    ("packets of both directions with one ID count as a repeat", "events.c",
+     "        if (completion->direction == event->Completions[j].direction &&\n            __PacketIdsEqual(", "        if (__PacketIdsEqual("),
+    ("frame is taken after the close was asked for", "tx.c",
+     "!adapter->Intent.CloseRequested &&", "true &&"),
     ("idle poll interval of zero is accepted", "session.c",
      " || config->IdlePollMilliseconds == 0", ""),
 )
 
+# Mutations that only net_buffers_test finds, as the session core checks the same first.
+IN_BUFFERS_TEST = ("pools go while the driver may have them",)
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--mutation-check", action="store_true",
-                    help="Also check that every mutation of MUTATIONS makes net_adapter_test fail.")
+                    help="Also check that every mutation of MUTATIONS makes its test fail.")
 arguments = parser.parse_args()
 
 
 def check_mutations(directory, flags):
-    """Fail if a mutation leaves net_adapter_test passing."""
+    """Fail if a mutation leaves its test passing."""
+    if missing := set(IN_BUFFERS_TEST) - {mutation[0] for mutation in MUTATIONS}:
+        sys.exit(f"no such mutation: {missing}")
     mutated = Path(directory) / "mutated"
     mutated.mkdir()
     executable = str(Path(directory) / "net_adapter_mutated")
@@ -118,15 +153,20 @@ def check_mutations(directory, flags):
         if text.count(before) != 1:
             sys.exit(f"mutation {name!r}: the text to replace appears {text.count(before)} times in {source}")
         (mutated / source).write_text(text.replace(before, after))
+        test = "net_buffers_test.c" if name in IN_BUFFERS_TEST else "net_adapter_test.c"
         # The copies come first, so the test includes their headers too.
         command = flags[:1] + ["-I" + str(mutated)] + flags[1:]
-        command += [str(ROOT / "testing/net_adapter_test.c"), str(ROOT / "testing/net_shm_mock.c"),
+        command += [str(ROOT / "testing" / test), str(ROOT / "testing/net_shm_mock.c"),
                     str(ROOT / "testing/netadapter/log_capture.c")]
         command += [str(path) for path in sorted(mutated.glob("*.c"))] + ["-o", executable]
         subprocess.run(command, check=True)
-        if subprocess.run([executable], capture_output=True, timeout=60).returncode == 0:
-            sys.exit(f"mutation {name!r} was not caught by net_adapter_test")
-        print(f"mutation rejected: {name}", flush=True)
+        result = subprocess.run([executable], capture_output=True, text=True, timeout=60)
+        if result.returncode == 0:
+            sys.exit(f"mutation {name!r} was not caught by {test}")
+        # The line of the check that failed. It must belong to the rule that the
+        # mutation breaks.
+        failed = result.stderr.strip().splitlines()
+        print(f"mutation rejected: {name} ({Path(failed[-1]).name if failed else 'no check failed'})", flush=True)
 
 
 with tempfile.TemporaryDirectory(prefix="net-packet-test-") as directory:

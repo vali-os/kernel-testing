@@ -1423,7 +1423,7 @@ vectors. Kernel software tests can use Domain 0 to select this existing platform
 domain. User message allocations require a resolved nonzero domain. INTx is
 unchanged.
 
-The kernel-only `CreateInterruptMessageController` copies an initialized backend and
+The kernel-only `InterruptMessageControllerCreate` copies an initialized backend and
 its source identity, assigns a nonzero ID and rejects duplicate identities and
 ID exhaustion. Publication never creates a domain as a side effect of lookup.
 Callbacks execute outside the component lock, must serialize their pool, and

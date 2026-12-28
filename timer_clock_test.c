@@ -6,14 +6,14 @@
 #endif
 #include TIMER_SOURCE
 #ifndef RTC_SOURCE
-#define RTC_SOURCE "../kernel/arch/x86/components/rtc.c"
+#define RTC_SOURCE "../kernel/arch/x86/timer/rtc.c"
 #endif
 #ifndef PIT_SOURCE
-#define PIT_SOURCE "../kernel/arch/x86/components/pit.c"
+#define PIT_SOURCE "../kernel/arch/x86/timer/pit.c"
 #endif
 #include RTC_SOURCE
 #include PIT_SOURCE
-#include "../kernel/arch/x86/components/tsc.c"
+#include "../kernel/arch/x86/timer/tsc.c"
 #include "../kernel/arch/x86/interrupts/apic/apictimer.c"
 #include "../librt/libds/list.c"
 #include "../librt/libc/time/common/month_lengths.c"
@@ -41,8 +41,8 @@ SystemMachine_t* GetMachine(void) { return &g_machine; }
 void SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void SpinlockAcquireIrq(Spinlock_t* lock) { (void)lock; }
 void SpinlockReleaseIrq(Spinlock_t* lock) { (void)lock; }
-irqstate_t InterruptDisable(void) { return 1; }
-irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
+irqstate_t ArchIrqStateDisable(void) { return 1; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { return state; }
 uint8_t CmosRead(uint8_t reg) { return g_registers[reg]; }
 void CmosWrite(uint8_t reg, uint8_t value) { g_registers[reg] = value; }
 bool HPETIsPresent(void) { return false; }

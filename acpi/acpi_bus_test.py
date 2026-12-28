@@ -59,10 +59,23 @@ shares with the platform bus, core/interrupt-leases.c):
               USB4 is absent and the role switch host URS0 is published.
   ports       (x86 build) I/O ports and legacy IRQs are kept, and the last
               port 0xFFFF can be registered.
+  legacy-irqs (x86 build) the lines of IRQ and IRQNoFlags are marked as ISA
+              IRQs, and the line of Interrupt is not. The trigger, polarity
+              and sharing stay as the descriptor gives them. The kernel, the
+              driver and the attach get the same flags.
+  legacy-isa-default (x86 build) the fake kernel returns edge, active high
+              for the line of a legacy descriptor. The driver and the attach
+              get the returned flags, and the resource line in the log keeps
+              the ones of the descriptor.
+  replaced-*  (x86 build) the fake kernel changes the trigger, the polarity or
+              only other flags of a line. Each new reservation logs one
+              warning for the first two and none for the last one. A query
+              and a repeated request log none.
 
 AMD64 and i386 have no ACPI device bus until stage A4 moves their AML to
 deviced. The bus is built for AArch64, and a second build with the x86
-rules only runs the ports scenario.
+rules only runs the ports, legacy-irqs, legacy-isa-default and replaced-*
+scenarios.
 
 --dsdt <file> runs the bus over a DSDT from a firmware dump (any address maps
 as zeroed memory) and prints the bus lines the screen would show, then the
@@ -516,7 +529,7 @@ def check_off_thread(run):
 EUNKNOWN, EINVALPARAMS, ENOTSUPPORTED, EBUSY = 1, 4, 8, 10
 
 # INTERRUPT_ACPICONFORM_* flags (librt/libos/include/os/types/interrupt.h).
-PRESENT, LEVEL, LOW, SHARED, FIXED = 0x01, 0x02, 0x04, 0x08, 0x10
+PRESENT, LEVEL, LOW, SHARED, FIXED, ISA_IRQ = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 CONTROLLER = 0x51
 # InterruptSourceFixedLine (librt/libos/include/os/types/interrupt.h).
 FIXED_LINE = 2
@@ -701,10 +714,84 @@ def check_ports(run):
     assert [entry.rsplit(':', 1)[0] for entry in first[3:]] == ['port:0x3f8+0x8', 'port:0x60+0x1', 'port:0x2f8+0x8'], \
         first
     assert requests['query'][0][:5] == ['0', 'kind=%d' % FIXED_LINE, 'controller=%#x' % CONTROLLER, 'line=4', 'pin=-1']
-    assert requests['query'][0][5] == 'flags=%#x' % (PRESENT | FIXED | SHARED)
-    assert requests['query'][1][3:] == ['line=9', 'pin=-1', 'flags=%#x' % (PRESENT | FIXED | LEVEL | LOW)]
+    assert requests['query'][0][5] == 'flags=%#x' % (PRESENT | FIXED | SHARED | ISA_IRQ)
+    assert requests['query'][1][3:] == ['line=9', 'pin=-1', 'flags=%#x' % (PRESENT | FIXED | LEVEL | LOW | ISA_IRQ)]
     # The last port of the range is 0xffff, which still fits.
     assert run.requests['\\_SB_.HIGH']['resources'][0][3].startswith('port:0xfff0+0x10'), run.requests['\\_SB_.HIGH']
+
+
+def dsdt_legacy_irqs():
+    """Both kinds of interrupt descriptors, all with numbers below 16."""
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('LEGA', hid('VALI0602'),
+                   crs(aml.irq(12, edge=False, active_high=False, shared=True), aml.irq_no_flags(1),
+                       aml.extended_interrupt(10, active_high=False), aml.extended_interrupt(11, level=False, shared=False)))))
+
+
+def check_legacy_irqs(run):
+    # The resource line does not show the kind of the descriptor.
+    assert run.resources()['\\_SB_.LEGA']['irq'] == '12L-s,1E,10L-s,11E', run.resources()
+    fixed = PRESENT | FIXED
+    expected = [(12, fixed | LEVEL | LOW | SHARED | ISA_IRQ), (1, fixed | ISA_IRQ),
+                (10, fixed | LEVEL | LOW | SHARED), (11, fixed)]
+    query = run.requests['\\_SB_.LEGA']['query']
+    for index, (line, flags) in enumerate(expected):
+        assert query[index] == ['0', 'kind=%d' % FIXED_LINE, 'controller=%#x' % CONTROLLER, 'line=%d' % line, 'pin=-1',
+                                'flags=%#x' % flags], (index, query[index])
+        assert re.search(r'^resolve version=2 kind=1 line=%d flags=%#x$' % (line, flags), run.text, re.MULTILINE), line
+    # The first line is attached with the flags that the driver got.
+    attaches = re.findall(r'^attach (.*)$', run.text, re.MULTILINE)
+    assert attaches[0].endswith(' line=12 flags=%#x' % expected[0][1]), attaches
+    check_replaced_trigger(None)(run)
+
+
+def check_legacy_isa_default(run):
+    """The kernel returns other flags than the descriptor has."""
+    # The resource line keeps what the descriptor says: IRQ 12 is level, active low.
+    assert run.resources()['\\_SB_.LEGA']['irq'] == '12L-s,1E,10L-s,11E', run.resources()
+    fixed = PRESENT | FIXED
+    # The kernel is asked with the flags of the descriptor.
+    asked = fixed | LEVEL | LOW | SHARED | ISA_IRQ
+    assert re.search(r'^resolve version=2 kind=1 line=12 flags=%#x$' % asked, run.text, re.MULTILINE), run.text
+    # Only the lines of legacy descriptors change.
+    expected = [(12, fixed | SHARED | ISA_IRQ), (1, fixed | ISA_IRQ), (10, fixed | LEVEL | LOW | SHARED), (11, fixed)]
+    query = run.requests['\\_SB_.LEGA']['query']
+    for index, (line, flags) in enumerate(expected):
+        assert query[index][3:] == ['line=%d' % line, 'pin=-1', 'flags=%#x' % flags], (index, query[index])
+    # Every attach of the line has the returned flags, as the driver reserves with them.
+    attaches = re.findall(r'^attach .* line=12 flags=(.*)$', run.text, re.MULTILINE)
+    assert attaches and set(attaches) == {'%#x' % expected[0][1]}, attaches
+    check_replaced_trigger('edge, active high')(run)
+
+
+# The reservations of __Requests that take a free line: the first one, the one whose
+# attach fails and the one after its cleanup.
+NEW_RESERVATIONS = ('reserve', 'reserve-attach-fails', 'reserve-after-pending')
+
+
+def check_replaced_trigger(used):
+    """Checks the warnings about line 0 of LEGA, which is level, active low in the firmware.
+    used says what the kernel uses, or is None when the bus must log nothing. The warning
+    comes once in each new reservation. No query and no repeated request may log it."""
+    def check(run):
+        warning = ('log 2 acpi: line 0 of \\_SB_.LEGA (GSIV 12) is level, active low in the firmware, '
+                   'but the kernel uses %s' % used)
+        # The warnings between two answers of the test belong to the later one.
+        answers, pending, total = {}, [], 0
+        for line in run.text.splitlines():
+            if 'but the kernel uses' in line:
+                pending.append(line)
+                total += 1
+            elif line.startswith(('control ', 'query')):
+                answers[' '.join(line.split(' ')[:2])] = pending
+                pending = []
+        assert 'query 0' in answers and 'control reserve-again' in answers, answers
+        expected = {'control ' + name for name in NEW_RESERVATIONS} if used else set()
+        for name, lines in answers.items():
+            assert lines == ([warning] if name in expected else []), (name, lines)
+        assert total == len(expected), total
+    return check
 
 
 def dsdt_usb3():
@@ -833,6 +920,14 @@ SCENARIOS = [
 # The scenarios of the x86 build: I/O ports and legacy IRQs are kept there.
 X86_SCENARIOS = [
     ('ports', dsdt_ports, ['request=\\_SB_.COM1', 'request=\\_SB_.HIGH'], check_ports),
+    ('legacy-irqs', dsdt_legacy_irqs, ['request=\\_SB_.LEGA'], check_legacy_irqs),
+    ('legacy-isa-default', dsdt_legacy_irqs, ['request=\\_SB_.LEGA', 'isa-default'], check_legacy_isa_default),
+    ('replaced-trigger', dsdt_legacy_irqs, ['request=\\_SB_.LEGA', 'change-flags=%#x' % LEVEL],
+     check_replaced_trigger('edge, active low')),
+    ('replaced-polarity', dsdt_legacy_irqs, ['request=\\_SB_.LEGA', 'change-flags=%#x' % LOW],
+     check_replaced_trigger('level, active high')),
+    ('replaced-other-flags', dsdt_legacy_irqs,
+     ['request=\\_SB_.LEGA', 'change-flags=%#x' % (PRESENT | SHARED | FIXED | ISA_IRQ)], check_replaced_trigger(None)),
 ]
 
 
@@ -1012,6 +1107,18 @@ def run_scenarios(binary, temporary, check=True, scenarios=None):
     return True
 
 
+# Lines of bus/acpi/interrupts.c that several mutations change: the kernel is asked for
+# a query, the answer of the query is written, and the line of an attach is filled in.
+QUERY_RESOLVE = '    status = __ResolveController(interrupt, &result.ControllerID, &result.Line.AcpiConform);\n'
+ANSWER_WRITTEN = '    *query = result;\n'
+ATTACH_LINE = '    line.Line = interrupt.Gsiv;\n'
+# The warning about a replaced trigger or polarity: its call, the flags it compares and
+# the comparison.
+TRIGGER_WARNING = '        __WarnReplacedTrigger(device, request->Index, &interrupt, line.Flags);\n'
+TRIGGER_COMPARED = ('    const unsigned int triggerFlags = INTERRUPT_ACPICONFORM_TRIGGERMODE | '
+                    'INTERRUPT_ACPICONFORM_POLARITY;')
+TRIGGER_DIFFERS = '    if (((interrupt->AcpiConform ^ acpiConform) & triggerFlags) == 0) {'
+
 # Each mutation puts a plausible mistake into a deviced source and must make
 # a scenario fail: (source, text, replacement, reason).
 MUTATIONS = [
@@ -1169,11 +1276,17 @@ MUTATIONS = [
      'the kernel does not see the trigger and polarity'),
     (BUS_INTERRUPTS, '    if (index < resources->InterruptCount) {', '    if (index <= resources->InterruptCount) {',
      'a query past the last line is read'),
-    (BUS_INTERRUPTS, '    result.Line.AcpiConform = interrupt->AcpiConform;',
-     '    result.Line.AcpiConform = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;',
+    (BUS_INTERRUPTS, ANSWER_WRITTEN,
+     '    result.Line.AcpiConform = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;\n' + ANSWER_WRITTEN,
      'the answer loses the trigger'),
-    (BUS_INTERRUPTS, '    line.Flags = interrupt.AcpiConform;', '    line.Flags = 0;',
-     'the attach has no flags'),
+    (BUS_INTERRUPTS, ATTACH_LINE, ATTACH_LINE + '    line.Flags = 0;\n', 'the attach has no flags'),
+    (BUS_INTERRUPTS, QUERY_RESOLVE, QUERY_RESOLVE + '    query->Line.AcpiConform = result.Line.AcpiConform;\n',
+     'a refused query changes the flags of the driver'),
+    (BUS_INTERRUPTS, QUERY_RESOLVE, QUERY_RESOLVE + '    query->ControllerID = result.ControllerID;\n',
+     'a refused query changes the controller of the driver'),
+    (BUS_INTERRUPTS, 'query->Index, device->Node->Description.Path, interrupt->Gsiv, interrupt->AcpiConform, status);',
+     'query->Index, device->Node->Description.Path, interrupt->Gsiv, result.Line.AcpiConform, status);',
+     'the line of a refused query does not show the flags of the descriptor'),
     (LEASES, '(lease->Allocation != request->Allocation || lease->Principal != principal)) {',
      '(lease->Allocation != request->Allocation)) {', 'another process takes a held line'),
     (LEASES, '    lease->State = DmInterruptLeasePending;', '    lease->State = DmInterruptLeaseFree;',
@@ -1195,6 +1308,46 @@ X86_MUTATIONS = [
      '__AddPorts(decode, resource->Data.Io.Minimum, 1);', 'the length of an IO descriptor is lost'),
     (RESOURCES, '#if defined(__i386__) || defined(__amd64__)\n    if (descriptor->Polarity == ACPI_ACTIVE_BOTH) {',
      '#if 0\n    if (descriptor->Polarity == ACPI_ACTIVE_BOTH) {', 'legacy IRQs are dropped on x86'),
+    (RESOURCES, ' |\n            INTERRUPT_ACPICONFORM_ISA_IRQ,', ',', 'the line of a legacy descriptor is not marked'),
+    (RESOURCES, '        sizeof(uint32_t),\n        descriptor->InterruptCount,\n'
+                '        __ConformFlags(descriptor->Triggering, descriptor->Polarity, descriptor->Shareable),',
+     '        sizeof(uint32_t),\n        descriptor->InterruptCount,\n'
+     '        __ConformFlags(descriptor->Triggering, descriptor->Polarity, descriptor->Shareable) |\n'
+     '            INTERRUPT_ACPICONFORM_ISA_IRQ,', 'the line of an Interrupt() descriptor is marked as an ISA IRQ'),
+    (BUS_INTERRUPTS, ANSWER_WRITTEN,
+     '    result.Line.AcpiConform &= ~INTERRUPT_ACPICONFORM_ISA_IRQ;\n' + ANSWER_WRITTEN,
+     'the driver does not get the mark of a legacy descriptor'),
+    (BUS_INTERRUPTS, ATTACH_LINE, ATTACH_LINE + '    line.Flags &= ~INTERRUPT_ACPICONFORM_ISA_IRQ;\n',
+     'the attach does not get the mark of a legacy descriptor'),
+    # The flags that the kernel returns (the legacy-isa-default scenario).
+    (BUS_INTERRUPTS, ANSWER_WRITTEN,
+     '    result.Line.AcpiConform = interrupt->AcpiConform;\n' + ANSWER_WRITTEN,
+     'the driver gets the flags of the descriptor'),
+    (BUS_INTERRUPTS, ATTACH_LINE, ATTACH_LINE + '    line.Flags = interrupt.AcpiConform;\n',
+     'the line is attached with the flags of the descriptor'),
+    (BUS_LOG, '(interrupt->AcpiConform & INTERRUPT_ACPICONFORM_TRIGGERMODE) ? \'L\' : \'E\',',
+     '(interrupt->AcpiConform & (INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_ISA_IRQ)) == '
+     'INTERRUPT_ACPICONFORM_TRIGGERMODE ? \'L\' : \'E\',',
+     'the resource line does not show the trigger of the descriptor'),
+    # The warning about a line whose trigger or polarity the kernel replaces.
+    (BUS_INTERRUPTS, TRIGGER_WARNING, '', 'a replaced trigger or polarity is not logged'),
+    (BUS_INTERRUPTS, TRIGGER_COMPARED, TRIGGER_COMPARED.replace('INTERRUPT_ACPICONFORM_TRIGGERMODE | ', ''),
+     'a replaced trigger alone is not logged'),
+    (BUS_INTERRUPTS, TRIGGER_COMPARED, TRIGGER_COMPARED.replace(' | INTERRUPT_ACPICONFORM_POLARITY', ''),
+     'a replaced polarity alone is not logged'),
+    (BUS_INTERRUPTS, TRIGGER_COMPARED, TRIGGER_COMPARED.replace(';', ' | INTERRUPT_ACPICONFORM_SHAREABLE;'),
+     'a change of the sharing is logged as another trigger'),
+    (BUS_INTERRUPTS, TRIGGER_COMPARED, TRIGGER_COMPARED.replace(';', ' | INTERRUPT_ACPICONFORM_PRESENT;'),
+     'a change of the present flag is logged as another trigger'),
+    (BUS_INTERRUPTS, TRIGGER_DIFFERS, '    if (triggerFlags == 0) {', 'equal flags are logged as another trigger'),
+    (BUS_INTERRUPTS, '    if (!DmInterruptLeaseInUse(&lines->Leases[request->Index])) {', '    if (1) {',
+     'a repeated request logs the replaced trigger again'),
+    (BUS_INTERRUPTS, ANSWER_WRITTEN,
+     ANSWER_WRITTEN + '    __WarnReplacedTrigger(device, result.Index, interrupt, result.Line.AcpiConform);\n',
+     'a query logs the replaced trigger'),
+    (BUS_INTERRUPTS, '__GetTriggerName(interrupt->AcpiConform), __GetTriggerName(acpiConform));',
+     '__GetTriggerName(acpiConform), __GetTriggerName(interrupt->AcpiConform));',
+     'the warning swaps the firmware and the kernel'),
     (BUS_DEVICE, '    if (range->Base > __PORT_LIMIT || range->Length - 1 > __PORT_LIMIT - range->Base) {',
      '    if (range->Base > __PORT_LIMIT || range->Length > __PORT_LIMIT - range->Base) {',
      'the last port can\'t be used'),

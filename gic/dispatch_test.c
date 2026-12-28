@@ -7,7 +7,7 @@
 // The shared interrupt core is replaced by stubs that record what the
 // architecture code asked for. InterruptHandle stands in for the shared
 // dispatcher. Like the real one, it completes the interrupt through
-// InterruptsAcknowledge before it returns.
+// ArchInterruptAcknowledge before it returns.
 // The fake device pool of gicv3_model.inc hands out host addresses as
 // physical addresses. An identity limit above every user address makes
 // Arm64RamKernelAddress return them unchanged.
@@ -176,18 +176,6 @@ Arm64BoardInterruptInitialize(
     return OS_EOK;
 }
 
-// The number of SGIs that are taken, from the first one that can be reserved.
-static int g_takenSgis;
-
-int
-InterruptGetLeastLoaded(
-    _In_ int interruptVectors[],
-    _In_ int count)
-{
-    assert(count == ARM64_GIC_ALLOCATABLE_SGI_COUNT);
-    return g_takenSgis < count ? interruptVectors[g_takenSgis] : INTERRUPT_NONE;
-}
-
 void
 DebugPanic(
     _In_ int         fatalityScope,
@@ -233,17 +221,17 @@ CpuCoreExitInterrupt(
 Context_t*
 InterruptHandle(
     _In_ Context_t* context,
-    _In_ int        tableIndex)
+    _In_ uint32_t   tableIndex)
 {
     g_dispatchCount++;
     g_dispatchIndex = tableIndex;
     g_dispatchEoiCount = g_eoiCount;
-    ArchInterruptAcknowledge(0, (uint32_t)tableIndex);
+    ArchInterruptAcknowledge(tableIndex);
     return context;
 }
 
 oserr_t
-CreateInterruptController(
+InterruptControllerCreate(
     _In_     uuid_t                                id,
     _In_     int                                   interruptLineBase,
     _In_     int                                   numberOfInterrupts,
@@ -329,20 +317,29 @@ __Boot(
     assert(g_lineController.NumberOfInterruptLines == ARM64_GIC_LINE_COUNT);
     assert(g_lineController.Operations.SetEnabled != NULL && g_lineController.Operations.CheckOneShot != NULL);
     assert(g_lineController.Operations.Mask != NULL && g_lineController.Operations.Unmask != NULL);
+    // The GIC uses system line numbers, and ArchInterruptTranslateLine gives the slot.
+    assert(g_lineController.Operations.Resolve == NULL && g_lineController.Operations.Release == NULL);
     assert(g_boardInitCalls == 1 && g_platformGicId == 42 && g_platformCount == 128);
     assert(g_cores[0].PlatformData.Gic.Ready == 1);
 }
 
+// The GIC never moves a line, so the line and its flags stay, also when it is
+// refused. A refused line leaves the index as it was too.
 static oserr_t
 __ResolveLine(
     _In_  int     line,
     _Out_ uuid_t* tableIndex)
 {
-    InterruptDescriptor_t descriptor;
+    const unsigned int conform = INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_POLARITY;
+    int                routedLine = line;
+    unsigned int       routedConform = conform;
+    uuid_t             previous = *tableIndex;
+    oserr_t            status;
 
-    memset(&descriptor, 0, sizeof(descriptor));
-    descriptor.Line = line;
-    return ArchInterruptResolve(&descriptor, 0, tableIndex);
+    status = ArchInterruptTranslateLine(&routedLine, &routedConform, tableIndex);
+    assert(routedLine == line && routedConform == conform);
+    assert(status == OS_EOK || *tableIndex == previous);
+    return status;
 }
 
 static oserr_t
@@ -390,7 +387,7 @@ __CheckNoSlot(
 static void
 __CheckResolveAndConfigure(void)
 {
-    uuid_t       index;
+    uuid_t       index = 0xdead;
     unsigned int id;
 
     // The table index is the GIC ID, for classic and extended IDs alike.
@@ -428,34 +425,26 @@ __CheckResolveAndConfigure(void)
     assert(__ConfigureLine(4096 + 64, 1) == OS_EINVALPARAMS);
 }
 
-// A software interrupt gets a free SGI. When all of them are taken, the answer is
-// OS_EBUSY and the output keeps its value.
+// The kernel hands out SGIs 2 to 15. SGI 0 and the one of the scheduler are
+// reserved, and the PPIs start at 16.
 static void
 __CheckSoftwareInterrupts(void)
 {
-    InterruptDescriptor_t descriptor;
-    uuid_t                index = 0xdead;
+    uint32_t first = 0xdead;
+    uint32_t count = 0xdead;
 
-    memset(&descriptor, 0, sizeof(descriptor));
-    assert(ArchInterruptResolve(&descriptor, INTERRUPT_SOFT, &index) == OS_EOK);
-    assert(index == ARM64_GIC_ALLOCATABLE_SGI_BASE);
-    g_takenSgis = ARM64_GIC_ALLOCATABLE_SGI_COUNT - 1;
-    assert(ArchInterruptResolve(&descriptor, INTERRUPT_SOFT, &index) == OS_EOK);
-    assert(index == ARM64_GIC_ALLOCATABLE_SGI_BASE + ARM64_GIC_ALLOCATABLE_SGI_COUNT - 1);
-
-    g_takenSgis = ARM64_GIC_ALLOCATABLE_SGI_COUNT;
-    index = 0xdead;
-    assert(ArchInterruptResolve(&descriptor, INTERRUPT_SOFT, &index) == OS_EBUSY);
-    assert(index == 0xdead);
-    g_takenSgis = 0;
+    ArchInterruptGetSoftwareRange(&first, &count);
+    assert(first == 2 && count == 14);
+    assert(first > INTERRUPT_SCHEDULER && first + count == ARM64_GIC_PPI_BASE);
 }
 
 // The line operations of the GIC for a one-shot line
 // (docs/interrupt-oneshot-design.md, O7 and O8). Only a level SPI, classic or
-// extended, that this GIC has can be one-shot. A PPI is private to one CPU and
-// an edge needs no hold. The interrupt core refuses software and message
-// interrupts itself. Mask and unmask change only the line's enable bit and keep
-// its trigger.
+// extended, can be one-shot. A PPI is private to one CPU and an edge needs no
+// hold. The interrupt core refuses software and message interrupts itself, and
+// ArchInterruptTranslateLine refuses a line that this GIC does not have
+// (__CheckResolveAndConfigure). Mask and unmask change only the line's enable bit
+// and keep its trigger.
 static void
 __CheckOneShotHooks(void)
 {
@@ -468,10 +457,6 @@ __CheckOneShotHooks(void)
     resource.Line = 4096 + 37;
     assert(g_lineController.Operations.CheckOneShot(g_lineController.Context, &resource) == OS_EOK);
     resource.Line = 30;
-    assert(g_lineController.Operations.CheckOneShot(g_lineController.Context, &resource) == OS_ENOTSUPPORTED);
-    resource.Line = 128;
-    assert(g_lineController.Operations.CheckOneShot(g_lineController.Context, &resource) == OS_ENOTSUPPORTED);
-    resource.Line = 4096 + 64;
     assert(g_lineController.Operations.CheckOneShot(g_lineController.Context, &resource) == OS_ENOTSUPPORTED);
     resource.Line = 45;
     resource.AcpiConform = 0;
@@ -503,7 +488,7 @@ __CheckDispatch(void)
     unsigned int id;
 
     // An extended SPI reaches the dispatcher once, with its own ID as table
-    // index. The EOI comes from InterruptsAcknowledge after that, with the
+    // index. The EOI comes from ArchInterruptAcknowledge after that, with the
     // same ID as token.
     assert(__Deliver(4096 + 5, &context) == &context);
     assert(g_dispatchCount == 1 && g_dispatchIndex == 4096 + 5);
@@ -543,7 +528,7 @@ static void
 __CheckFullRange(void)
 {
     Context_t context;
-    uuid_t    index;
+    uuid_t    index = 0xdead;
 
     // With all 1024 extended SPIs, the last one, ID 5119, is a normal
     // interrupt: resolved, configured and dispatched with its own ID.
@@ -570,7 +555,7 @@ static void
 __CheckLpis(void)
 {
     Context_t context;
-    uuid_t    index;
+    uuid_t    index = 0xdead;
 
     __Boot(64, 1);
     assert(__Deliver(8192, &context) == &context);

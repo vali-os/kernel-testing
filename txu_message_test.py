@@ -52,8 +52,8 @@ SIGNAL_SWAP = ('    if (!atomic_compare_exchange_strong(\n'
                '            &target->Signaling.MessageState,\n'
                '            &messageState,\n'
                '            ThreadSignalMessage_SENT)) {\n')
-SIGNAL_DISABLE = '    irqState = InterruptDisable();\n' + SIGNAL_SWAP
-SIGNAL_RESTORE = '        InterruptRestoreState(irqState);\n'
+SIGNAL_DISABLE = '    irqState = ArchIrqStateDisable();\n' + SIGNAL_SWAP
+SIGNAL_RESTORE = '        ArchIrqStateRestore(irqState);\n'
 SIGNAL_RELEASE = SIGNAL_SWAP + SIGNAL_RESTORE + '        ReleaseGlobalHandle(threadId);\n'
 SIGNAL_SEND = ('    oserr = TxuMessageSendStored(\n'
                '        targetCore,\n'
@@ -61,7 +61,7 @@ SIGNAL_SEND = ('    oserr = TxuMessageSendStored(\n'
                '        __DeliverSignalMessage,\n'
                '        target\n'
                '    );\n'
-               '    InterruptRestoreState(irqState);\n')
+               '    ArchIrqStateRestore(irqState);\n')
 SIGNAL_SENT = SIGNAL_SEND + '    return oserr;\n'
 SIGNAL_CONTEXT = ('        if (currentContext != NULL && !IS_KERNEL_CODE(CONTEXT_IP(currentContext))) {\n'
                   '            TRACE("[signal] [execute] case 1.2");\n'
@@ -72,6 +72,7 @@ SIGNAL_BUSY = '            return OS_EBUSY;\n'
 SIGNAL_STACK_LOST = '        if (status != OS_EOK) {\n            ERROR("SignalProcessQueued: dropping'
 SIGNAL_NO_HANDLER = '    if (!handler) {\n        return OS_EOK;\n    }\n'
 SIGNAL_WAITING = '        if (IS_KERNEL_CODE(CONTEXT_IP(thread->ContextActive))) {\n'
+SIGNAL_TAKEN = '    if (atomic_load(&thread->Signaling.Pending) > 0 &&\n'
 CLEAR_CONTEXT = '        core->InterruptRegisters = NULL;\n'
 HALT_SEND = '            oserr = TxuMessageSend(core->Id, CpuFunctionHalt, __HaltRequest, NULL, 1);\n'
 CORES_CHECK = '            if (Status == OS_EOK) {\n                Executions++;\n'
@@ -121,16 +122,16 @@ MUTATIONS = [
      'the sender releases the reference after a failed interrupt'),
     (SIGNAL, [(SIGNAL_SENT, SIGNAL_SEND + '    return OS_EOK;\n')], 'a signal hides a failed interrupt'),
     (SIGNAL, [(SIGNAL_SEND, '    oserr = TxuMessageSend(targetCore, CpuFunctionCustom, __DeliverSignalMessage, target, 1);\n'
-                             '    InterruptRestoreState(irqState);\n')],
+                             '    ArchIrqStateRestore(irqState);\n')],
      'a signal takes a message from the pool'),
     (SIGNAL, [(SIGNAL_DISABLE, '    irqState = 1;\n' + SIGNAL_SWAP)],
      'the swap and the send run with interrupts on'),
     (SIGNAL, [(SIGNAL_SWAP + SIGNAL_RESTORE, SIGNAL_SWAP)],
      'interrupts stay off when the message is already on its way'),
-    (SIGNAL, [(SIGNAL_SEND, SIGNAL_SEND.replace('    InterruptRestoreState(irqState);\n', ''))],
+    (SIGNAL, [(SIGNAL_SEND, SIGNAL_SEND.replace('    ArchIrqStateRestore(irqState);\n', ''))],
      'interrupts stay off after the message is sent'),
     (SIGNAL, [(SIGNAL_DISABLE, SIGNAL_SWAP), (SIGNAL_RESTORE + '        ReleaseGlobalHandle', '        ReleaseGlobalHandle'),
-              (SIGNAL_SEND, '    irqState = InterruptDisable();\n' + SIGNAL_SEND)],
+              (SIGNAL_SEND, '    irqState = ArchIrqStateDisable();\n' + SIGNAL_SEND)],
      'interrupts are turned off after the swap'),
     (SIGNAL, [(SIGNAL_CONTEXT, SIGNAL_CONTEXT.replace('currentContext != NULL && ', ''))],
      'a thread that signals itself has no interrupted context (the code from before 2026-12-27)'),
@@ -150,6 +151,9 @@ MUTATIONS = [
      'a stack that cannot take the frame is tried again'),
     (SIGNAL, [(SIGNAL_NO_HANDLER, SIGNAL_NO_HANDLER.replace('OS_EOK', 'OS_EBUSY'))],
      'a signal without a handler is tried again'),
+    (SIGNAL, [(SIGNAL_TAKEN, '    if (\n')],
+     'a message breaks a wait after its signal was taken (the code from before 2026-12-28)'),
+    (SIGNAL, [(SIGNAL_TAKEN, SIGNAL_TAKEN.replace('> 0', '!= 0'))], 'a count below zero breaks a wait'),
     (CPU, [(CLEAR_CONTEXT, '')], 'the context of an ended interrupt is kept'),
     (CPU, [(HALT_SEND, HALT_SEND + '            oserr = OS_EOK;\n')], 'the halt counts cores it did not reach'),
     (CPU, [(CORES_CHECK, CORES_CHECK.replace('Status == OS_EOK', '1'))],

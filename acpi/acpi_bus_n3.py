@@ -35,6 +35,13 @@ two GpioIo pins. Nothing comes from the laptop's tables.
                  answers and whose reservation and release connect and
                  disconnect the pin. An enable before DevicePrepare and a
                  stop of a controller are refused.
+  pci-node       a device below the ACPI node of a PCI function, which has an
+                 _ADR and no _HID, waits for an I2C controller with the path of
+                 that node. The driver of the function enables it, and the
+                 device is bound. Its connection names the PCI function.
+  pci-node-early the same, but the enable comes after the bus decided the waits
+                 and before it enabled binding. The device is bound after that,
+                 once.
   input-past-end the GPIO controller's driver names a resource GIO0 does
                  not have: the route is refused.
   input-windows  the register window of the driver's manifest
@@ -206,6 +213,66 @@ def dsdt_shared_pins():
         aml.device('SHB1', _hid('VALI0C08'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False),
                                                   aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False))),
         aml.device('SHB2', _hid('VALI0C09'), _crs(aml.gpio_int('\\_SB.GIO0', 0x380, active_high=False)))))
+
+
+def dsdt_pci_node():
+    """A PCI root whose function 0:21.1 has an ACPI node, I2C1, with a HID over I2C
+    device behind it. Another device waits for a controller that nobody enables."""
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('PCI0', _hid('PNP0A08'), aml.name('_BBN', aml.ZERO), _crs(aml.word_bus_numbers(0, 255)),
+                   aml.device('I2C1', aml.name('_ADR', aml.integer(0x00150001)),
+                              aml.device('TPD0', _hid('VALI0C20'),
+                                         _crs(aml.i2c_serial_bus('\\_SB.PCI0.I2C1', 0x2C, 400000)))),
+                   aml.device('I2C2', aml.name('_ADR', aml.integer(0x00150002)),
+                              aml.device('TPD1', _hid('VALI0C21'),
+                                         _crs(aml.i2c_serial_bus('\\_SB.PCI0.I2C2', 0x2C, 400000)))))))
+
+
+def dsdt_still_waiting():
+    """Devices behind the ACPI nodes of two PCI functions, I2C1 and I2C2, and a GPIO
+    controller that no driver enables. TPD0 is the touchpad of a PC whose interrupt is a
+    GPIO pin. MANY waits for all three and names the GPIO controller for two pins. RELD
+    waits for I2C1 alone, and OTHR for I2C2 alone. BOTH names one path as an I2C and as a
+    GPIO controller. SHA1 waits for I2C2, and its pin is refused as SHA2 names it too."""
+    def i2c(number, address):
+        return aml.i2c_serial_bus('\\_SB.PCI0.I2C%d' % number, address, 400000)
+
+    def pin(number):
+        return aml.gpio_int('\\_SB.PCI0.GPI0', number, level=True, active_high=False)
+
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('PCI0', _hid('PNP0A08'), aml.name('_BBN', aml.ZERO), _crs(aml.word_bus_numbers(0, 255)),
+                   aml.device('GPI0', _hid('INT3450'), _crs(aml.fixed_memory32(0xFD6B0000, 0x10000))),
+                   aml.device('I2C1', aml.name('_ADR', aml.integer(0x00150001)),
+                              aml.device('TPD0', _hid('VALI0C20'), _crs(i2c(1, 0x2C), pin(0x15))),
+                              aml.device('RELD', _hid('VALI0C22'), _crs(i2c(1, 0x2D))),
+                              aml.device('MANY', _hid('VALI0C23'), _crs(i2c(1, 0x2E), i2c(2, 0x2E), pin(0x16),
+                                                                       pin(0x17))),
+                              aml.device('BOTH', _hid('VALI0C25'),
+                                         _crs(i2c(1, 0x2F), aml.i2c_serial_bus('\\_SB.PCI0.GPI0', 0x30, 400000),
+                                              pin(0x18)))),
+                   aml.device('I2C2', aml.name('_ADR', aml.integer(0x00150002)),
+                              aml.device('OTHR', _hid('VALI0C21'), _crs(i2c(2, 0x2C))),
+                              aml.device('SHA1', _hid('VALI0C26'), _crs(i2c(2, 0x2D), pin(0x20))),
+                              aml.device('SHA2', _hid('VALI0C27'), _crs(pin(0x20)))))))
+
+
+def dsdt_two_i2c():
+    """A device that names GIO0 and two I2C controllers."""
+    gio0_lines = [aml.extended_interrupt(240, 240, 240, 240)]
+    gio0_lines += [aml.extended_interrupt(gsiv, level=level, active_high=high, shared=False)
+                   for gsiv, level, high in GIO0_DIRECT]
+    return aml.table('DSDT', aml.scope(
+        '\\_SB',
+        aml.device('GIO0', _hid('QCOM0F0C'), _cid('QCOMFFEB'),
+                   _crs(aml.fixed_memory32(0xF100000, 0xF00000), *gio0_lines)),
+        aml.device('IC20', _hid('QCOM0F10'), _crs(aml.fixed_memory32(0x88C000, 0x4000))),
+        aml.device('IC11', _hid('QCOM0F10'), _crs(aml.fixed_memory32(0xA88000, 0x4000))),
+        aml.device('DUAL', _hid('VALI0C24'),
+                   _crs(aml.i2c_serial_bus('\\_SB.IC20', 0x15, 400000), aml.i2c_serial_bus('\\_SB.IC11', 0x15, 400000),
+                        aml.gpio_int('\\_SB.GIO0', 0x2C0, active_high=False)))))
 
 
 def dsdt_many_waits():
@@ -458,6 +525,94 @@ def check_shared_pins(run):
     assert answers[0][7] == 'irq=0' and answers[1][7] == 'irq=-', answers
 
 
+PCI_NODE = SB + 'PCI0.I2C1'
+
+
+def check_pci_node(run):
+    lines = run.text.splitlines()
+    published = run.published()
+    touchpad = published[PCI_NODE + '.TPD0']['id']
+    assert set(published) == {PCI_NODE + '.TPD0', SB + 'PCI0.I2C2.TPD1'}, published
+    assert _lines(run, 'allow id=') == [], _lines(run, 'allow id=')
+    # The device is bound once, after the enable and after the bus enabled binding.
+    assert _lines(run, 'bind id=') == ['bind id=%d' % touchpad], _lines(run, 'bind id=')
+    bind = lines.index('bind id=%d' % touchpad)
+    assert bind > lines.index('pci-enable ' + PCI_NODE) and bind > lines.index('enable-binding'), lines
+    assert run.log(r'binding its driver') == [
+        'acpi: %s.TPD0 has its controllers, binding its driver' % PCI_NODE], run.log(r'binding its driver')
+    _, answers = _connections(run, PCI_NODE + '.TPD0')
+    assert answers[0][-3:] == ['controller=' + PCI_NODE, 'id=%d' % 0x900, 'driver=0x500'], answers[0]
+
+
+def _still_lines(run):
+    return run.log(r' still waits for ')
+
+
+STILL_I2C1 = ['acpi: %s.TPD0 still waits for gpio PCI0.GPI0' % PCI_NODE,
+              'acpi: %s.MANY still waits for i2c PCI0.I2C2, gpio PCI0.GPI0' % PCI_NODE,
+              'acpi: %s.BOTH still waits for i2c PCI0.GPI0, gpio PCI0.GPI0' % PCI_NODE]
+
+
+def check_still_waiting(run):
+    """A device that still waits after one of its controllers came gets one line with all that
+    is missing, also when the controller came before the bus decided who waits. A device
+    that was released and one that waits for another controller get none."""
+    assert _still_lines(run) == STILL_I2C1, _still_lines(run)
+    # The screen shows debug lines and up.
+    assert run.log(r' still waits for ', level=1) == STILL_I2C1, _still_lines(run)
+    published = run.published()
+    assert _lines(run, 'bind id=') == ['bind id=%d' % published[PCI_NODE + '.RELD']['id']], _lines(run, 'bind id=')
+
+
+def check_still_waiting_first(run):
+    """The driver of the PCI function was faster than the bus. RELD never waits then, and the
+    devices that wait for another controller get their line all the same."""
+    lines = run.text.splitlines()
+    assert lines.index('pci-enable ' + PCI_NODE) < lines.index('start bus 0 0'), lines
+    assert run.log(r' still waits for ', level=1) == STILL_I2C1, _still_lines(run)
+    published = run.published()
+    assert 'allow id=%d' % published[PCI_NODE + '.RELD']['id'] in lines, lines
+    assert not run.log(r'binding its driver'), run.log(r'binding its driver')
+
+
+def check_still_waiting_twice(run):
+    """The second controller changes only what waits for it. TPD0 gets no second line, and
+    the release line of a device keeps its level."""
+    assert _still_lines(run) == STILL_I2C1 + ['acpi: %s.MANY still waits for gpio PCI0.GPI0' % PCI_NODE], \
+        _still_lines(run)
+    assert run.log(r'binding its driver', level=0) == [
+        'acpi: %s.RELD has its controllers, binding its driver' % PCI_NODE,
+        'acpi: %sPCI0.I2C2.OTHR has its controllers, binding its driver' % SB,
+        'acpi: %sPCI0.I2C2.SHA1 has its controllers, binding its driver' % SB], run.log(r'binding its driver')
+
+
+def check_still_waiting_none(run):
+    """No controller of these devices came, or the line of the route names the one that is
+    missing."""
+    assert not _still_lines(run), _still_lines(run)
+
+
+def check_input_i2c_first(run):
+    """The three devices of the Zenbook that name two controllers, with the I2C controllers
+    first: one line each, which is the most a boot can have."""
+    assert _still_lines(run) == ['acpi: \\_SB_.%s still waits for gpio GIO0' % name
+                                 for name in ('ECKB', 'TCPD', 'ECAP')], _still_lines(run)
+    # GIO0 comes last. The release is on the screen as well, so the screen does not end on a
+    # line that is not true any more. UART and PLNP had no line there.
+    assert run.log(r'binding its driver', level=1) == [
+        'acpi: \\_SB_.ECKB gpio-int GIO0 pin 0x2c0 is GSIV 751 edge high, binding its driver',
+        'acpi: \\_SB_.TCPD gpio-int GIO0 pin 0x380 is GSIV 658 edge high, binding its driver',
+        'acpi: \\_SB_.ECAP gpio-int GIO0 pin 0x3c0 is GSIV 4157 edge high, binding its driver'], \
+        run.log(r'binding its driver')
+
+
+def check_two_i2c(run):
+    """The line of the route names one of two missing controllers, so both get a line."""
+    assert run.log(r'DUAL', level=1)[-2:] == [
+        'acpi: \\_SB_.DUAL gpio-int GIO0 pin 0x2c0 is GSIV 751 edge high, waits for i2c IC20',
+        'acpi: \\_SB_.DUAL still waits for i2c IC20, i2c IC11'], run.log(r'DUAL')
+
+
 WINDOW = 'windows=\\_SB_.GIO0:0xb220000:0x2000'
 
 def check_many_waits(run):
@@ -476,6 +631,21 @@ SCENARIOS = [
     ('input-publish', dsdt_input, ['connections=' + SB + name for name in ('ECKB', 'IC20', 'I2C1', 'DSMF', 'USB3',
                                                                           'WAIT')], check_input_publish),
     ('input-route', dsdt_input, ROUTE_OPTIONS, check_input_route),
+    ('pci-node', dsdt_pci_node, ['pci-enable=' + SB + 'PCI0.I2C1', 'connections=' + SB + 'PCI0.I2C1.TPD0'],
+     check_pci_node),
+    ('pci-node-early', dsdt_pci_node, ['pci-early=' + SB + 'PCI0.I2C1', 'connections=' + SB + 'PCI0.I2C1.TPD0'],
+     check_pci_node),
+    ('still-waiting', dsdt_still_waiting, ['pci-enable=' + SB + 'PCI0.I2C1'], check_still_waiting),
+    ('still-waiting-early', dsdt_still_waiting, ['pci-early=' + SB + 'PCI0.I2C1'], check_still_waiting),
+    ('still-waiting-first', dsdt_still_waiting, ['pci-first=' + SB + 'PCI0.I2C1'], check_still_waiting_first),
+    ('still-waiting-twice', dsdt_still_waiting, ['pci-enable=' + SB + 'PCI0.I2C1', 'pci-enable=' + SB + 'PCI0.I2C2'],
+     check_still_waiting_twice),
+    ('still-waiting-none', dsdt_still_waiting, [], check_still_waiting_none),
+    ('still-waiting-route', dsdt_input, ['enable=\\_SB_.GIO0:1'], check_still_waiting_none),
+    ('input-i2c-first', dsdt_input, ['enable=\\_SB_.%s:8' % name for name in ('IC20', 'I2C1', 'IC11')] +
+     ['enable=\\_SB_.GIO0:1'],
+     check_input_i2c_first),
+    ('two-i2c', dsdt_two_i2c, ['enable=\\_SB_.GIO0:1'], check_two_i2c),
     ('input-past-end', dsdt_input, ['enable=\\_SB_.GIO0:1', 'route-past-end'], check_input_past_end),
     ('input-windows', dsdt_input, [WINDOW, 'request=\\_SB_.GIO0', 'stop=\\_SB_.GIO0', 'request=\\_SB_.GIO0',
                                    'refuse-low'], check_input_windows),
@@ -498,6 +668,11 @@ _READ_BACK = ('    {\n        ACPI_BUFFER        read;\n        enum __ObjectSta
               '            ACPI_FREE(read.Pointer);\n        }\n    }\n    return AE_OK;')
 
 MUTATIONS = [
+    (BUS_CONNECTIONS, '    if (!AcpiBusBindingIsEnabled()) {\n        return;\n    }\n', '',
+     'a device is bound before the DMA routes of the bus are registered'),
+    (BUS, '                AcpiConnectionsReleaseWaiting("a controller");\n', '',
+     'a controller that came during the publication releases nothing'),
+    (BUS, '    return g_acpiBus.State == __AcpiBusPublished;', '    return 0;', 'the bus never releases a device'),
     (BUS_CONNECTIONS, '    return connection->Flags & ~DEVICE_CONNECTION_GPIO_LEVEL;',
      '    return connection->Flags;', 'a level-low pin is connected as a level pin'),
     (BUS_CONNECTIONS, '    return INTERRUPT_ACPICONFORM_PRESENT | INTERRUPT_ACPICONFORM_FIXED;',
@@ -550,6 +725,27 @@ MUTATIONS = [
     (BUS_CONNECTIONS, '    if (request == OSIOCTLREQUEST_CONTROLLER_ENABLE && device->Stage == AcpiBusStageStopped) {',
      '    if (0) {', 'a controller is enabled before DevicePrepare'),
     (BUS_CONNECTIONS, '        if (changed) {\n', '        if (1) {\n', 'a waiting device logs again'),
+    (BUS_CONNECTIONS, '            __LogStillWaiting(device, changed);\n', '', 'nothing says what a device still waits for'),
+    (BUS_CONNECTIONS, '            __LogStillWaiting(device, changed);\n            device->WaitLog = AcpiBusWaitLogScreen;\n',
+     '            __LogStillWaiting(device, changed);\n', 'the screen does not show that a device waits no more'),
+    (BUS_CONNECTIONS, '        if (controllerCame) {', '        if (controllerCame || 1) {', 'every pass says what a device waits for'),
+    (BUS_CONNECTIONS, '    device->WaitCount = waitCount;\n', '', 'each later pass repeats what a device waits for'),
+    (BUS_CONNECTIONS, '    device->WaitCount = __CountWaitable(device);\n\n    DmDependencyLock();\n',
+     '    DmDependencyLock();\n    device->WaitCount = __CountWaits(device);\n',
+     'a controller that came before the waits were decided gives no line'),
+    (BUS_CONNECTIONS, '        count += device->Routes[i].State == AcpiRouteNotAsked;', '        count++;',
+     'a refused pin counts as a controller that came'),
+    (BUS_CONNECTIONS, ' || __WaitNamedEarlier(device, i)) {', ') {', 'a controller is named for each of its pins'),
+    (BUS_CONNECTIONS, "connections[i].Kind == connections[index].Kind && ", '', 'the kind is not compared'),
+    (BUS_CONNECTIONS, 'resources->Connections[i].Kind == AcpiConnectionI2c ? "i2c" : "gpio",\n                 __ControllerName(',
+     'resources->Connections[i].Kind == AcpiConnectionI2c ? "gpio" : "i2c",\n                 __ControllerName(',
+     'the kinds of the missing controllers are swapped'),
+    (BUS_CONNECTIONS, '    if (count > (isNamed ? 1U : 0U)) {', '    if (count > 0U) {',
+     'the one missing controller is named by two lines'),
+    (BUS_CONNECTIONS, '    if (count > (isNamed ? 1U : 0U)) {', '    if (!isNamed) {',
+     'the second missing controller is left out'),
+    (BUS_CONNECTIONS, '    if (count > (isNamed ? 1U : 0U)) {\n        DEBUG(', '    if (count > (isNamed ? 1U : 0U)) {\n        NOTICE(',
+     'the screen does not show what a device still waits for'),
     (BUS, '    if (AcpiConnectionsMustWait(&g_acpiBus.Devices[index])) {\n        return;\n    }', '',
      'a waiting device is marked for binding'),
     (BUS_CONNECTIONS,

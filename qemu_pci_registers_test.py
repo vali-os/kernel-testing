@@ -32,7 +32,11 @@ class Guest:
             (*ENDPOINT, 0x24): [0x00000004, 0xfffff000],
             (*BRIDGE, 0x00): [0x000c1b36, 0], (*BRIDGE, 0x04): [0x00100403, 0x00000547], (*BRIDGE, 0x20): [0x81108100, 0xfff0fff0],
             (*BRIDGE, 0x24): [0x3ff10001, 0xfff0fff0], (*BRIDGE, 0x28): [0x80, 0xffffffff],
-            (*BRIDGE, 0x2c): [0x80, 0xffffffff]}
+            (*BRIDGE, 0x2c): [0x80, 0xffffffff],
+            # The endpoint has two capabilities, MSI at 0x50 and power management at 0x80.
+            (*ENDPOINT, 0x04): [0x00100007, 0x00000547], (*ENDPOINT, 0x34): [0x50, 0], (*ENDPOINT, 0x50): [0x8005, 0],
+            (*ENDPOINT, 0x80): [0x00030001, 0], (*ENDPOINT, 0x84): [0x00000108, 0x00000103],
+            (*BRIDGE, 0x34): [0x40, 0], (*BRIDGE, 0x40): [0x0010, 0]}
 
     def key(self):
         return self.address >> 16 & 0xff, self.address >> 11 & 31, self.address >> 8 & 7, self.address & 0xfc
@@ -113,6 +117,29 @@ def main():
     guest = Guest()
     guest.stuck = (*BRIDGE, 0x04)
     assert 'was written' in refused(run, ['0:3.0:forwarding'], guest)
+
+    # A function that is switched off. Only its power state changes.
+    guest, records = run(['0:6.0:d3'])
+    assert guest.value(ENDPOINT, 0x84) == 0x10b and guest.commands == [((*ENDPOINT, 0x84), 0x10b)]
+    assert records == [{'spec': '0:6.0:d3', 'register': 0x84, 'before': 0x108, 'after': 0x10b}]
+    assert 'no power management capability' in refused(run, ['0:3.0:d3'])
+    guest = Guest()
+    guest.space[(*ENDPOINT, 0x04)][0] = 7
+    assert 'no capability list' in refused(run, ['0:6.0:d3'], guest)
+    guest = Guest()
+    guest.stuck = (*ENDPOINT, 0x84)
+    assert 'was written' in refused(run, ['0:6.0:d3'], guest)
+
+    # What deviced must log about it: one line, on the screen, with the way that did it.
+    line = '000000001 [debug-1-75] PCI 0:6:0.0 is switched on from D3: {}, BARs written: 1 4\n'
+    method = line.format('_PS0 ran, the power register was not needed')
+    register = line.format('no _PS0, the power register was written')
+    check = registers.check_log
+    assert not check(method, ['6:0.0:d3'], power_method=True) and not check(register, ['6:0.0:d3'])
+    for text, by_method in ((method, False), (register, True), (method * 2, True), ('', True),
+                            (method.replace('debug', 'trace'), True), (method.replace('1 4', 'none'), True),
+                            (method.replace('0:6:0.0', '0:6:0.1'), True), (method.replace('D3', 'D2'), True)):
+        assert check(text, ['6:0.0:d3'], power_method=by_method), text
 
     # What must stop the run.
     assert 'no function answers' in refused(run, ['0:7.0:bar0'])

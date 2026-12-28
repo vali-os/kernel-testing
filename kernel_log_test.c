@@ -18,9 +18,16 @@
  * SpinlockTryAcquireIrq in kernel/sync/spinlock.c. Run it through
  * kernel_log_test.py, which builds it with ASan and UBSan.
  *
- * Interrupt state is modelled as a nesting depth per thread. InterruptDisable
- * returns the depth before the call, and InterruptRestoreState sets it back.
+ * Interrupt state is modelled as a nesting depth per thread. ArchIrqStateDisable
+ * returns the depth before the call, and ArchIrqStateRestore sets it back.
  * A depth of 0 means interrupts are enabled.
+ *
+ * Every thread of the test is a CPU of its own, with its own core ID. The cases of
+ * the handover need a CPU to stop at one exact place, so that another CPU can act
+ * there. A gate does that. It makes a CPU stop when it prints a character or
+ * changes OutputState, and the test opens the gate when the other CPU is done. The
+ * test sees where a CPU is from the changes it has made and never from the time.
+ * The atomic operations of log.c are wrapped for this.
  */
 
 #ifndef LOG_SOURCE
@@ -30,6 +37,26 @@
 #define SPINLOCK_SOURCE "../kernel/sync/spinlock.c"
 #endif
 
+#include <stdatomic.h>
+
+static void __BeforeLoad(const volatile void* object);
+static void __BeforeExchange(const volatile void* object, int desired);
+static void __AfterChange(const volatile void* object, int desired);
+
+#undef atomic_load
+#undef atomic_store
+#undef atomic_compare_exchange_strong
+#define atomic_load(object) \
+    (__BeforeLoad(object), __c11_atomic_load((object), __ATOMIC_SEQ_CST))
+#define atomic_store(object, desired) \
+    (__c11_atomic_store((object), (desired), __ATOMIC_SEQ_CST), \
+     __AfterChange((object), (int)(desired)))
+#define atomic_compare_exchange_strong(object, expected, desired) \
+    (__BeforeExchange((object), (int)(desired)), \
+     __c11_atomic_compare_exchange_strong((object), (expected), (desired), \
+                                          __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) \
+         ? (__AfterChange((object), (int)(desired)), 1) : 0)
+
 #include LOG_SOURCE
 #include SPINLOCK_SOURCE
 
@@ -37,12 +64,13 @@
 #include <stdlib.h>
 
 // The host pthread.h cannot be included next to the Vali libc headers, as both
-// define struct timespec. Declare the two calls the test needs. A pointer-sized
+// define struct timespec. Declare the calls the test needs. A pointer-sized
 // handle matches pthread_t on 64 bit Linux and macOS hosts.
 typedef void* HostThread_t;
 extern int pthread_create(HostThread_t* thread, const void* attributes,
                           void* (*entry)(void*), void* argument);
 extern int pthread_join(HostThread_t thread, void** result);
+extern int sched_yield(void);
 
 #define CHECK(condition) do { if (!(condition)) { \
     printf("line %d: %s\n", __LINE__, #condition); exit(1); \
@@ -54,6 +82,58 @@ extern int pthread_join(HostThread_t thread, void** result);
 #define STRESS_THREADS  4
 #define STRESS_MESSAGES 2000
 
+#define SERIAL_LINES_MAX (SERIAL_CAPTURE_SIZE / 16)
+
+// The threads of the test have the core IDs 1 to CORE_COUNT - 1. The main thread is
+// CORE_MAIN. ID 0 is not used, as it is the value of OutputCore after a reset.
+#define CORE_MAIN  1
+#define CORE_A     2
+#define CORE_B     3
+#define CORE_C     4
+#define CORE_COUNT 8
+
+#define CHANGES_MAX 8
+
+// The places where a gate can stop a CPU.
+enum __GatePoint {
+    GATE_NONE,
+    GATE_PRINT,           // in the first character it prints
+    GATE_BEFORE_EXCHANGE, // before it tries to change OutputState to Value
+    GATE_AFTER_CHANGE     // after it has changed OutputState to Value
+};
+
+enum __GateState {
+    GATE_CLOSED,  // the CPU has not got there yet, and stops when it does
+    GATE_REACHED, // the CPU stands at the gate
+    GATE_OPEN     // the CPU may go on
+};
+
+/**
+ * What the test knows about one CPU. Its own thread writes all of it except the
+ * gate. The test reads Changes and ChangeCount after the thread has ended.
+ */
+struct __TestCore {
+    // The gate of this CPU. Point and Value are set before the thread starts.
+    enum __GatePoint Point;
+    int              Value;
+    _Atomic(int)     Gate;
+
+    // The values this CPU gave OutputState, in order.
+    int              Changes[CHANGES_MAX];
+    int              ChangeCount;
+
+    // How often it read OutputState while another CPU printed, which only a
+    // waiting CPU does, and how often it answered memory syncs.
+    _Atomic(int)     WaitReads;
+    _Atomic(int)     Syncs;
+
+    // Reads of OutputState that began after the panic.
+    int              ReadsAfterPanic;
+
+    const char*      Message;
+    _Atomic(int)     Done;
+};
+
 static BootTerminal_t       g_terminal;
 static char                 g_serial[SERIAL_CAPTURE_SIZE];
 static size_t               g_serialLength;
@@ -62,18 +142,136 @@ static int                  g_failAllocation;
 static tick_t               g_now;
 static _Thread_local irqstate_t g_interruptDepth;
 static _Thread_local uuid_t     g_threadId = 7;
+static _Thread_local uuid_t     g_coreId = CORE_MAIN;
 static uint8_t              g_readBuffer[READ_BUFFER_SIZE];
 
-// When set, the next InterruptRestoreState(0) that happens while a CPU holds
-// OutputState adds this message, as if another CPU logged it at that moment.
-static const char*          g_lateMessage;
+static struct __TestCore    g_cores[CORE_COUNT];
+static _Atomic(int)         g_panicBegun;
+
+// Set while no thread may wait for the ring lock, as it is never released.
+static int                  g_lockIsStuck;
+
+// The CPU that printed each line.
+static uint8_t              g_lineCores[SERIAL_LINES_MAX];
+static size_t               g_lineCount;
+
+// Whether this CPU is inside SerialPutCharacter, and the message that is logged
+// from there, once.
+static _Thread_local int    g_isInSerial;
+static const char*          g_nestedMessage;
 
 void
 _assert_panic(
     _In_ const char* message)
 {
     printf("%s\n", message);
+    fflush(NULL);
     abort();
+}
+
+// The plain operations for the test itself. They pass no gate and record nothing.
+static int
+__Load(
+    _In_ _Atomic(int)* object)
+{
+    return __c11_atomic_load(object, __ATOMIC_SEQ_CST);
+}
+
+static void
+__Store(
+    _In_ _Atomic(int)* object,
+    _In_ int           value)
+{
+    __c11_atomic_store(object, value, __ATOMIC_SEQ_CST);
+}
+
+static int
+__OutputState(void)
+{
+    return (int)__c11_atomic_load(&g_kernelLog.OutputState, __ATOMIC_SEQ_CST);
+}
+
+static int
+__IsNormalMode(void)
+{
+    return __c11_atomic_load(&g_kernelLog.Mode, __ATOMIC_SEQ_CST) == __LOG_MODE_NORMAL;
+}
+
+static void
+__PassGate(
+    _In_ enum __GatePoint point,
+    _In_ int              value)
+{
+    struct __TestCore* core = &g_cores[g_coreId];
+
+    if (core->Point != point || core->Value != value || __Load(&core->Gate) != GATE_CLOSED) {
+        return;
+    }
+    __Store(&core->Gate, GATE_REACHED);
+    while (__Load(&core->Gate) != GATE_OPEN) {
+        sched_yield();
+    }
+}
+
+static void
+__BeforeLoad(
+    _In_ const volatile void* object)
+{
+    struct __TestCore* core = &g_cores[g_coreId];
+
+    if (object != &g_kernelLog.OutputState) {
+        return;
+    }
+
+    // Only a CPU that waits reads the state in a loop, and it would wait for
+    // itself when it does so from the code that prints.
+    CHECK(!g_isInSerial);
+    if (__Load(&g_panicBegun)) {
+        // One read can happen before the CPU sees that the mode has changed.
+        CHECK(++core->ReadsAfterPanic <= 1);
+    }
+    if (__IsNormalMode()) {
+        CHECK(g_interruptDepth > 0);
+    }
+
+    // A CPU that prints reads the state as well, after each record.
+    if (core->ChangeCount != 0 && core->Changes[core->ChangeCount - 1] == __LOG_OUTPUT_WAITED_FOR) {
+        atomic_fetch_add(&core->WaitReads, 1);
+    }
+}
+
+static void
+__BeforeExchange(
+    _In_ const volatile void* object,
+    _In_ int                  desired)
+{
+    if (object == &g_kernelLog.OutputState) {
+        __PassGate(GATE_BEFORE_EXCHANGE, desired);
+    }
+}
+
+static void
+__AfterChange(
+    _In_ const volatile void* object,
+    _In_ int                  desired)
+{
+    struct __TestCore* core = &g_cores[g_coreId];
+
+    if (object != &g_kernelLog.OutputState) {
+        return;
+    }
+
+    // From the first change to the last one no interrupt may come. LogInitialize
+    // sets the state as well, when no other CPU runs.
+    CHECK(g_interruptDepth > 0 || desired == __LOG_OUTPUT_IDLE);
+    if (g_interruptDepth > 0) {
+        // The last entry stays the newest change in the test with many messages.
+        if (core->ChangeCount == CHANGES_MAX) {
+            core->ChangeCount--;
+        }
+        core->Changes[core->ChangeCount++] = desired;
+    }
+    __PassGate(GATE_AFTER_CHANGE, desired);
 }
 
 BootTerminal_t*
@@ -88,14 +286,28 @@ SerialPutCharacter(
 {
     // Outside panic mode the printing CPU runs with interrupts disabled, so it
     // cannot be moved off the CPU while the other CPUs wait on its output.
-    CHECK(g_interruptDepth > 0 || atomic_load(&g_kernelLog.Mode) == __LOG_MODE_PANIC);
+    const char* message = g_nestedMessage;
+
+    CHECK(g_interruptDepth > 0 || !__IsNormalMode());
+
+    g_isInSerial = 1;
+    __PassGate(GATE_PRINT, 0);
+    if (message != NULL) {
+        g_nestedMessage = NULL;
+        LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "%s", message);
+    }
 
     // Two CPUs printing at once would mix their lines together.
     CHECK(atomic_fetch_add(&g_serialWriters, 1) == 0);
     CHECK(g_serialLength + 1 < sizeof(g_serial));
     g_serial[g_serialLength++] = (char)character;
     g_serial[g_serialLength]   = '\0';
+    if (character == '\n') {
+        CHECK(g_lineCount < SERIAL_LINES_MAX);
+        g_lineCores[g_lineCount++] = (uint8_t)g_coreId;
+    }
     atomic_fetch_sub(&g_serialWriters, 1);
+    g_isInSerial = 0;
 }
 
 oserr_t
@@ -114,7 +326,7 @@ SystemTimerGetTimestamp(
 uuid_t
 ArchGetProcessorCoreId(void)
 {
-    return 1;
+    return g_coreId;
 }
 
 uuid_t
@@ -143,27 +355,22 @@ kfree(
 void
 MemorySpaceSyncProcessPending(void)
 {
+    // SpinlockAcquire calls this while it waits for a lock.
+    CHECK(!g_lockIsStuck);
+    atomic_fetch_add(&g_cores[g_coreId].Syncs, 1);
 }
 
 irqstate_t
-InterruptDisable(void)
+ArchIrqStateDisable(void)
 {
     return g_interruptDepth++;
 }
 
 irqstate_t
-InterruptRestoreState(
+ArchIrqStateRestore(
     _In_ irqstate_t state)
 {
-    const char* message;
-
     g_interruptDepth = state;
-    if (state == 0 && g_lateMessage != NULL &&
-        atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_PRINTING) {
-        message = g_lateMessage;
-        g_lateMessage = NULL;
-        LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "%s", message);
-    }
     return state;
 }
 
@@ -178,7 +385,10 @@ __ResetTest(
     g_serial[0]      = '\0';
     g_failAllocation = 0;
     g_now            = 5 * NSEC_PER_MSEC;
-    g_lateMessage    = NULL;
+    g_lineCount      = 0;
+    g_nestedMessage  = NULL;
+    memset(&g_cores[0], 0, sizeof(g_cores));
+    __Store(&g_panicBegun, 0);
     LogInitialize();
 }
 
@@ -498,58 +708,380 @@ __TestUpgrade(void)
     CHECK(__SerialContains("LogInitializeFull failed to allocate"));
 }
 
+/**
+ * Sets the gate at which the CPU stops. The thread must not run yet.
+ */
 static void
-__TestLateMessageIsPrinted(void)
+__SetGate(
+    _In_ uuid_t           core,
+    _In_ enum __GatePoint point,
+    _In_ int              value)
 {
-    // Another CPU adds a message right after the printing CPU found nothing
-    // more to print, but before it gave up OutputState. That CPU saw PRINTING
-    // and returned, so the printing CPU must print the message.
-    __ResetTest(VIDEO_UART);
-    g_lateMessage = "late message";
-    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "first message");
-    CHECK(g_lateMessage == NULL);
-    CHECK(__SerialContains("first message\n"));
-    CHECK(__SerialContains("late message\n"));
-    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    g_cores[core].Point = point;
+    g_cores[core].Value = value;
+}
+
+static void*
+__LogOnCore(
+    _In_ void* context)
+{
+    g_coreId   = (uuid_t)(uintptr_t)context;
+    g_threadId = g_coreId;
+    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "%s", g_cores[g_coreId].Message);
+    CHECK(g_interruptDepth == 0);
+    __Store(&g_cores[g_coreId].Done, 1);
+    return NULL;
+}
+
+// Logs one message on a CPU of its own.
+static HostThread_t
+__StartCore(
+    _In_ uuid_t      core,
+    _In_ const char* message)
+{
+    HostThread_t thread;
+
+    g_cores[core].Message = message;
+    CHECK(pthread_create(&thread, NULL, __LogOnCore, (void*)(uintptr_t)core) == 0);
+    return thread;
+}
+
+// Waits until the CPU stands at its gate. Its call must not return before that.
+static void
+__WaitForGate(
+    _In_ uuid_t core)
+{
+    while (__Load(&g_cores[core].Gate) != GATE_REACHED) {
+        CHECK(!__Load(&g_cores[core].Done));
+        sched_yield();
+    }
 }
 
 static void
-__TestOtherCpuPrinting(void)
+__OpenGate(
+    _In_ uuid_t core)
 {
-    // While another CPU holds OutputState, adding a message does not print it.
-    __ResetTest(VIDEO_UART);
-    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_PRINTING);
-    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "waiting message");
+    __Store(&g_cores[core].Gate, GATE_OPEN);
+}
+
+// Waits until the CPU has gone through its wait loop at least twice. Its call must
+// not return before that.
+static void
+__WaitUntilWaiting(
+    _In_ uuid_t core)
+{
+    while (__Load(&g_cores[core].WaitReads) < 3) {
+        CHECK(!__Load(&g_cores[core].Done));
+        sched_yield();
+    }
+}
+
+// Waits until the call of the CPU has returned. The CPU must not wait for another
+// one on its way there.
+static void
+__WaitUntilDone(
+    _In_ uuid_t core)
+{
+    while (!__Load(&g_cores[core].Done)) {
+        CHECK(__Load(&g_cores[core].WaitReads) == 0);
+        sched_yield();
+    }
+}
+
+static void
+__JoinCore(
+    _In_ HostThread_t thread)
+{
+    CHECK(pthread_join(thread, NULL) == 0);
+}
+
+// Checks the values the CPU gave OutputState, in order. The CPU must have ended.
+static void
+__CheckChanges(
+    _In_ uuid_t     core,
+    _In_ const int* expected,
+    _In_ int        count)
+{
+    CHECK(g_cores[core].ChangeCount == count);
+    for (int i = 0; i < count; i++) {
+        CHECK(g_cores[core].Changes[i] == expected[i]);
+    }
+}
+#define CHECK_CHANGES(core, ...) \
+    __CheckChanges((core), (const int[]){ __VA_ARGS__ }, \
+                   (int)(sizeof((const int[]){ __VA_ARGS__ }) / sizeof(int)))
+
+// Checks one printed line: its text, its CPU, and that it was printed once.
+static void
+__CheckLine(
+    _In_ size_t      index,
+    _In_ uuid_t      core,
+    _In_ const char* text)
+{
+    const char* line = &g_serial[0];
+    char        wanted[64];
+
+    snprintf(&wanted[0], sizeof(wanted), "] %s\n", text);
+    CHECK(index < g_lineCount);
+    for (size_t i = 0; i < index; i++) {
+        CHECK(strstr(line, &wanted[0]) != line);
+        line = strchr(line, '\n') + 1;
+    }
+    CHECK(strstr(line, &wanted[0]) != NULL);
+    CHECK(strchr(line, '\n') == strstr(line, &wanted[0]) + strlen(&wanted[0]) - 1);
+    CHECK(strstr(&g_serial[0], &wanted[0]) == strstr(line, &wanted[0]));
+    CHECK(strstr(strchr(line, '\n') + 1, &wanted[0]) == NULL);
+    CHECK(g_lineCores[index] == core);
+}
+
+static void
+__CheckEverythingIsPrinted(
+    _In_ size_t lines)
+{
+    CHECK(g_lineCount == lines);
+    CHECK(g_kernelLog.OutputSequence == g_kernelLog.HeadSequence);
+    CHECK(__OutputState() == __LOG_OUTPUT_IDLE);
+}
+
+static void
+__TestHandover(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+    HostThread_t c;
+
+    // Three messages wait for the port, and A stops in the first one.
+    __ResetTest(0);
+    __LogNumberedMessages(0, 3);
+    g_terminal.AvailableOutputs = VIDEO_UART;
+    __SetGate(CORE_A, GATE_PRINT, 0);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+
+    // B waits, and has printed nothing. It looks for a memory sync in every turn of
+    // its wait loop. At its third read of the state it has finished two turns.
+    b = __StartCore(CORE_B, "from b");
+    __WaitUntilWaiting(CORE_B);
+    CHECK(__OutputState() == __LOG_OUTPUT_WAITED_FOR);
+    CHECK(g_serialLength == 0);
+    CHECK(__Load(&g_cores[CORE_B].Syncs) >= 2);
+
+    // C does not wait, and leaves its message to B.
+    c = __StartCore(CORE_C, "from c");
+    __WaitUntilDone(CORE_C);
+    CHECK(__OutputState() == __LOG_OUTPUT_WAITED_FOR);
     CHECK(g_serialLength == 0);
 
-    // When that CPU is done, the next message prints both in order.
-    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_IDLE);
-    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "next message");
-    CHECK(strstr(&g_serial[0], "waiting message\n") != NULL);
-    CHECK(strstr(&g_serial[0], "waiting message\n") < strstr(&g_serial[0], "next message\n"));
+    // A prints nothing after its first record. B prints the rest.
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    __JoinCore(b);
+    __JoinCore(c);
+    __CheckEverythingIsPrinted(6);
+    __CheckLine(0, CORE_A, "message 0");
+    __CheckLine(1, CORE_B, "message 1");
+    __CheckLine(2, CORE_B, "message 2");
+    __CheckLine(3, CORE_B, "from a");
+    __CheckLine(4, CORE_B, "from b");
+    __CheckLine(5, CORE_B, "from c");
+    CHECK_CHANGES(CORE_A, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_HANDED_OVER);
+    CHECK_CHANGES(CORE_B, __LOG_OUTPUT_WAITED_FOR, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_IDLE);
+    CHECK(g_cores[CORE_C].ChangeCount == 0);
+
+    // The next message finds nobody printing.
+    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "from main");
+    __CheckEverythingIsPrinted(7);
+    __CheckLine(6, CORE_MAIN, "from main");
+}
+
+static void
+__TestMessageBeforePrintingEnds(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+
+    // A found nothing more to print, but the state is still PRINTING. B adds a
+    // message now, waits, and prints it.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_BEFORE_EXCHANGE, __LOG_OUTPUT_IDLE);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    b = __StartCore(CORE_B, "from b");
+    __WaitUntilWaiting(CORE_B);
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    __JoinCore(b);
+    __CheckEverythingIsPrinted(2);
+    __CheckLine(0, CORE_A, "from a");
+    __CheckLine(1, CORE_B, "from b");
+    CHECK_CHANGES(CORE_A, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_HANDED_OVER);
+    CHECK_CHANGES(CORE_B, __LOG_OUTPUT_WAITED_FOR, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_IDLE);
+}
+
+static void
+__TestMessageAfterPrintingEnded(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+
+    // A has set the state to IDLE and has not returned yet. B does not wait for it.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_AFTER_CHANGE, __LOG_OUTPUT_IDLE);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    CHECK(__OutputState() == __LOG_OUTPUT_IDLE);
+    b = __StartCore(CORE_B, "from b");
+    __WaitUntilDone(CORE_B);
+    __CheckEverythingIsPrinted(2);
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    __JoinCore(b);
+    __CheckEverythingIsPrinted(2);
+    __CheckLine(0, CORE_A, "from a");
+    __CheckLine(1, CORE_B, "from b");
+    CHECK_CHANGES(CORE_A, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_IDLE);
+    CHECK_CHANGES(CORE_B, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_IDLE);
+}
+
+static void
+__TestPrintingEndsBeforeWait(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+
+    // B has seen that A prints, and A stops printing before B says that it waits.
+    // Nobody would hand the printing over to B, so B must print by itself.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_BEFORE_EXCHANGE, __LOG_OUTPUT_IDLE);
+    __SetGate(CORE_B, GATE_BEFORE_EXCHANGE, __LOG_OUTPUT_WAITED_FOR);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    b = __StartCore(CORE_B, "from b");
+    __WaitForGate(CORE_B);
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    CHECK(__OutputState() == __LOG_OUTPUT_IDLE);
+    CHECK(g_lineCount == 1);
+    __OpenGate(CORE_B);
+    __JoinCore(b);
+    __CheckEverythingIsPrinted(2);
+    __CheckLine(1, CORE_B, "from b");
+    CHECK_CHANGES(CORE_B, __LOG_OUTPUT_PRINTING, __LOG_OUTPUT_IDLE);
+}
+
+static void
+__TestTwoCpusWantToWait(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+    HostThread_t c;
+
+    // B and C have both seen that A prints. C says first that it waits, so B leaves
+    // its message to C.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_PRINT, 0);
+    __SetGate(CORE_B, GATE_BEFORE_EXCHANGE, __LOG_OUTPUT_WAITED_FOR);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    b = __StartCore(CORE_B, "from b");
+    __WaitForGate(CORE_B);
+    c = __StartCore(CORE_C, "from c");
+    __WaitUntilWaiting(CORE_C);
+    __OpenGate(CORE_B);
+    __WaitUntilDone(CORE_B);
+    CHECK(g_cores[CORE_B].ChangeCount == 0);
+    CHECK(__OutputState() == __LOG_OUTPUT_WAITED_FOR);
+    CHECK(g_serialLength == 0);
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    __JoinCore(b);
+    __JoinCore(c);
+    __CheckEverythingIsPrinted(3);
+    __CheckLine(0, CORE_A, "from a");
+    __CheckLine(1, CORE_C, "from b");
+    __CheckLine(2, CORE_C, "from c");
+}
+
+static void
+__TestPrintingCodeLogs(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+
+    // The code that prints logs a message. It does not wait for its own CPU, and
+    // the message comes out after the record that is being printed.
+    __ResetTest(VIDEO_UART);
+    g_nestedMessage = "nested";
+    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "outer");
+    __CheckEverythingIsPrinted(2);
+    __CheckLine(0, CORE_MAIN, "outer");
+    __CheckLine(1, CORE_MAIN, "nested");
+
+    // The same on a CPU that took the printing over.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_BEFORE_EXCHANGE, __LOG_OUTPUT_IDLE);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    b = __StartCore(CORE_B, "from b");
+    __WaitUntilWaiting(CORE_B);
+    g_nestedMessage = "nested";
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    __JoinCore(b);
+    __CheckEverythingIsPrinted(3);
+    __CheckLine(1, CORE_B, "from b");
+    __CheckLine(2, CORE_B, "nested");
+}
+
+static void
+__TestPanicWhileWaiting(void)
+{
+    HostThread_t a;
+    HostThread_t b;
+
+    // A stops inside a record for good, as a CPU does that is halted. B waits for it.
+    __ResetTest(VIDEO_UART);
+    __SetGate(CORE_A, GATE_PRINT, 0);
+    a = __StartCore(CORE_A, "from a");
+    __WaitForGate(CORE_A);
+    b = __StartCore(CORE_B, "from b");
+    __WaitUntilWaiting(CORE_B);
+
+    // The panic code prints what is left, and B gives up. __BeforeLoad ends the
+    // test when B waits on.
+    LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "from main");
+    CHECK(g_serialLength == 0);
+    LogEnterPanicMode();
+    __Store(&g_panicBegun, 1);
+    CHECK(g_lineCount == 2);
+    __CheckLine(0, CORE_MAIN, "from b");
+    __CheckLine(1, CORE_MAIN, "from main");
+    __JoinCore(b);
+    CHECK_CHANGES(CORE_B, __LOG_OUTPUT_WAITED_FOR);
+
+    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "during panic");
+    CHECK(g_lineCount == 3);
+    __CheckLine(2, CORE_MAIN, "during panic");
+
+    // End the thread of A, which prints its record after all.
+    __Store(&g_panicBegun, 0);
+    __OpenGate(CORE_A);
+    __JoinCore(a);
+    CHECK(g_lineCount == 4);
 }
 
 static void
 __TestPanicMode(void)
 {
-    // The printing CPU stopped while holding OutputState. Panic mode prints
-    // the waiting messages anyway.
-    __ResetTest(VIDEO_UART);
-    atomic_store(&g_kernelLog.OutputState, __LOG_OUTPUT_PRINTING);
-    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "before panic");
-    CHECK(g_serialLength == 0);
-    LogEnterPanicMode();
-    CHECK(__SerialContains("before panic\n"));
-    LogAppendMessage(OSSYSLOGLEVEL_ERROR, "during panic");
-    CHECK(__SerialContains("during panic\n"));
-
     // The ring lock is held by a CPU that will never release it. Messages are
     // still printed, without waiting forever.
     __ResetTest(VIDEO_UART);
     SpinlockAcquireIrq(&g_kernelLog.SyncObject);
+    g_lockIsStuck = 1;
     LogEnterPanicMode();
     LogAppendMessage(OSSYSLOGLEVEL_ERROR, "lock is stuck");
     CHECK(__SerialContains("[error-1-7] lock is stuck\n"));
+    g_lockIsStuck = 0;
     SpinlockReleaseIrq(&g_kernelLog.SyncObject);
     CHECK(g_interruptDepth == 0);
 
@@ -580,6 +1112,7 @@ __StressThread(
     _In_ void* context)
 {
     g_threadId = (uuid_t)(uintptr_t)context;
+    g_coreId   = g_threadId + CORE_A;
     for (int i = 0; i < STRESS_MESSAGES; i++) {
         LogAppendMessage(OSSYSLOGLEVEL_DEBUG, "stress %u %d", g_threadId, i);
     }
@@ -626,8 +1159,7 @@ __TestManyCpus(void)
         line = end + 1;
     }
     CHECK(lines + dropped == STRESS_THREADS * STRESS_MESSAGES);
-    CHECK(g_kernelLog.OutputSequence == g_kernelLog.HeadSequence);
-    CHECK(atomic_load(&g_kernelLog.OutputState) == __LOG_OUTPUT_IDLE);
+    __CheckEverythingIsPrinted(g_lineCount);
 }
 
 int
@@ -641,12 +1173,16 @@ main(void)
     __TestWrapAndDrop();
     __TestOutputDropped();
     __TestUpgrade();
-    __TestLateMessageIsPrinted();
-    __TestOtherCpuPrinting();
+    __TestHandover();
+    __TestMessageBeforePrintingEnds();
+    __TestMessageAfterPrintingEnded();
+    __TestPrintingEndsBeforeWait();
+    __TestTwoCpusWantToWait();
+    __TestPrintingCodeLogs();
+    __TestPanicWhileWaiting();
+    __TestPanicMode();
     __TestTryAcquire();
     __TestManyCpus();
-    // Panic mode cannot be left, so it runs last.
-    __TestPanicMode();
     printf("kernel log tests passed\n");
     return 0;
 }

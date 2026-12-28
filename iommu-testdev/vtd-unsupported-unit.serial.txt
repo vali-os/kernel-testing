@@ -1,0 +1,4 @@
+000000116 [error-0-1] __CheckHardwareSupport: the unit at fed90000 walks neither 3 nor 4 level tables, capability 80d2008c222f0006
+000000117 [warn-0-1] __KeepSegmentBack: PCI segment 0 gets direct DMA, because of the unit at fed90000: the VT-d backend refused it
+000000118 [warn-0-1] __LogUnit: VT-d unit at fed90000, segment 0, is left as firmware set it up: the VT-d backend refused it
+000001892 [debug-1-120] acpi: PCI root \_SB_.PCI0 segment 0 buses 00-ff, 6 windows, DMA direct (0)

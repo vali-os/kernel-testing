@@ -19,7 +19,8 @@
  *
  * It starts the same server, shows two surfaces, moves one of them, and ends the server and the
  * process. The real server does not end by itself, so only this entry shows that the log comes
- * back to the screen. The surfaces are made with the calls that the requests of a client reach.
+ * back to the screen. The surfaces are made with the calls that the requests of a client reach. Like
+ * those requests, this file holds the state lock of the server for each group of calls.
  *
  * testing/vioarr/scene_picture.py reads the numbers below from this file and calculates the
  * picture from them. It stops when a definition has another form.
@@ -27,6 +28,9 @@
 
 #include <ddk/service.h>
 #include <errno.h>
+#include <os/convert/grants.h>
+#include <os/grants.h>
+#include <os/memory.h>
 #include <os/shm.h>
 #include <os/syslog.h>
 #include <os/usched/job.h>
@@ -38,6 +42,7 @@
 #include "engine/vioarr_memory.h"
 #include "engine/vioarr_objects.h"
 #include "engine/vioarr_screen.h"
+#include "engine/vioarr_state.h"
 #include "engine/vioarr_surface.h"
 #include "vioarr_server.h"
 
@@ -83,7 +88,6 @@
 #define __CLIENT (-1)
 
 // The IDs that a client would choose.
-#define __POOL_ID              1U
 #define __BACKGROUND_BUFFER_ID 2U
 #define __WINDOW_BUFFER_ID     3U
 #define __BACKGROUND_ID        4U
@@ -141,7 +145,55 @@ __Paint(
     __Fill(pixels, width, width - square, height - square, square, __BOTTOM_RIGHT);
 }
 
-/** Makes the memory with the pixels of both surfaces, and hands it to the server as a pool. */
+/**
+ * Hands the memory to the server as a pool. The server takes it by a token, as it takes the memory of
+ * a client.
+ */
+static int
+__SharePool(
+    _In_ struct __Scene* scene,
+    _In_ size_t          size)
+{
+    GrantTokenOptions_t    options = {
+        .ResourceType = GrantTokenResourceTypeSHM,
+        .TargetType = GrantTokenTargetTypeAny,
+        .TargetGlobalHandleID = UUID_INVALID,
+        .Scope = GrantTokenScopeRead,
+        .Data.SHM.Length = (uint32_t)size,
+        .Flags = GrantTokenFlagsSingleUse
+    };
+    GrantToken_t           token;
+    struct sys_grant_token wireToken;
+    oserr_t                status;
+    int                    error;
+
+    status = OSGrantTokenCreate(scene->Memory.ID, &options, &token);
+    if (status != OS_EOK) {
+        ERROR("%s: the token of the memory could not be made: %u", __PREFIX, status);
+        return -1;
+    }
+
+    status = __ToSysGrantToken(&token, &wireToken);
+    if (status == OS_EOK) {
+        error = vioarr_memory_create_pool(&wireToken, NULL, &scene->Pool);
+        if (error != 0) {
+            scene->Pool = NULL;
+            ERROR("%s: the server did not take the memory: %i", __PREFIX, error);
+        }
+    } else {
+        ERROR("%s: the token of the memory could not be converted: %u", __PREFIX, status);
+    }
+
+    // The pool keeps its attachment without the token.
+    status = OSGrantTokenRevoke(token.ControlHandleID);
+    if (status != OS_EOK) {
+        ERROR("%s: the token of the memory could not be revoked: %u", __PREFIX, status);
+        return -1;
+    }
+    return scene->Pool != NULL ? 0 : -1;
+}
+
+/** Makes the memory with the pixels of both surfaces, the pool, and a buffer for each surface. */
 static int
 __CreatePool(
     _In_ struct __Scene* scene,
@@ -150,10 +202,12 @@ __CreatePool(
 {
     size_t  background = (size_t)width * (size_t)height * __BYTES_PER_PIXEL;
     size_t  window = (size_t)__WINDOW_WIDTH * __WINDOW_HEIGHT * __BYTES_PER_PIXEL;
+    size_t  pageSize = MemoryPageSize();
     SHM_t   shm = {
-        .Flags = SHM_COMMIT,
+        .Flags = SHM_COMMIT | SHM_CLEAN,
         .Access = SHM_ACCESS_READ | SHM_ACCESS_WRITE,
-        .Size = background + window
+        // A token covers whole pages.
+        .Size = (background + window + pageSize - 1) / pageSize * pageSize
     };
     uint8_t* pixels;
     oserr_t  status;
@@ -169,15 +223,7 @@ __CreatePool(
     __Paint((uint32_t*)pixels, width, height, __BACKGROUND_COLOR, __BACKGROUND_SQUARE);
     __Paint((uint32_t*)(pixels + background), __WINDOW_WIDTH, __WINDOW_HEIGHT, __WINDOW_COLOR, __WINDOW_SQUARE);
 
-    if (vioarr_memory_create_pool(__CLIENT, __POOL_ID, scene->Memory.ID, shm.Size, &scene->Pool) != 0) {
-        scene->Pool = NULL;
-        ERROR("%s: the server did not take the memory", __PREFIX);
-        return -1;
-    }
-
-    // The end of the pool looks for this record.
-    if (vioarr_objects_create_client_object(__CLIENT, __POOL_ID, scene->Pool, WM_OBJECT_TYPE_MEMORY_POOL) == 0) {
-        ERROR("%s: the pool could not be registered", __PREFIX);
+    if (__SharePool(scene, shm.Size) != 0) {
         return -1;
     }
 
@@ -203,7 +249,7 @@ __CreateSurfaces(
     _In_ int             width,
     _In_ int             height)
 {
-    vioarr_screen_t* screen = vioarr_objects_get_object(__CLIENT, __SCREEN_ID);
+    vioarr_screen_t* screen = vioarr_objects_find_server_object(__SCREEN_ID, WM_OBJECT_TYPE_SCREEN);
 
     if (screen == NULL) {
         ERROR("%s: the server has no screen", __PREFIX);
@@ -217,7 +263,6 @@ __CreateSurfaces(
     }
     vioarr_manager_register_surface(scene->Background);
     vioarr_manager_change_level(scene->Background, 0);
-    vioarr_surface_set_level(scene->Background, 0);
     vioarr_surface_set_buffer(scene->Background, scene->BackgroundBuffer);
     vioarr_surface_commit(scene->Background);
 
@@ -233,6 +278,24 @@ __CreateSurfaces(
     vioarr_surface_set_buffer(scene->Window, scene->WindowBuffer);
     vioarr_surface_commit(scene->Window);
     return 0;
+}
+
+/** Makes everything of the scene, as if the requests of a client had come in. */
+static int
+__CreateScene(
+    _In_ struct __Scene* scene,
+    _In_ int             width,
+    _In_ int             height)
+{
+    int status;
+
+    vioarr_state_lock();
+    status = __CreatePool(scene, width, height);
+    if (status == 0) {
+        status = __CreateSurfaces(scene, width, height);
+    }
+    vioarr_state_unlock();
+    return status;
 }
 
 /**
@@ -272,12 +335,13 @@ __ShowScene(
         return -1;
     }
 
-    if (__CreatePool(scene, width, height) != 0 || __CreateSurfaces(scene, width, height) != 0 ||
-        __ShowPlace(1, x, y) != 0) {
+    if (__CreateScene(scene, width, height) != 0 || __ShowPlace(1, x, y) != 0) {
         return -1;
     }
 
+    vioarr_state_lock();
     vioarr_surface_set_position(scene->Window, x + __MOVE_X, y + __MOVE_Y);
+    vioarr_state_unlock();
     return __ShowPlace(2, x + __MOVE_X, y + __MOVE_Y);
 }
 
@@ -292,16 +356,22 @@ __DestroyScene(
 {
     oserr_t status;
 
+    vioarr_state_lock();
     vioarr_surface_destroy(scene->Window);
     vioarr_surface_destroy(scene->Background);
+    vioarr_state_unlock();
     if (vioarr_engine_sync() != 0) {
         // Surfaces that the draw job already had are gone when the engine has ended.
         (void)vioarr_server_wait();
     }
 
+    vioarr_state_lock();
     vioarr_buffer_destroy(scene->WindowBuffer);
     vioarr_buffer_destroy(scene->BackgroundBuffer);
-    vioarr_memory_destroy_pool(scene->Pool);
+    vioarr_state_unlock();
+    if (scene->Pool != NULL) {
+        vioarr_memory_destroy_pool(scene->Pool);
+    }
     if (scene->Memory.ID != UUID_INVALID) {
         status = SHMRelease(&scene->Memory);
         if (status != OS_EOK) {

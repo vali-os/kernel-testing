@@ -27,6 +27,10 @@
 //                           address fails
 //   refuse-low              the fake kernel refuses active low lines, as
 //                           AArch64 does
+//   isa-default             the fake kernel returns edge, active high for the
+//                           line of a legacy descriptor, as x86 does
+//   change-flags=<bits>     the fake kernel inverts these bits in the flags it
+//                           returns for every line
 //   dma-direct=<path>       FirmwareDmaQuery answers direct, non-coherent DMA
 //                           with a 40-bit limit for this device, as the
 //                           kernel's MMU-500 check does for USB3 on the
@@ -286,12 +290,19 @@ DmIoCreateMemory(DeviceIo_t* io, uint64_t base, uint64_t length)
 
 #define TEST_CONTROLLER 0x51
 
-static int g_refuseLow;
+static int          g_refuseLow;
+static int         g_isaDefault;
+static unsigned int g_changedFlags;
 
-// Checks the identity of the GSIV kind and answers the controller. With
-// refuse-low, an active low line is refused as the AArch64 hook does.
+// Checks the identity of the GSIV kind and answers the controller and the flags of
+// the line. With refuse-low, an active low line is refused as the AArch64 hook does.
+// With isa-default, the line of a legacy descriptor becomes edge, active high, as the
+// x86 hook does. With change-flags, the given bits are inverted. The flags are returned
+// as they are otherwise.
+// A refused line gets both outputs written, which the kernel never does. The bus must
+// keep them out of the answer to the driver.
 oserr_t
-DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id)
+DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, uuid_t* id, unsigned int* acpiConform)
 {
     __Print("resolve version=%u kind=%u line=%u flags=%#x\n", identity->Version, identity->Kind, identity->Line,
             identity->AcpiConform);
@@ -299,9 +310,16 @@ DeviceInterruptLineSourceResolve(const InterruptLineSourceIdentity_t* identity, 
         return OS_EINVALPARAMS;
     }
     if (g_refuseLow && (identity->AcpiConform & INTERRUPT_ACPICONFORM_POLARITY)) {
+        *id = 0xdead;
+        *acpiConform = 0xdead;
         return OS_ENOTSUPPORTED;
     }
     *id = TEST_CONTROLLER;
+    *acpiConform = identity->AcpiConform;
+    if (g_isaDefault && (identity->AcpiConform & INTERRUPT_ACPICONFORM_ISA_IRQ)) {
+        *acpiConform &= ~(INTERRUPT_ACPICONFORM_TRIGGERMODE | INTERRUPT_ACPICONFORM_POLARITY);
+    }
+    *acpiConform ^= g_changedFlags;
     return OS_EOK;
 }
 
@@ -809,6 +827,8 @@ __Requests(const char* path)
  *****************************************************************************/
 
 void TestRunJobs(void);
+void TestPciEnable(const char* path);
+extern const char* g_pciEarlyPath;
 void TestSetWindow(const char* argument);
 extern int g_routePastEnd;
 extern uint32_t g_routeTimeoutPin;
@@ -1050,6 +1070,7 @@ __Lost(const char* path)
 int
 main(int argc, char** argv)
 {
+    const char*            pciFirstPath = NULL;
     struct DmStartupResult result;
     struct AcpiNodeList    list = { 0 };
     uint64_t               spcr = 0;
@@ -1084,6 +1105,14 @@ main(int argc, char** argv)
         } else if (!strncmp(argv[i], "enable=", 7) && requestCount < 16) {
             actions[requestCount] = 'e';
             requests[requestCount++] = argv[i] + 7;
+        } else if (!strncmp(argv[i], "pci-enable=", 11) && requestCount < 16) {
+            actions[requestCount] = 'p';
+            requests[requestCount++] = argv[i] + 11;
+        } else if (!strncmp(argv[i], "pci-early=", 10)) {
+            g_pciEarlyPath = argv[i] + 10;
+        } else if (!strncmp(argv[i], "pci-first=", 10)) {
+            // The enable comes before the bus has a device.
+            pciFirstPath = argv[i] + 10;
         } else if (!strncmp(argv[i], "connections=", 12) && requestCount < 16) {
             actions[requestCount] = 'c';
             requests[requestCount++] = argv[i] + 12;
@@ -1128,6 +1157,10 @@ main(int argc, char** argv)
             g_failIo = strtoull(argv[i] + 8, NULL, 0);
         } else if (!strcmp(argv[i], "refuse-low")) {
             g_refuseLow = 1;
+        } else if (!strcmp(argv[i], "isa-default")) {
+            g_isaDefault = 1;
+        } else if (!strncmp(argv[i], "change-flags=", 13)) {
+            g_changedFlags = (unsigned int)strtoul(argv[i] + 13, NULL, 0);
         } else if (!strncmp(argv[i], "dma-direct=", 11)) {
             g_dmaDirect = argv[i] + 11;
         } else {
@@ -1141,8 +1174,12 @@ main(int argc, char** argv)
     __Print("start tables %u %u\n", result.Outcome, result.Status);
     AcpiNamespaceStart(&result);
     __Print("start namespace %u %u\n", result.Outcome, result.Status);
+    if (pciFirstPath != NULL) {
+        TestPciEnable(pciFirstPath);
+    }
     AcpiBusEnumerate(&result);
     __Print("start bus %u %u\n", result.Outcome, result.Status);
+    TestRunJobs();
 
     // A second attempt reports the result of the first one and publishes
     // nothing again.
@@ -1152,6 +1189,8 @@ main(int argc, char** argv)
     for (int i = 0; i < requestCount; i++) {
         if (actions[i] == 'e') {
             __Enable(requests[i]);
+        } else if (actions[i] == 'p') {
+            TestPciEnable(requests[i]);
         } else if (actions[i] == 's') {
             enum DeviceStage stop = DeviceStop;
             unsigned int     takes = TestDependencyLockTakes();

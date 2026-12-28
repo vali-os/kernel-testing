@@ -2,7 +2,16 @@
 #define __need_minmax
 #define PRIuIN "zu"
 #define PRIxIN "zx"
-#include "../modules/virtio/common/queue.c"
+// The full barrier of the queue code is where the model of the device looks at
+// the available ring, so it is replaced before the queue code is compiled.
+#include <os/barrier.h>
+#undef dma_mb
+#define dma_mb() __TestFullBarrier()
+static void __TestFullBarrier(void);
+#ifndef VIRTIO_QUEUE_SOURCE
+#define VIRTIO_QUEUE_SOURCE "../modules/virtio/common/queue.c"
+#endif
+#include VIRTIO_QUEUE_SOURCE
 #ifndef VIRTIO_BLK_REQUEST_SOURCE
 #define VIRTIO_BLK_REQUEST_SOURCE "../modules/virtio/blk/request.c"
 #endif
@@ -63,6 +72,22 @@ static uint64_t g_descriptorAddress;
 static uint64_t g_usedAddress;
 static uint64_t g_availableAddress;
 static unsigned g_lockDepth;
+// Writes to the notification register of the device.
+static unsigned g_notifications;
+// Chains in the available ring that the device is sure to see. The driver's
+// writes can still be in the store buffer of its CPU until a full barrier.
+static uint16_t g_visibleIndex;
+// What the device does when it looks at the ring for the last time before it
+// sleeps, at the moment of the driver's next full barrier.
+enum TestDeviceStep {
+    TEST_DEVICE_KEEPS,
+    // Asks for notifications again, by clearing the "no notification" flag.
+    TEST_DEVICE_CLEARS_FLAG,
+    // Asks for a notification for the next chain, by its event index.
+    TEST_DEVICE_SETS_EVENT
+};
+static enum TestDeviceStep g_deviceStep;
+static uint16_t g_deviceEvent;
 static VirtioBlkDevice_t* g_destroyOnLock;
 static unsigned g_eventReads;
 static int g_eventRaised = 1;
@@ -185,6 +210,9 @@ VirtioPciRegionWrite(
 {
     (void)width;
     if (region->Length == 32) {
+        // The device looks at the ring now. It must find every chain.
+        g_notifications++;
+        CHECK(((VirtioSplitAvailableRing_t*)__TestDmaPointer(g_availableAddress))->RingIndex == g_visibleIndex);
         return g_notifyFailure ? OS_EUNKNOWN : OS_EOK;
     }
     if (offset == offsetof(VirtioPciCommonConfiguration_t, QueueEnable)) {
@@ -200,6 +228,21 @@ VirtioPciRegionWrite(
         g_usedAddress = value;
     }
     return OS_EOK;
+}
+static void
+__TestFullBarrier(void)
+{
+    VirtioSplitAvailableRing_t* available = __TestDmaPointer(g_availableAddress);
+    VirtioSplitUsedRing_t*      used = __TestDmaPointer(g_usedAddress);
+
+    g_visibleIndex = available->RingIndex;
+    if (g_deviceStep == TEST_DEVICE_CLEARS_FLAG) {
+        used->Flags &= ~VIRTIO_SPLIT_USED_F_NO_NOTIFY;
+    } else if (g_deviceStep == TEST_DEVICE_SETS_EVENT) {
+        // The event index lies behind the eight entries of the used ring.
+        memcpy(&used->Ring[8], &g_deviceEvent, sizeof(g_deviceEvent));
+    }
+    g_deviceStep = TEST_DEVICE_KEEPS;
 }
 oserr_t
 VirtioPciReset(
@@ -368,6 +411,7 @@ __TestBlockHandoff(
     unsigned ends = g_dmaEnds;
     unsigned replies = g_replies;
     unsigned maps = g_dmaMaps;
+    unsigned notifications = g_notifications;
     unsigned i;
 
     __Setup(&device);
@@ -376,6 +420,8 @@ __TestBlockHandoff(
     CHECK(VirtioBlkDeviceTransfer(
               &device, &message, STORAGE_OPERATION_READ, 0, memory.ID, 17, 8) == OS_EOK);
     for (i = 0; i < 4; i++) {
+        // Each of the four chains has a notification of its own.
+        CHECK(g_notifications == notifications + i + 1);
         __Complete(&device, VIRTIO_BLK_S_OK);
         CHECK(VirtioBlkDeviceHandleInterrupt(&device) == OS_EOK);
         if (i < 3) {
@@ -398,6 +444,7 @@ __TestBlockHandoff(
     }
     CHECK(g_replies == replies + 2 && g_result == OS_EOK && g_completed == 8);
     CHECK(g_dmaBegins == begins + 2 && g_dmaEnds == ends + 2 && g_dmaMaps == maps + 2);
+    CHECK(g_notifications == notifications + 8);
 
     // A later device error copies back only earlier successful read chunks.
     memset(SHMBuffer(&memory), 0, 8192);
@@ -528,6 +575,171 @@ __TestQueueRollback(
     g_dmaFailFree = 0;
     CHECK(VirtioSplitQueueDestroy(queue) == OS_EOK);
     CHECK(!device.Transport.ActiveQueues && !g_dmaLiveBuffers);
+    __Teardown(&device);
+}
+
+// Publish one chain whose buffer is never looked at.
+static oserr_t
+__Publish(
+    _In_ VirtioSplitQueue_t* queue)
+{
+    return VirtioSplitQueuePublish(queue, &(VirtioQueueBuffer_t){.Address = 0x1000, .Length = 1}, 1, NULL, NULL);
+}
+
+// Take every chain out of the queue after a reset, and create the queue again.
+// firstIndex is the number of chains that the new queue has seen already.
+static VirtioSplitQueue_t*
+__RenewQueue(
+    _InOut_ VirtioBlkDevice_t* device,
+    _In_    uint16_t           firstIndex)
+{
+    VirtioQueueCompletion_t completion;
+    VirtioSplitQueue_t*     queue;
+
+    CHECK(VirtioPciReset(&device->Transport) == OS_EOK);
+    while (VirtioSplitQueueAbort(device->RequestQueue, &completion) == OS_EOK) { }
+    CHECK(VirtioSplitQueueDestroy(device->RequestQueue) == OS_EOK);
+    device->RequestQueue = NULL;
+    CHECK(VirtioSplitQueueCreate(&device->Transport, 0, 8, &device->RequestQueue) == OS_EOK);
+    queue = device->RequestQueue;
+    queue->AvailableIndex = queue->NotifiedIndex = queue->UsedIndex = firstIndex;
+    queue->Available->RingIndex = queue->Used->RingIndex = firstIndex;
+    g_visibleIndex = firstIndex;
+    return queue;
+}
+
+// Publishing leaves the device alone, and one notification covers all chains
+// that were published since the last one.
+static void
+__TestPublishAndNotify(
+    void)
+{
+    VirtioBlkDevice_t   device;
+    VirtioSplitQueue_t* queue;
+    VirtioQueueBuffer_t buffer = {.Address = 0x1000, .Length = 1};
+    VirtioQueueBuffer_t invalid = {.Address = 0x1000};
+    uint16_t            head = 0xffff;
+    unsigned            notifications = g_notifications;
+    unsigned            i;
+
+    __Setup(&device);
+    queue = __RenewQueue(&device, 0);
+    CHECK(VirtioSplitQueueNotify(NULL) == OS_EINVALPARAMS);
+    CHECK(VirtioSplitQueuePublish(NULL, &buffer, 1, NULL, NULL) == OS_EINVALPARAMS);
+    CHECK(VirtioSplitQueuePublish(queue, &invalid, 1, NULL, NULL) == OS_EINVALPARAMS);
+    CHECK(VirtioSplitQueuePublish(queue, &buffer, 9, NULL, NULL) == OS_EINVALPARAMS);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications);
+
+    CHECK(VirtioSplitQueuePublish(queue, &buffer, 1, &device, &head) == OS_EOK);
+    CHECK(queue->Contexts[head] == &device && queue->Available->Ring[0] == head);
+    CHECK(queue->Descriptors[head].Address == 0x1000);
+    for (i = 0; i < 2; i++) {
+        CHECK(__Publish(queue) == OS_EOK);
+    }
+    CHECK(queue->Available->RingIndex == 3 && queue->InFlight == 3 && g_notifications == notifications);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 1);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 1);
+
+    // A submit covers a chain that was published before it.
+    CHECK(__Publish(queue) == OS_EOK);
+    CHECK(VirtioSplitQueueSubmit(queue, &buffer, 1, NULL, NULL) == OS_EOK);
+    CHECK(g_notifications == notifications + 2);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 2);
+
+    // A full queue changes nothing.
+    for (i = 0; i < 3; i++) {
+        CHECK(__Publish(queue) == OS_EOK);
+    }
+    CHECK(__Publish(queue) == OS_EBUSY && queue->Available->RingIndex == 8);
+
+    // A device that works through the ring wants no notification.
+    queue->Used->Flags = VIRTIO_SPLIT_USED_F_NO_NOTIFY;
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 2);
+
+    // It may fall asleep just before it could see the new chain. The flag that
+    // was read before the barrier is stale then.
+    queue = __RenewQueue(&device, 0);
+    queue->Used->Flags = VIRTIO_SPLIT_USED_F_NO_NOTIFY;
+    CHECK(__Publish(queue) == OS_EOK);
+    g_deviceStep = TEST_DEVICE_CLEARS_FLAG;
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 3);
+    (void)__RenewQueue(&device, 0);
+    __Teardown(&device);
+}
+
+// With EVENT_IDX the device names the chain that it wants to be notified about.
+// It can be any chain of a batch, and the indices wrap at 16 bits.
+static void
+__TestNotifyEventIndex(
+    void)
+{
+    const uint16_t      starts[] = {0, 65534};
+    VirtioBlkDevice_t   device;
+    VirtioSplitQueue_t* queue;
+    unsigned            notifications = g_notifications;
+    unsigned            i;
+    uint16_t            event;
+
+    __Setup(&device);
+    device.Transport.DriverFeatures |= VIRTIO_F_RING_EVENT_IDX;
+    for (i = 0; i < 2; i++) {
+        // Chains 0 to 2 are new. Chain 3 is not there yet, and the last one
+        // before the batch has been dealt with.
+        for (event = 0; event < 5; event++) {
+            queue = __RenewQueue(&device, starts[i]);
+            *queue->AvailableEvent = (uint16_t)(starts[i] + event - 1);
+            CHECK(__Publish(queue) == OS_EOK && __Publish(queue) == OS_EOK && __Publish(queue) == OS_EOK);
+            CHECK(g_notifications == notifications);
+            CHECK(VirtioSplitQueueNotify(queue) == OS_EOK);
+            notifications += event >= 1 && event <= 3;
+            CHECK(g_notifications == notifications);
+        }
+    }
+
+    // The device moves its event to the new chain just before it could see it.
+    queue = __RenewQueue(&device, 0);
+    *queue->AvailableEvent = 5;
+    CHECK(__Publish(queue) == OS_EOK);
+    g_deviceEvent = 0;
+    g_deviceStep = TEST_DEVICE_SETS_EVENT;
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 1);
+    (void)__RenewQueue(&device, 0);
+    __Teardown(&device);
+}
+
+// After a failed notification the chains stay in the queue, which takes no new
+// ones until it is reset. The failure is reported once.
+static void
+__TestNotifyFailure(
+    void)
+{
+    VirtioBlkDevice_t   device;
+    VirtioSplitQueue_t* queue;
+    VirtioQueueBuffer_t buffer = {.Address = 0x1000, .Length = 1};
+    unsigned            notifications = g_notifications;
+
+    __Setup(&device);
+    queue = __RenewQueue(&device, 0);
+    CHECK(__Publish(queue) == OS_EOK && __Publish(queue) == OS_EOK);
+    g_notifyFailure = true;
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EUNKNOWN && g_notifications == notifications + 1);
+    CHECK(queue->InFlight == 2 && queue->Available->RingIndex == 2);
+    CHECK(__Publish(queue) == OS_EDEVFAULT);
+    CHECK(VirtioSplitQueueSubmit(queue, &buffer, 1, NULL, NULL) == OS_EDEVFAULT);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EOK && g_notifications == notifications + 1);
+
+    // The chain of a submit is in the queue too.
+    queue = __RenewQueue(&device, 0);
+    CHECK(VirtioSplitQueueSubmit(queue, &buffer, 1, NULL, NULL) == OS_EINPROGRESS && queue->InFlight == 1);
+    CHECK(g_notifications == notifications + 2);
+    g_notifyFailure = false;
+
+    // The device forgets the queue in a reset, so it is not notified after one.
+    queue = __RenewQueue(&device, 0);
+    CHECK(__Publish(queue) == OS_EOK);
+    CHECK(VirtioPciReset(&device.Transport) == OS_EOK);
+    CHECK(VirtioSplitQueueNotify(queue) == OS_EDEVFAULT && g_notifications == notifications + 2);
+    (void)__RenewQueue(&device, 0);
     __Teardown(&device);
 }
 
@@ -966,12 +1178,17 @@ main(
     __TestCompletionRetry();
     __TestCleanupFailures();
     __TestQueueRollback();
+    __TestPublishAndNotify();
+    __TestNotifyEventIndex();
+    __TestNotifyFailure();
     __TestSetupRollback();
     __TestFlush();
     __TestFlushInvocation();
     __TestFlushNegotiation();
     __TestUnregisterReasons();
     __TestFlushAfterCleanupRetry();
+    puts("Virtio queue: publish without a notification, one for a batch, event index, device that falls "
+         "asleep, failed notification and reset passed");
     puts("Virtio flush: write-through answer, flush chain, device error, full queue, reset, cleanup "
          "retry, failed notification, teardown, feature negotiation and cleanup before a flush passed");
     puts("Virtio DMA: IPC dispatch during setup, translated rings, ordinary SHM, one handoff "

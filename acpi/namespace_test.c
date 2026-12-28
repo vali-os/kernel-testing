@@ -103,6 +103,7 @@
 #include <firmware/acpi/acpica.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/tables.h>
+#include <bus/pci/acpi-query.h>
 #include <bus/pci/config.h>
 #include <bus/pci/dma.h>
 #include <bus/pci/host-private.h>
@@ -837,6 +838,40 @@ __PrintMotherboard(void)
     }
 }
 
+// Evaluates an object of a node as a driver does. Prints its status, and the integer it
+// returned or 0.
+static void
+__EvaluateForDriver(const struct AcpiPciNode* node, const char* name)
+{
+    DeviceAcpiCall_t  call;
+    DeviceAcpiValue_t value;
+    uint64_t          integer = 0;
+    oserr_t           status;
+
+    assert(DeviceAcpiCallInitialize(&call, name) == OS_EOK);
+    status = PciAcpiEvaluate(node->Handle, node->Path, &call.Request);
+    if (status == OS_EOK && call.Request.Count != 0) {
+        assert(DeviceAcpiValueParse(call.Request.Data, call.Request.Length, 1, &value) == OS_EOK);
+        assert(DeviceAcpiValueInteger(&value, &integer) == OS_EOK);
+    }
+    __Print("driver %s %u %llu\n", name, status, (unsigned long long)integer);
+}
+
+// The function 0 of a slot on the first root: runs _PS0 of its node as the power step of the
+// PCI bus does, then asks for it as a driver, and reads how often it ran.
+static void
+__Power(uint8_t slot)
+{
+    struct AcpiPciQuery query = { .Type = AcpiPciQueryNode, .RootId = 1, .Address = { slot, 0 } };
+    union AcpiPciResult result;
+
+    memset(&result, 0, sizeof(result));
+    assert(PciAcpiQuery(&query, &result) == OS_EOK);
+    __Print("power %s %u\n", result.Node.Path, PciAcpiPowerOn(result.Node.Handle, result.Node.Path));
+    __EvaluateForDriver(&result.Node, "_PS0");
+    __EvaluateForDriver(&result.Node, "GCNT");
+}
+
 static void
 __PrintRoots(void)
 {
@@ -1090,6 +1125,8 @@ main(int argc, char** argv)
             __Read(argv[i] + 5);
         } else if (!strcmp(argv[i], "motherboard")) {
             __PrintMotherboard();
+        } else if (!strncmp(argv[i], "power=", 6)) {
+            __Power((uint8_t)strtoul(argv[i] + 6, NULL, 0));
         } else if (!strcmp(argv[i], "poweroff")) {
             __PowerOff();
         } else if (!strncmp(argv[i], "gpe-enable=", 11)) {

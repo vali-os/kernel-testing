@@ -102,8 +102,8 @@ static void TestClientAndEventSet(void)
 
 // A link change that the driver sends before its OPEN reply arrives while the entry
 // does not know the session yet, so the event
-// is dropped, which is normal and gives no warning. The session learns the link by
-// asking for it. An event of another session is a warning once the port has one.
+// is dropped, which is normal and gives no warning. The session learns the link from
+// its first poll. An event of another session is a warning once the port has one.
 static void TestLinkChangeBeforeOpenIsApplied(void)
 {
     struct Fake*          f = calloc(1, sizeof(*f));
@@ -160,6 +160,38 @@ static void TestLinkChangeBeforeOpenIsApplied(void)
     free(f);
 }
 
+// The end of a drain hands its link and its fault to the session. The driver sent no
+// other event about them.
+static void TestDrainEndRepairsLostEvents(void)
+{
+    struct Fake*         f = calloc(1, sizeof(*f));
+    struct AdapterEntry  entry = { .State = ADAPTER_ENTRY_ATTACHED, .Device = 1, .Driver = 2 };
+    gracht_client_t*     client = (gracht_client_t*)f;
+    NetAdapterRequest_t  request;
+    NetAdapterEvent_t    end;
+
+    assert(f != NULL);
+    RunForDeadlines(f);
+    entry.Adapter = f->Adapter;
+    entry.Client = client;
+    entry.Session = Session;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (i == 0) f->NewLink = (struct ctt_netadapter_link){ .sequence = 2, .status = CTT_NETADAPTER_LINK_STATUS_DOWN };
+        else f->Fault = OS_EDEVFAULT;
+        request = CheckDue(f, f->Adapter->Drain.NextIdlePoll, OP(DRAIN));
+        Handle(f, &request);
+        end = Pop(f, 0);
+        entry.Now = f->Now;
+        g_netadapterEvents.drain_end(client, &entry, &Session, end.Id, end.Status, end.After, end.Through, end.Count,
+                                     end.Highest, &end.Link, end.Fault, &end.Progress);
+        assert(f->Adapter->Link.sequence == 2 && f->Adapter->Link.status == CTT_NETADAPTER_LINK_STATUS_DOWN);
+        if (i == 0) (void)Rest(f);
+    }
+    assert(f->Adapter->Intent.CloseRequested && f->Adapter->LastError == OS_EDEVFAULT);
+    Cleanup(f);
+    free(f);
+}
+
 int main(void)
 {
     struct AdapterEntry         entry = { .State = ADAPTER_ENTRY_ATTACHED, .Device = 1, .Driver = 2 };
@@ -184,7 +216,8 @@ int main(void)
     entry.Adapter->State = NET_ADAPTER_CLOSED;
     assert(NetAdapterDestroy(&entry.Adapter) == OS_EOK);
     TestLinkChangeBeforeOpenIsApplied();
+    TestDrainEndRepairsLostEvents();
     TestClientAndEventSet();
-    puts("adapter registry client: PASS (driver fault, link change before OPEN, event set)");
+    puts("adapter registry client: PASS (driver fault, link change before OPEN, drain end, event set)");
     return 0;
 }

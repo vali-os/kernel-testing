@@ -14,7 +14,7 @@
 static atomic_uint g_tx, g_rx;
 static atomic_ullong g_txSeen;
 static atomic_bool g_failed;
-// RX packets that ReceivePacket accepted, passed from the registry worker to
+// RX packets that ReceivePacket accepted, passed from the stack worker to
 // the test thread, which releases them. The hook only writes the entry at
 // g_heldWrite and the test thread only releases the entry at g_heldRead.
 static struct { NetAdapterRxPacket_t Packet; uint64_t Instance; } g_held[NETADAPTER_TEST_FRAMES];
@@ -26,7 +26,8 @@ static atomic_uint g_heldWrite, g_heldRead;
 static void Pause(void) { thrd_sleep(&(struct timespec){ .tv_nsec = 10000000 }, NULL); }
 
 /** Distinct Ethernet payloads expose stale-slot reads, truncation and duplicate
- * delivery. IDs run across both runs so a delayed prior-run callback also fails.
+ * delivery. IDs run on from one phase to the next, so a delayed callback of an
+ * earlier phase also fails.
  */
 static void Frame(unsigned id, unsigned char* bytes)
 {
@@ -77,24 +78,60 @@ static void Transmitted(void* context, uuid_t device, uint32_t port, uint64_t in
                         oserr_t status)
 {
     if (device != NETADAPTER_FAKE_DEVICE || port) return;
-    if (status != OS_EOK || cookie >= 2 * NETADAPTER_TEST_FRAMES) atomic_store(&g_failed, true);
+    if (status != OS_EOK || cookie >= 3 * NETADAPTER_TEST_FRAMES) atomic_store(&g_failed, true);
     else {
         unsigned long long mask = 1ull << cookie;
         if (atomic_fetch_or(&g_txSeen, mask) & mask) atomic_store(&g_failed, true);
     }
     atomic_fetch_add(&g_tx, 1);
 }
-static int WaitState(enum NetAdapterState state, uint64_t run)
+// Wait until a session newer than the given instance runs.
+static int WaitRunning(uint64_t instance)
+{
+    NetAdapterSnapshot_t snapshot = { 0 };
+    for (unsigned i = 0; i < 3000; ++i) {
+        CHECK(!atomic_load(&g_failed));
+        oserr_t status = NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
+        // A closed port is missing until the end of the pass that announced it again.
+        CHECK(status == OS_EOK || status == OS_ENOENT);
+        CHECK(status != OS_EOK || snapshot.State != NET_ADAPTER_QUARANTINED);
+        if (status == OS_EOK && snapshot.InstanceId > instance && snapshot.State == NET_ADAPTER_RUNNING) return 0;
+        Pause();
+    }
+    ERROR("NETADAPTER IPC timeout state=%u instance=%llu error=%u", snapshot.State,
+          (unsigned long long)snapshot.InstanceId, snapshot.LastError);
+    CHECK(false);
+}
+// Close the port and wait until its session is gone.
+static int ClosePort(void)
+{
+    NetAdapterSnapshot_t snapshot;
+    CHECK(NetTestRegistryClose(NETADAPTER_FAKE_DEVICE, 0) == OS_EOK);
+    for (unsigned i = 0; i < 3000; ++i) {
+        // The registry destroys the closed session, and the port is then reported as
+        // missing. A quarantined session stays.
+        oserr_t status = NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
+        if (status == OS_ENOENT) return 0;
+        CHECK(status == OS_EOK && snapshot.State != NET_ADAPTER_QUARANTINED);
+        Pause();
+    }
+    ERROR("NETADAPTER IPC FAIL safe close not confirmed");
+    CHECK(false);
+}
+// Wait until netd knows the link with the given sequence. The fake loses the event about
+// link 2, so netd can only learn it from a poll.
+static int WaitLink(uint64_t sequence, enum ctt_netadapter_link_status status)
 {
     NetAdapterSnapshot_t snapshot;
     for (unsigned i = 0; i < 3000; ++i) {
         CHECK(!atomic_load(&g_failed));
         CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
-        CHECK(snapshot.State != NET_ADAPTER_FAILED && snapshot.State != NET_ADAPTER_QUARANTINED);
-        if (snapshot.State == state && snapshot.Run == run) return 0;
+        CHECK(snapshot.State == NET_ADAPTER_RUNNING && snapshot.Link.sequence <= sequence);
+        if (snapshot.Link.sequence == sequence) { CHECK(snapshot.Link.status == status); return 0; }
         Pause();
     }
-    ERROR("NETADAPTER IPC timeout state=%u wanted=%u error=%u", snapshot.State, state, snapshot.LastError);
+    ERROR("NETADAPTER IPC timeout link sequence=%llu wanted=%llu",
+          (unsigned long long)snapshot.Link.sequence, (unsigned long long)sequence);
     CHECK(false);
 }
 // Every send names the adapter instance it is meant for.
@@ -142,25 +179,39 @@ static int Exercise(void)
     NetworkAdapterRegistryHooks_t hooks = { .ReceivePacket = ReceivePacket, .Transmitted = Transmitted };
     CHECK(NetTestRegistrySetHooks(&hooks) == OS_EOK);
     CHECK(NetTestRegistryTestAttach(NETADAPTER_FAKE_DEVICE, driver) == OS_EOK);
-    for (unsigned run = 1; run <= 2; ++run) {
-        if (WaitState(NET_ADAPTER_RUNNING, run) || Traffic((run - 1) * NETADAPTER_TEST_FRAMES)) return -1;
-        CHECK(NetTestRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, false) == OS_EOK);
-        if (WaitState(NET_ADAPTER_STOPPED, run)) return -1;
-        NetAdapterSnapshot_t snapshot;
-        CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
-        CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.Buffers.RxOutstanding && !snapshot.PendingBatches);
-        // Counters are asynchronously refreshed. Wait for them before asserting
-        // that replay did not execute any frame twice in the remote process.
-        for (unsigned i = 0; i < 3000 && snapshot.Counters.tx_packets < run * NETADAPTER_TEST_FRAMES; ++i) {
-            Pause(); CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
-        }
-        CHECK(snapshot.Counters.tx_packets == run * NETADAPTER_TEST_FRAMES && snapshot.Counters.rx_packets == snapshot.Counters.tx_packets);
-        CHECK(snapshot.Counters.tx_bytes == run * NETADAPTER_TEST_FRAMES * NETADAPTER_TEST_FRAME_BYTES &&
-            snapshot.Counters.rx_bytes == snapshot.Counters.tx_bytes && !snapshot.Counters.rx_no_buffer);
-        NOTICE("NETADAPTER IPC PASS run %u: payloads, exactly-once execution, stop and retirement", run);
-        if (run == 1) CHECK(NetTestRegistrySetRunning(NETADAPTER_FAKE_DEVICE, 0, true) == OS_EOK);
+
+    // Session 1 loses nothing. Every counted frame came once.
+    if (WaitRunning(0) || Traffic(0)) return -1;
+    NetAdapterSnapshot_t snapshot;
+    CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
+    // Counters are asynchronously refreshed, and the last batches are retired after their
+    // frames. Wait for both before asserting that replay did not execute any frame twice in
+    // the remote process.
+    for (unsigned i = 0; i < 3000 && (snapshot.Counters.tx_packets < NETADAPTER_TEST_FRAMES ||
+            snapshot.PendingBatches || snapshot.Buffers.UnackedCompletions); ++i) {
+        Pause(); CHECK(NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot) == OS_EOK);
     }
-    return 0;
+    CHECK(snapshot.Counters.tx_packets == NETADAPTER_TEST_FRAMES && snapshot.Counters.rx_packets == snapshot.Counters.tx_packets);
+    CHECK(snapshot.Counters.tx_bytes == NETADAPTER_TEST_FRAMES * NETADAPTER_TEST_FRAME_BYTES &&
+        snapshot.Counters.rx_bytes == snapshot.Counters.tx_bytes && !snapshot.Counters.rx_no_buffer);
+    CHECK(!snapshot.Buffers.TxOutstanding && !snapshot.PendingBatches);
+    uint64_t instance = Instance();
+    if (ClosePort()) return -1;
+    NOTICE("NETADAPTER IPC PASS session 1: payloads, exactly-once execution, retirement and close");
+
+    // Session 2 loses admissions, completions and drain answers. The port was closed, so it
+    // is announced again.
+    CHECK(NetTestRegistryTestAttach(NETADAPTER_FAKE_DEVICE, driver) == OS_EOK);
+    if (WaitRunning(instance) || Traffic(NETADAPTER_TEST_FRAMES)) return -1;
+    NOTICE("NETADAPTER IPC PASS session 2: every loss was recovered");
+
+    // The fake loses the event about the link that goes down, and the one about its fault.
+    instance = Instance();
+    if (WaitLink(2, CTT_NETADAPTER_LINK_STATUS_DOWN)) return -1;
+    NOTICE("NETADAPTER IPC PASS lost link event: found by a poll");
+    if (WaitLink(3, CTT_NETADAPTER_LINK_STATUS_UP) || WaitRunning(instance)) return -1;
+    NOTICE("NETADAPTER IPC PASS lost fault event: found by a poll, and the session was replaced");
+    return Traffic(2 * NETADAPTER_TEST_FRAMES);
 }
 
 static int Run(void* unused)
@@ -169,27 +220,13 @@ static int Run(void* unused)
     int result = Exercise();
     // Every exit after attachment requests a safe close. Failure does not grant
     // permission to free an uncertain session; the core may quarantine it.
-    if (NetTestRegistryClose(NETADAPTER_FAKE_DEVICE, 0) == OS_EOK) {
-        NetAdapterSnapshot_t snapshot;
-        bool closed = false;
-        for (unsigned i = 0; i < 3000; ++i) {
-            oserr_t status = NetTestRegistrySnapshot(NETADAPTER_FAKE_DEVICE, 0, &snapshot);
-            // The registry may already have destroyed the closed session, and the
-            // port is then reported as missing. A quarantined session stays.
-            if (status == OS_ENOENT) { closed = true; break; }
-            if (status != OS_EOK) { ERROR("NETADAPTER IPC FAIL snapshot after close: %u", status); break; }
-            if (snapshot.State == NET_ADAPTER_CLOSED) { closed = true; break; }
-            if (snapshot.State == NET_ADAPTER_QUARANTINED) break;
-            Pause();
-        }
-        if (!closed) { ERROR("NETADAPTER IPC FAIL safe close not confirmed"); result = -1; }
-    } else result = -1;
+    if (ClosePort()) return -1;
     if (result) return -1;
     // Keep observation hooks installed so delayed duplicates are not hidden.
     for (unsigned i = 0; i < 100; ++i) Pause();
     if (ReleaseHeld()) return -1;
-    CHECK(!atomic_load(&g_failed) && atomic_load(&g_tx) == 2 * NETADAPTER_TEST_FRAMES && atomic_load(&g_rx) == atomic_load(&g_tx));
-    NOTICE("NETADAPTER IPC PASS all: real IPC/SHM, replay, drain loss, restart and safe close");
+    CHECK(!atomic_load(&g_failed) && atomic_load(&g_tx) == 3 * NETADAPTER_TEST_FRAMES && atomic_load(&g_rx) == atomic_load(&g_tx));
+    NOTICE("NETADAPTER IPC PASS all: real IPC/SHM, replay, drain loss, lost link and fault, reopen and safe close");
     return 0;
 }
 

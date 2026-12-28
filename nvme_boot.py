@@ -293,7 +293,7 @@ def check_vtd(text, trace_path, qemu_log):
         problems.append(f'the NVMe controller is in {len(own_domains)} domains, not one')
     if not translations['translations_by_function'].get(f'{controller or 0:#x}'):
         problems.append('no translation for the NVMe controller')
-    if 'coherent translated DMA limit=' not in text:
+    if 'translated' not in virtio_boot.ROOT_DMA_LINE.findall(text):
         problems.append('deviced did not describe the root as translated')
 
     vectors = re.search(r'NVMe \d+: \d+ (\S+) vector\(s\), I/O queue on vector \d+', text)

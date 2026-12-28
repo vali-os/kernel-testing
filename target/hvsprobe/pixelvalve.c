@@ -41,7 +41,7 @@ HvsProbePixelValveRead(
         { HVSPROBE_PV_HORZB,    &registers->HorzB },
         { HVSPROBE_PV_VERTA,    &registers->VertA },
         { HVSPROBE_PV_VERTB,    &registers->VertB },
-        { HVSPROBE_PV_INTEN,    &registers->InterruptEnable },
+        { HVSPROBE_PV_INTEN,    &registers->ArchIrqStateEnable },
         { HVSPROBE_PV_STAT,     &registers->Status },
         { HVSPROBE_PV_HACT_ACT, &registers->ActivePixels }
     };
@@ -79,7 +79,7 @@ HvsProbePixelValveDescribe(
         registers->VControl, (registers->VControl & HVSPROBE_PV_VCONTROL_VIDEN) != 0 ? 1U : 0U,
         (registers->VControl & HVSPROBE_PV_VCONTROL_CONTINUOUS) != 0 ? 1U : 0U,
         (registers->VControl & HVSPROBE_PV_VCONTROL_INTERLACE) != 0 ? 1U : 0U,
-        registers->InterruptEnable, registers->Status);
+        registers->ArchIrqStateEnable, registers->Status);
 
     HvsProbeWrite(log, "pixel valve at 0x%llx: horizontal active %u front %u sync %u back %u, "
         "vertical active %u front %u sync %u back %u, hact_act %u",

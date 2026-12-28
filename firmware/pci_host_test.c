@@ -90,6 +90,8 @@ static void* __PciCalloc(size_t count, size_t size);
 #define PCI_DEVICE_SOURCE "../../services/deviced/bus/pci/device.c"
 #endif
 #include PCI_DEVICE_SOURCE
+#include "pci_acpi_node_fake.inc"
+#include "pci_power_fake.inc"
 static void* __PciDescriptionCalloc(size_t count, size_t size);
 #define calloc __PciDescriptionCalloc
 // pci-publish-test.sh swaps in mutated copies of publish.c, and of device.c
@@ -3264,6 +3266,8 @@ main(
         __PublicationRetry();
         __PublicationHardwareRetry();
         __PublicationIoRetry();
+        __PublicationAcpiNodes();
+        __PublicationPowerStep();
         __StartupOutcomes();
         __PreparationLockOrder();
         __PublicationUnplacedBars();
@@ -3325,6 +3329,8 @@ main(
     __PublicationRetry();
     __PublicationHardwareRetry();
     __PublicationIoRetry();
+    __PublicationAcpiNodes();
+    __PublicationPowerStep();
     __StartupOutcomes();
     __PreparationLockOrder();
     __MalformedBridgeRoutes();

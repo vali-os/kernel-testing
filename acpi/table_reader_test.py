@@ -5,7 +5,7 @@ runner builds (docs/acpi-device-bus-design.md, D2 and stage A1).
 table_reader_test.c runs kernel/firmware/acpi/tables.c and
 kernel/firmware/acpi/sleep.c against fake physical memory and a fake memory
 classifier. The x86 build links the real BIOS area search of
-kernel/arch/x86/components/acpi.c. The i386 build runs as a 32-bit program,
+kernel/arch/x86/firmware/acpi/acpi.c. The i386 build runs as a 32-bit program,
 where the physical address type is 32 bits wide.
 
 The cases follow what ACPICA's table manager accepts, so a machine that boots
@@ -35,9 +35,12 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'testing'))
+import x86_modules
+
 READER = 'kernel/firmware/acpi/tables.c'
 SLEEP = 'kernel/firmware/acpi/sleep.c'
-X86_SEARCH = 'kernel/arch/x86/components/acpi.c'
+X86_SEARCH = x86_modules.source('firmware-acpi', 'acpi.c')
 TEST = 'testing/acpi/table_reader_test.c'
 
 FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions', '-fasm-blocks',
@@ -49,6 +52,7 @@ FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-g']
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'librt/libacpi/source/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
+FLAGS += x86_modules.include_flags('interrupt-lock', 'apic', 'interrupts')
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 

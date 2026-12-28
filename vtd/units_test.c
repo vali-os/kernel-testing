@@ -33,7 +33,7 @@
  */
 
 #include "model.h"
-#include <arch/x86/memory-map.h>
+#include <x86/memory-map.h>
 #include <firmware/acpi/tables.h>
 #include <log.h>
 #include <stdarg.h>
@@ -45,8 +45,8 @@
 // The file under test and the hooks are included, so the cases can clear their
 // state between two boots.
 #include "../../kernel/arch/x86/iommu/units.c"
-#include "../../kernel/arch/x86/components/iommu.c"
-#include "../../kernel/arch/x86/components/acpi-pci.c"
+#include "../../kernel/arch/x86/iommu/iommu.c"
+#include "../../kernel/arch/x86/firmware/acpi/acpi-pci.c"
 #include "../../kernel/memory/dma/iommu/boot-units.c"
 
 // Register offsets and bits, written out independently of registers.h.
@@ -69,6 +69,7 @@
 #define TEST_RESERVED  1
 #define TEST_ENDPOINT  1
 #define TEST_BRIDGE    2
+#define TEST_IO_APIC   3
 #define TEST_NAMESPACE 5
 #define TEST_ALL       0x01U // The unit serves every device no other unit names.
 
@@ -77,6 +78,10 @@
 #define TEST_MAX_WINDOWS  4U
 
 #define TEST_MAX_LINES 64U
+
+// Characters of a log line that fit on one row of the 1280x1024 screen, which
+// has 181 columns. The time, the level and the core take the first 21.
+#define TEST_ROW_LENGTH 160U
 
 // The DMAR table of QEMU 11.1.4 q35 with -device intel-iommu, three PCIe root
 // ports and a device behind one of them (docs/iommu-patch-5c.md, "QEMU facts").
@@ -260,6 +265,36 @@ TestCountLines(
     return count;
 }
 
+// Number of report lines, whatever they say.
+static uint32_t
+TestCountReport(void)
+{
+    return TestCountLines(OSSYSLOGLEVEL_WARNING, "__ReportUnit: ", "") +
+           TestCountLines(OSSYSLOGLEVEL_WARNING, "__ReportReservedRange: ", "");
+}
+
+// Number of warnings about decisions, which are all that belong to no report.
+static uint32_t
+TestCountDecisions(void)
+{
+    return TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") - TestCountReport();
+}
+
+// Number of warnings with exactly this text.
+static uint32_t
+TestCountExact(
+    const char* text)
+{
+    uint32_t count = 0;
+
+    for (uint32_t i = 0; i < g_lineCount; i++) {
+        if (g_lines[i].Level == OSSYSLOGLEVEL_WARNING && strcmp(g_lines[i].Text, text) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static void
 TestPut(
     uint32_t offset,
@@ -322,6 +357,25 @@ TestTableReserved(
     TestTableReservedRange(segment, 0x7C000000ULL, 0x7C000FFFULL);
 }
 
+// Adds a device entry to the last entry. path holds a device and a function
+// number for each of its steps.
+static void
+TestTablePath(
+    uint8_t        type,
+    uint8_t        startBus,
+    const uint8_t* path,
+    uint8_t        steps)
+{
+    TestPut(g_tableLength, type, 1);
+    TestPut(g_tableLength + 1, 6U + 2U * steps, 1);
+    TestPut(g_tableLength + 5, startBus, 1);
+    for (uint32_t i = 0; i < 2U * steps; i++) {
+        TestPut(g_tableLength + 6U + i, path[i], 1);
+    }
+    g_tableLength += 6U + 2U * steps;
+    TestPut(g_tableEntry + 2, g_tableLength - g_tableEntry, 2);
+}
+
 // Adds a device entry of one path step on bus 0 to the last entry.
 static void
 TestTableDevice(
@@ -329,12 +383,9 @@ TestTableDevice(
     uint8_t device,
     uint8_t function)
 {
-    TestPut(g_tableLength, type, 1);
-    TestPut(g_tableLength + 1, 8, 1);
-    TestPut(g_tableLength + 6, device, 1);
-    TestPut(g_tableLength + 7, function, 1);
-    g_tableLength += 8;
-    TestPut(g_tableEntry + 2, g_tableLength - g_tableEntry, 2);
+    const uint8_t path[] = { device, function };
+
+    TestTablePath(type, 0, path, 1);
 }
 
 // Sets the length and the checksum.
@@ -695,7 +746,7 @@ TestStartRules(void)
 
         TestDiscoverNoneAdded();
         assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == cases[i].Errors);
-        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 2);
+        assert(TestCountDecisions() == 2);
         assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__LogUnit: VT-d unit at fed90000, segment 0,",
                               cases[i].Rule) == 1);
         assert(TestCountLines(OSSYSLOGLEVEL_WARNING, translating ? "PCI segment 0 gets no DMA route"
@@ -753,7 +804,7 @@ TestKeptBack(void)
                               "queue, interrupt remapping") == 1);
         assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "gets direct DMA, because of the unit at fed91000",
                               "queue, interrupt remapping") == 1);
-        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 3);
+        assert(TestCountDecisions() == 3);
         assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
         TestExpectDirect(0);
         TestEnd();
@@ -829,6 +880,217 @@ TestSegments(void)
         assert(TestResolveOnBus0(1, 0x18) == OS_ENOTSUPPORTED);
         assert(TestResolveOnBus0(2, 0x18) == OS_ENOENT);
         TestEnd();
+    }
+}
+
+// The table of the Dell XPS 15 (docs/iommu-intel-hardware-run.md): one unit for
+// the graphics, one for the rest, and a reserved memory entry for a device
+// behind each. Every report line is checked in full. Only the build with
+// VALI_X86_IOMMU_RESERVED_MEMORY starts the units, and the report is the same.
+static void
+TestReport(void)
+{
+    uint32_t  added = 0;
+    uint32_t* window;
+
+    TestBegin();
+    window = TestAddWindow(true);
+    window[TEST_ECAP / 4U] = 0x02U;
+    TestTableBegin();
+    TestTableUnit(0, 0, 0);
+    TestTableDevice(TEST_ENDPOINT, 2, 0);
+    TestTableUnit(TEST_ALL, 0, 1);
+    TestTableReservedRange(0, 0x7C800000ULL, 0x7C8FFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableReservedRange(0, 0x7C000000ULL, 0x7C7FFFFFULL);
+    TestTableDevice(TEST_ENDPOINT, 2, 0);
+    TestTableEnd();
+#if defined(VALI_X86_IOMMU_RESERVED_MEMORY)
+    added = 2;
+#endif
+
+    assert(X86IommuUnitsDiscover() == OS_EOK);
+    assert(g_bootUnitCount == added && g_vtdModel.Writes == 0);
+    // The second unit can't pass a device through, so the build that starts it
+    // names the function that stays blocked.
+    assert(TestCountDecisions() == (added == 0 ? 3U : 1U) && TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+    assert(TestCountExact("__WarnFunctions: VT-d unit at fed91000, segment 0, can't pass through and refuses these "
+                          "functions until they are connected: 00:14.0") == (added == 0 ? 0U : 1U));
+    assert(TestCountReport() == 6);
+    assert(TestCountExact("__ReportUnit: VT-d unit at fed90000, segment 0, status 0x0, "
+                          "capability 0x80d2008c222f0606, extended 0xf00f4a, left on: nothing") == 1);
+    assert(TestCountExact("__ReportUnit: VT-d unit at fed90000 has a queue, walks 3 and 4 table levels, "
+                          "needs no write buffer flushes, can pass through, drains reads and writes") == 1);
+    assert(TestCountExact("__ReportReservedRange: VT-d unit at fed90000, segment 0, reserved memory 0x7c000000 to "
+                          "0x7c7fffff is reserved or device memory, map type 0 at 0x7c000000") == 1);
+    assert(TestCountExact("__ReportUnit: VT-d unit at fed91000, segment 0, status 0x0, "
+                          "capability 0x80d2008c22260206, extended 0x2, left on: nothing") == 1);
+    assert(TestCountExact("__ReportUnit: VT-d unit at fed91000 has a queue, walks only 3 table levels, "
+                          "needs no write buffer flushes, can't pass through, drains reads and writes") == 1);
+    assert(TestCountExact("__ReportReservedRange: VT-d unit at fed91000, segment 0, reserved memory 0x7c800000 to "
+                          "0x7c8fffff is firmware RAM, map type 3 at 0x7c800000") == 1);
+
+    // The report is read from a photo, so each line must fit on one row.
+    for (uint32_t i = g_lineCount - 6U; i < g_lineCount; i++) {
+        assert(strlen(g_lines[i].Text) <= TEST_ROW_LENGTH);
+    }
+
+    // The lines of a unit stand together, after the lines about the decisions.
+    assert(strstr(g_lines[g_lineCount - 6].Text, "fed90000, segment 0, status") != NULL);
+    assert(strstr(g_lines[g_lineCount - 4].Text, "reserved memory 0x7c000000") != NULL);
+    assert(strstr(g_lines[g_lineCount - 3].Text, "fed91000, segment 0, status") != NULL);
+    assert(strstr(g_lines[g_lineCount - 1].Text, "reserved memory 0x7c800000") != NULL);
+    TestEnd();
+}
+
+// A report names everything that firmware left on, also behind the first start
+// rule that failed, and what a unit lacks.
+static void
+TestReportRegisters(void)
+{
+    const struct {
+        uint32_t    Status;
+        uint32_t    ProtectedMemory;
+        uint64_t    Capability;
+        uint64_t    Extended;
+        const char* LeftOn;
+        const char* Abilities;
+    } cases[] = {
+        { TEST_TES, 0, 0x200ULL, 0, " translation",
+          "has no queue, walks only 3 table levels, needs no write buffer flushes, can't pass through, drains nothing" },
+        { TEST_QIES, 0, 0x400ULL, 0, " queue",
+          "has no queue, walks only 4 table levels, needs no write buffer flushes, can't pass through, drains nothing" },
+        { TEST_IRES, 0, 0x10ULL, 0x2ULL, " interrupt-remapping",
+          "has a queue, walks neither 3 nor 4 table levels, needs write buffer flushes, can't pass through, "
+          "drains nothing" },
+        { 0, TEST_PRS, 0x0080000000000000ULL, 0x40ULL, " protected-memory",
+          "has no queue, walks neither 3 nor 4 table levels, needs no write buffer flushes, can pass through, "
+          "drains only reads" },
+        { TEST_TES | TEST_QIES | TEST_IRES, TEST_EPM, 0x0040000000000000ULL, 0,
+          " translation queue interrupt-remapping protected-memory",
+          "has no queue, walks neither 3 nor 4 table levels, needs no write buffer flushes, can't pass through, "
+          "drains only writes" },
+        { 0, 0, UINT64_MAX, UINT64_MAX, " nothing",
+          "can't say what it supports: its capability registers read as all ones" },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char text[256];
+
+        TestBegin();
+        TestTableOneUnit();
+        g_vtdModel.Registers[TEST_GSTS / 4U] = cases[i].Status;
+        g_vtdModel.Registers[TEST_PMEN / 4U] = cases[i].ProtectedMemory;
+        VTDModelSet64(TEST_CAP, cases[i].Capability);
+        VTDModelSet64(TEST_ECAP, cases[i].Extended);
+
+        TestDiscoverNoneAdded();
+        assert(TestCountReport() == 2 && TestCountDecisions() == 2);
+        snprintf(text, sizeof(text), "__ReportUnit: VT-d unit at fed90000, segment 0, status 0x%x, capability 0x%llx, "
+                 "extended 0x%llx, left on:%s", cases[i].Status, (unsigned long long)cases[i].Capability,
+                 (unsigned long long)cases[i].Extended, cases[i].LeftOn);
+        assert(TestCountExact(text) == 1);
+        snprintf(text, sizeof(text), "__ReportUnit: VT-d unit at fed90000 %s", cases[i].Abilities);
+        assert(TestCountExact(text) == 1);
+        TestEnd();
+    }
+}
+
+// A unit whose registers can't be read gets one line with the reason, and its
+// reserved memory is still reported.
+static void
+TestReportUnreadable(void)
+{
+    for (uint32_t unmappable = 0; unmappable < 2; unmappable++) {
+        TestBegin();
+        TestTableBegin();
+        TestTableUnit(TEST_ALL, 0, 0);
+        TestTableReserved(0);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableEnd();
+        if (unmappable) {
+            g_unmappableBase = VTD_MODEL_REGISTER_BASE;
+        } else {
+            g_vtdModel.Registers[TEST_GSTS / 4U] = UINT32_MAX;
+        }
+
+        TestDiscoverNoneAdded();
+        assert(TestCountReport() == 2);
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__ReportUnit: VT-d unit at fed90000, segment 0, can't be described",
+                              unmappable ? "registers can't be mapped" : "status register reads as all ones") == 1);
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__ReportReservedRange: VT-d unit at fed90000", "0x7c000000") == 1);
+        TestEnd();
+    }
+}
+
+// What the report says about a reserved memory range: the class, and the memory
+// map entry of the part that decided it. The class comes from the whole range,
+// and an entry for a device of no unit gives no line.
+static void
+TestReportMemory(void)
+{
+    const struct { uint64_t First; uint64_t Last; const char* Text; } cases[] = {
+        { 0x7D000000ULL,       0x7D000FFFULL,      "is reserved or device memory, not in the memory map" },
+        { 0x7C000000ULL,       0x7C8FFFFFULL,      "is firmware RAM, map type 3 at 0x7c800000" },
+        { 0x7C000000ULL,       0x7CFFFFFFULL,      "is kernel RAM, map type 4 at 0x7ca00000" },
+        { 0x7BFFF000ULL,       0x7BFFFFFFULL,      "is kernel RAM, map type 4 at 0x7bfff000" },
+        { 0x7C9FF000ULL,       0x7CA00FFFULL,      "is kernel RAM, map type 4 at 0x7ca00000" },
+        { 0xFFFFFFFFFFFFF000ULL, UINT64_MAX,       "ends with the address space" },
+        { 0,                   UINT64_MAX,         "ends with the address space" },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char text[256];
+
+        // Firmware left the unit on, so no build looks at the range before the
+        // report does.
+        TestBegin();
+        g_vtdModel.Registers[TEST_GSTS / 4U] = TEST_IRES;
+        TestTableBegin();
+        TestTableUnit(TEST_ALL, 0, 0);
+        TestTableReservedRange(1, 0x1000000ULL, 0x1000FFFULL);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableReservedRange(0, cases[i].First, cases[i].Last);
+        TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+        TestTableEnd();
+
+        TestDiscoverNoneAdded();
+        assert(TestCountReport() == 3 && TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+        snprintf(text, sizeof(text), "__ReportReservedRange: VT-d unit at fed90000, segment 0, reserved memory 0x%llx "
+                 "to 0x%llx %s", (unsigned long long)cases[i].First, (unsigned long long)cases[i].Last, cases[i].Text);
+        assert(TestCountExact(text) == 1);
+        TestEnd();
+    }
+}
+
+// The report comes for every unit when one was not added, also for units of a
+// segment that was, and when the table has a reserved memory entry that no unit
+// serves. A table without either gives none.
+static void
+TestReportNeeded(void)
+{
+    for (uint32_t bad = 0; bad < 2; bad++) {
+        for (uint32_t reserved = 0; reserved < 2; reserved++) {
+            TestBegin();
+            TestAddWindow(false)[TEST_GSTS / 4U] = bad ? TEST_QIES : 0;
+            TestTableBegin();
+            TestTableUnit(TEST_ALL, 0, 0);
+            TestTableUnit(TEST_ALL, 1, 1);
+            if (reserved) {
+                TestTableReserved(2);
+                TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+            }
+            TestTableEnd();
+
+            assert(X86IommuUnitsDiscover() == OS_EOK);
+            assert(g_bootUnitCount == (bad ? 1U : 2U) && g_vtdModel.Writes == 0);
+            assert(TestCountReport() == (bad || reserved ? 4U : 0U));
+            assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__ReportUnit: VT-d unit at fed90000", "") ==
+                   (bad || reserved ? 2U : 0U));
+            assert(TestCountDecisions() == (bad ? 2U : 0U));
+            TestExpectTranslated(0, TEST_LIMIT_48BIT);
+            TestEnd();
+        }
     }
 }
 
@@ -1129,6 +1391,7 @@ TestReservedAccepted(void)
     OSDmaRequester_t        requester = {
         .Kind = DMA_REQUESTER_PCI, .Id = 0xA0, .PathLength = 1, .Path = { 0xA0 }
     };
+    const uint16_t          passed[] = { 0xA0, 0x10 };
     uint32_t                count;
 
     // 14.0 has firmware memory, and a range of Reserved, NVS and unlisted
@@ -1157,9 +1420,11 @@ TestReservedAccepted(void)
     TestTableDevice(TEST_ENDPOINT, 0x14, 0);
     TestTableEnd();
 
+    // The two warnings are about the entries of the bridge, whose devices are not
+    // passed through (TestPassedFunctions).
     ArchIommuDiscover();
     assert(g_bootUnitCount == 1 && g_vtdModel.Writes == 0);
-    assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 0);
+    assert(TestCountDecisions() == 2 && TestCountLines(OSSYSLOGLEVEL_WARNING, "name a bridge", "") == 2);
     assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
     TestExpectTranslated(0, TEST_LIMIT_48BIT);
 
@@ -1171,6 +1436,7 @@ TestReservedAccepted(void)
     assert(TestCountAccepted("0xfffffffff000 to 0xffffffffffff") == 1);
     assert(TestCountAccepted("") == 7);
 
+    VTDModelExpectPassThrough(passed, 2);
     DMAIOMMUBootUnitsStart();
     __RunStartThread();
     assert(TestResolveOnBus0(0, 0xA0) == OS_EOK);
@@ -1281,7 +1547,7 @@ TestReservedRefused(void)
         assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__LogUnit: VT-d unit at fed90000, segment 0,",
                               cases[i].Rule) == 1);
         assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "PCI segment 0 gets direct DMA", cases[i].Rule) == 1);
-        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 3);
+        assert(TestCountDecisions() == 3);
         assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
         assert(TestCountAccepted("") == 0);
         TestExpectDirect(0);
@@ -1319,7 +1585,7 @@ TestReservedSegments(void)
         assert(TestCountAccepted("fed92000, segment 1, will map reserved memory 0x7c001000 to 0x7c001fff") == 1);
         TestExpectTranslated(1, TEST_LIMIT_48BIT);
         if (bad == 0) {
-            assert(g_bootUnitCount == 3 && TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 0);
+            assert(g_bootUnitCount == 3 && TestCountDecisions() == 0);
             assert(TestCountAccepted("fed90000, segment 0, will map reserved memory 0x8000000000") == 1);
             assert(TestCountAccepted("fed91000, segment 0, will map reserved memory 0x7c000000") == 1);
             assert(TestCountAccepted("") == 3);
@@ -1327,6 +1593,7 @@ TestReservedSegments(void)
         } else {
             assert(g_bootUnitCount == 1 && TestCountAccepted("") == 1);
             assert(g_units[0].Unit == NULL && g_units[1].Unit == NULL);
+            assert(g_units[2].Unit->PassThrough.Count == 1);
             assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "__LogUnit: VT-d unit at fed90000",
                                   "another unit of its segment") == 1);
             assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "because of the unit at fed91000", "holds RAM") == 1);
@@ -1334,6 +1601,167 @@ TestReservedSegments(void)
         }
         TestEnd();
     }
+}
+
+// Checks the functions that a unit will pass through, in order.
+static void
+TestExpectPassed(
+    uint32_t        unitIndex,
+    const uint16_t* requesterIDs,
+    uint32_t        count)
+{
+    const VTDPassThrough_t* list = &g_units[unitIndex].Unit->PassThrough;
+
+    assert(list->Count == count);
+    for (uint32_t i = 0; i < count; i++) {
+        assert(list->RequesterIDs[i] == requesterIDs[i] && list->States[i] == VTDPassThroughListed);
+    }
+}
+
+// Which functions each unit gets. The unit at index 0 names 02.0 and the root
+// port 1c.0. The unit at index 1 serves the rest of segment 0, and the unit at
+// index 2 segment 1. Only endpoint entries with one step count, and only for the
+// unit that serves the function.
+static void
+TestPassedFunctions(void)
+{
+    const uint8_t  behindPort[] = { 0x1C, 0, 0, 0 };
+    const uint8_t  behindOther[] = { 0x1D, 0, 0, 1 };
+    const uint8_t  lastFunction[] = { 0x1F, 7 };
+    const uint16_t first[] = { 0x0010 };
+    const uint16_t second[] = { 0x00A0, 0x40FF };
+    const uint16_t third[] = { 0x0010 };
+    uint64_t       physical;
+
+    TestBegin();
+    TestAddWindow(false);
+    TestAddWindow(false);
+    TestTableBegin();
+    TestTableUnit(0, 0, 1);
+    TestTableDevice(TEST_ENDPOINT, 2, 0);
+    TestTableDevice(TEST_BRIDGE, 0x1C, 0);
+    TestTableUnit(TEST_ALL, 0, 0);
+    TestTableUnit(TEST_ALL, 1, 2);
+    // Both units of segment 0 have a function in this entry, and 14.0 is in it
+    // twice. The I/O APIC entry names no PCI function.
+    TestTableReservedRange(0, 0x7C000000ULL, 0x7C000FFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableDevice(TEST_ENDPOINT, 2, 0);
+    TestTableDevice(TEST_IO_APIC, 0x15, 0);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    // 14.0 again, and a function on the root bus 0x40.
+    TestTableReservedRange(0, 0x7C001000ULL, 0x7C001FFFULL);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTablePath(TEST_ENDPOINT, 0x40, lastFunction, 1);
+    // A bridge, and a function behind it: two device entries and one warning.
+    TestTableReservedRange(0, 0x7C002000ULL, 0x7C002FFFULL);
+    TestTableDevice(TEST_BRIDGE, 0x1C, 0);
+    TestTablePath(TEST_ENDPOINT, 0, behindPort, 2);
+    // A function behind a bridge that the second unit serves.
+    TestTableReservedRange(0, 0x7C003000ULL, 0x7C003FFFULL);
+    TestTablePath(TEST_ENDPOINT, 0, behindOther, 2);
+    TestTableReservedRange(1, 0x7C004000ULL, 0x7C004FFFULL);
+    TestTableDevice(TEST_ENDPOINT, 2, 0);
+    TestTableEnd();
+
+    ArchIommuDiscover();
+    assert(g_bootUnitCount == 3 && g_vtdModel.Writes == 0);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+    TestExpectPassed(0, first, 1);
+    TestExpectPassed(1, second, 2);
+    TestExpectPassed(2, third, 1);
+    assert(TestCountDecisions() == 2);
+    assert(TestCountLines(OSSYSLOGLEVEL_WARNING,
+                          "__ListFirmwareFunctions: VT-d unit at fed91000, segment 0, blocks devices of reserved "
+                          "memory 0x7c002000 to 0x7c002fff until they are connected: 2 of its device entries name "
+                          "a bridge or a device behind one", "") == 1);
+    assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "unit at fed90000, segment 0, blocks devices of reserved memory "
+                          "0x7c003000 to 0x7c003fff", ": 1 of its device entries") == 1);
+
+    // Only the model can start. Its functions reach memory, and others do not.
+    VTDModelExpectPassThrough(second, 2);
+    assert(VTDUnitStart(g_units[1].Unit) == OS_EOK);
+    assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "passes these functions through until they are connected: "
+                          "00:14.0 40:1f.7", "") == 1);
+    assert(VTDModelTranslate(0xA0, 0x7C000010ULL, VTDModelRead, &physical) == VTD_MODEL_TRANSLATED);
+    assert(physical == 0x7C000010ULL);
+    assert(VTDModelTranslate(0x10, 0x7C000010ULL, VTDModelRead, &physical) != VTD_MODEL_TRANSLATED);
+    TestEnd();
+}
+
+// 16 functions fit. With more, one warning gives the number of device entries
+// that did not. An entry for a function in the full list is not one of them.
+static void
+TestPassedLimit(void)
+{
+    for (uint32_t extra = 0; extra < 3; extra++) {
+        uint16_t expected[VTD_MAX_PASS_THROUGH];
+
+        TestBegin();
+        TestTableBegin();
+        TestTableUnit(TEST_ALL, 0, 0);
+        TestTableReserved(0);
+        for (uint32_t i = 0; i < VTD_MAX_PASS_THROUGH + extra; i++) {
+            TestTableDevice(TEST_ENDPOINT, (uint8_t)(i + 1U), 0);
+            if (i < VTD_MAX_PASS_THROUGH) {
+                expected[i] = (uint16_t)((i + 1U) << 3);
+            }
+        }
+        TestTableDevice(TEST_ENDPOINT, 1, 0);
+        TestTableEnd();
+
+        ArchIommuDiscover();
+        TestExpectPassed(0, expected, VTD_MAX_PASS_THROUGH);
+        assert(g_bootUnitCount == 1 && TestCountDecisions() == (extra != 0 ? 1U : 0U));
+        assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "unit at fed90000, segment 0, passes at most 16 functions "
+                              "through. It blocks those of", extra == 2 ? "of 2 more device" : "of 1 more device") ==
+               (extra != 0 ? 1U : 0U));
+        assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+        TestEnd();
+    }
+}
+
+// A unit that can't pass a device through is added and started all the same. The
+// function is refused, and one warning names it.
+static void
+TestPassedWithoutAbility(void)
+{
+    uint64_t physical;
+
+    TestBegin();
+    VTDModelSet64(TEST_ECAP, VTDModelGet64(TEST_ECAP) & ~0x40ULL);
+    TestTableBegin();
+    TestTableUnit(TEST_ALL, 0, 0);
+    TestTableReserved(0);
+    TestTableDevice(TEST_ENDPOINT, 0x14, 0);
+    TestTableEnd();
+
+    ArchIommuDiscover();
+    assert(g_bootUnitCount == 1 && g_units[0].Unit->PassThrough.Count == 0);
+    assert(TestCountDecisions() == 1);
+    assert(TestCountLines(OSSYSLOGLEVEL_WARNING, "unit at fed90000, segment 0, can't pass through and refuses these "
+                          "functions until they are connected: 00:14.0", "") == 1);
+    assert(TestCountLines(OSSYSLOGLEVEL_ERROR, "", "") == 0);
+
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(TestResolveOnBus0(0, 0xA0) == OS_EOK && TestCountDecisions() == 1);
+    assert(VTDModelTranslate(0xA0, 0x7C000010ULL, VTDModelRead, &physical) != VTD_MODEL_TRANSLATED);
+    TestEnd();
+}
+
+// A table without reserved memory gives the unit no list.
+static void
+TestPassedNothing(void)
+{
+    TestBegin();
+    TestTableOneUnit();
+    ArchIommuDiscover();
+    assert(g_units[0].Unit->PassThrough.Count == 0 && g_units[0].Unit->DomainIDs[0] == 1U);
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(TestResolveOnBus0(0, 0xA0) == OS_EOK && TestCountLines(OSSYSLOGLEVEL_WARNING, "", "") == 0);
+    TestEnd();
 }
 #else
 // Without the option, the hook lists nothing, also for a function that the
@@ -1434,6 +1862,11 @@ main(void)
     TestReservedElsewhere();
     TestKeptBack();
     TestSegments();
+    TestReport();
+    TestReportRegisters();
+    TestReportUnreadable();
+    TestReportMemory();
+    TestReportNeeded();
     TestBadSegmentFirst();
     TestListFull();
     TestResolveFunctions();
@@ -1444,6 +1877,10 @@ main(void)
     TestReservedAccepted();
     TestReservedRefused();
     TestReservedSegments();
+    TestPassedFunctions();
+    TestPassedLimit();
+    TestPassedWithoutAbility();
+    TestPassedNothing();
     puts("x86 IOMMU units: all cases passed with VALI_X86_IOMMU_RESERVED_MEMORY");
 #else
     TestReservedOptionOff();

@@ -193,7 +193,7 @@ MUTATIONS = [
     ('kernel/firmware/acpi/hpet/hpet.c', '    status = AcpiTableFind(ACPI_SIG_HPET, 0, &header);',
      '    status = AcpiGetTable(ACPI_SIG_HPET, 1, (ACPI_TABLE_HEADER**)&header) ? OS_ENOENT : OS_EOK;',
      'the HPET is read through ACPICA\'s table manager'),
-    ('kernel/arch/x86/components/timers.c', '        if (osStatus == OS_EOK && (fadt->BootFlags & ACPI_FADT_NO_CMOS_RTC)) {',
+    ('kernel/arch/x86/timer/timers.c', '        if (osStatus == OS_EOK && (fadt->BootFlags & ACPI_FADT_NO_CMOS_RTC)) {',
      '        if (osStatus == OS_EOK && (AcpiGbl_FADT.BootFlags & ACPI_FADT_NO_CMOS_RTC)) {',
      'the x86 timers read ACPICA\'s FADT'),
     ('kernel/firmware/firmware.c', '    status = AcpiTableGetRootPointer(&infoOut->Acpi.RsdpAddress);',

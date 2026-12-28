@@ -19,11 +19,13 @@ import re
 import subprocess
 import tempfile
 
+import x86_modules
+
 ROOT = Path(__file__).resolve().parents[1]
 UTILS_HEADER = 'kernel/include/arch/utils.h'
 INTERRUPTS_HEADER = 'kernel/include/arch/interrupts.h'
-X86_CPU = 'kernel/arch/x86/components/cpu.c'
-X86_API = 'kernel/arch/x86/interrupts/api.c'
+X86_CPU = x86_modules.source('cpu', 'cpu.c')
+X86_API = x86_modules.source('interrupts', 'api.c')
 ARM64_INTERRUPTS = 'kernel/arch/aarch64/interrupts/interrupts.c'
 
 # Each mutation breaks one rule and must fail the runtime test or source check.
@@ -81,8 +83,8 @@ MUTATIONS = [
      'KERNELAPI oserr_t KERNELABI\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId);\n\nKERNELAPI void KERNELABI\nArchProcessorIdle(void);',
      'declaration left in arch/utils.h'),
     (X86_CPU,
-     'void\nCpuInitializeFeatures(void)',
-     'oserr_t\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId)\n{\n    return OS_EOK;\n}\n\nvoid\nCpuInitializeFeatures(void)',
+     'oserr_t\nCpuInitializeFeatures(void)',
+     'oserr_t\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId)\n{\n    return OS_EOK;\n}\n\noserr_t\nCpuInitializeFeatures(void)',
      'definition left in x86/components/cpu.c'),
 ]
 
@@ -96,11 +98,9 @@ def flags():
         '-Wl,--gc-sections', '-fsanitize=address,undefined',
         '-fno-sanitize-recover=all', '-g',
     ]
+    result += x86_modules.include_flags('cpu', 'interrupts', 'interrupt-lock', 'apic', 'pic')
     for include in (
         'kernel/include',
-        'kernel/arch/x86/interrupts/apic/include',
-        'kernel/arch/x86/interrupts/pic/include',
-        'kernel/arch/x86/interrupts',
         'boot/include',
         'librt/libc/include',
         'librt/libos/include',

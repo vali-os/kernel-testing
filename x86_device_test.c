@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test of the x86 device helpers (kernel/arch/x86/components/device.c).
+ * Host test of the x86 device helpers (kernel/arch/x86/memory/device.c).
  * The runner (x86_device_test.py) links the production device.c and the
  * production memory map classifier (memory-map.c) with the fakes below, once
  * as an AMD64 program and once as an i386 program.
@@ -29,8 +29,8 @@
  */
 
 #include <arch/mmu.h>
-#include <arch/x86/device.h>
-#include <arch/x86/memory-map.h>
+#include <x86/device.h>
+#include <x86/memory-map.h>
 #include <assert.h>
 #include <log.h>
 #include <memoryspace.h>

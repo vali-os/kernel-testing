@@ -105,8 +105,8 @@ AcpiTableFind(
 
 MemorySpace_t* GetCurrentMemorySpace(void) { return g_memorySpace; }
 size_t GetMemorySpacePageSize(void) { return 0x1000; }
-irqstate_t InterruptDisable(void) { return 1; }
-irqstate_t InterruptRestoreState(irqstate_t state) { return state; }
+irqstate_t ArchIrqStateDisable(void) { return 1; }
+irqstate_t ArchIrqStateRestore(irqstate_t state) { return state; }
 void SystemTimerRefreshTimers(void) { }
 
 oserr_t

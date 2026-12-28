@@ -25,7 +25,8 @@
  * 2. It registers the events of deviced and of the input contract, and subscribes to deviced.
  *    Only then does it ask for the devices of the input protocol, so a device that comes in
  *    between is not missed.
- * 3. For __TEST_SECONDS it logs each event. The event handlers run on the job of the event
+ * 3. For the time of its options (options.h) it logs each event, or on a screen the moves of
+ *    __MOVES_MS together. The event handlers run on the job of the event
  *    loop and only note new devices. The test job subscribes to their drivers and asks for
  *    their types (devices.h).
  *    Two seconds after the start it says what the person at the board has to do with the
@@ -56,15 +57,28 @@
 #include "devices.h"
 #include "key_names.h"
 #include "modifiers.h"
+#include "options.h"
 #include "summary.h"
 
 #define __QUIET_SECONDS   10U
-#define __TEST_SECONDS    60U
 #define __DEVICED_WAIT_MS 10000U
 
 // How long the drivers get to name the types of the devices that are there at the start,
 // before the person is told what to do.
 #define __INSTRUCT_MS 2000U
+
+// On a screen the moves of this time share one line. A pointer sends more than a hundred events
+// in a second.
+#define __MOVES_MS 2000U
+
+// The options, which testing/sdtransfer_image.py --arguments builds into the program.
+#ifndef INPUTTEST_ARGUMENTS
+#define INPUTTEST_ARGUMENTS ""
+#endif
+
+// Logs a line at the level that the reader of the options sees.
+#define __SAY(...) OSSysLogWrite(g_test.Options.Output == InputOutputScreen ? \
+                                 OSSYSLOGLEVEL_DEBUG : OSSYSLOGLEVEL_TRACE, __VA_ARGS__)
 
 // A set of kinds that was never told to the person.
 #define __NOTHING_TOLD UINT32_MAX
@@ -85,6 +99,7 @@ enum __TestState {
  * @brief The test, shared between the test job and the event handlers.
  * Lock: Guards everything below. It is never held over a send.
  * Changed: Signalled when a new device is on the list.
+ * Options: Set before the test listens, and read without the lock.
  */
 struct __InputTest {
     struct usched_mtx   Lock;
@@ -92,6 +107,7 @@ struct __InputTest {
     enum __TestState    State;
     struct InputDevices Devices;
     struct InputSummary Summary;
+    struct InputOptions Options;
 };
 
 static struct __InputTest g_test;
@@ -140,7 +156,7 @@ __OnProtocolDevice(
     usched_mtx_unlock(&g_test.Lock);
 
     if (arrival == InputArrivalNew) {
-        NOTICE("inputtest: device %u: found, driver %u", deviceId, driverId);
+        __SAY("inputtest: device %u: found, driver %u", deviceId, driverId);
     } else if (arrival == InputArrivalNoRoom) {
         ERROR("inputtest: device %u: left out, the list has only room for %u devices", deviceId, INPUT_DEVICES_MAX);
     }
@@ -167,7 +183,7 @@ __OnDeviceUpdate(
     }
     usched_mtx_unlock(&g_test.Lock);
     if (left) {
-        NOTICE("inputtest: device %u: gone", deviceId);
+        __SAY("inputtest: device %u: gone", deviceId);
     }
 }
 
@@ -196,9 +212,9 @@ __OnStats(
         return;
     }
     if (type == CTT_INPUT_TYPE_INVALID) {
-        NOTICE("inputtest: device %u: has no type yet", deviceId);
+        __SAY("inputtest: device %u: has no type yet", deviceId);
     } else {
-        NOTICE("inputtest: device %u: is a %s", deviceId, __TypeName(type));
+        __SAY("inputtest: device %u: is a %s", deviceId, __TypeName(type));
     }
 }
 
@@ -234,11 +250,11 @@ __OnButtonEvent(
         WARNING("inputtest: device %u: not on the list, key 0x%x with modifiers 0x%04x is not counted", deviceId,
                 keyCode, modifiers);
     } else if (InputIsMouseButton(keyCode)) {
-        NOTICE("inputtest: device %u: button %s %s, modifiers 0x%04x", deviceId, InputButtonName(keyCode),
+        __SAY("inputtest: device %u: button %s %s, modifiers 0x%04x", deviceId, InputButtonName(keyCode),
                pressed ? "pressed" : "released", modifiers);
     } else {
         InputModifiersText(held, heldText, sizeof(heldText));
-        NOTICE("inputtest: device %u: key %s (0x%02x) %s, modifiers 0x%04x, held %s", deviceId,
+        __SAY("inputtest: device %u: key %s (0x%02x) %s, modifiers 0x%04x, held %s", deviceId,
                InputKeyName(keyCode), keyCode, pressed ? "pressed" : "released", modifiers, heldText);
     }
 }
@@ -265,14 +281,18 @@ __OnCursorEvent(
     device = InputDevicesFind(&g_test.Devices, deviceId);
     if (device != NULL) {
         InputSummaryAddPointer(&g_test.Summary, relY, relZ);
+        device->Moves.Events++;
+        device->Moves.X += relX;
+        device->Moves.Y += relY;
+        device->Moves.Z += relZ;
     }
     usched_mtx_unlock(&g_test.Lock);
 
     if (device == NULL) {
         WARNING("inputtest: device %u: not on the list, pointer x %d, y %d, z %d is not counted", deviceId, relX, relY,
                 relZ);
-    } else {
-        NOTICE("inputtest: device %u: pointer flags 0x%04x, x %d, y %d, z %d", deviceId, flags, relX, relY, relZ);
+    } else if (g_test.Options.Output == InputOutputSerial) {
+        __SAY("inputtest: device %u: pointer flags 0x%04x, x %d, y %d, z %d", deviceId, flags, relX, relY, relZ);
     }
 }
 
@@ -408,6 +428,29 @@ __FoundKinds(void)
     return kinds;
 }
 
+/** Logs the moves since the last call, one line for each device that moved. */
+static void
+__LogMoves(void)
+{
+    struct InputMoves moves;
+    uuid_t            deviceId;
+    uint32_t          i;
+
+    // An entry stays on the list for good, so the count can be read without the lock.
+    for (i = 0; i < g_test.Devices.Count; i++) {
+        usched_mtx_lock(&g_test.Lock);
+        deviceId = g_test.Devices.Devices[i].Id;
+        moves = g_test.Devices.Devices[i].Moves;
+        g_test.Devices.Devices[i].Moves = (struct InputMoves) { 0 };
+        usched_mtx_unlock(&g_test.Lock);
+
+        if (moves.Events != 0) {
+            __SAY("inputtest: device %u: %u pointer events, moved x %d, y %d, z %d", deviceId, moves.Events, moves.X,
+                  moves.Y, moves.Z);
+        }
+    }
+}
+
 /** Asks the devices that arrive, until the time of the test is over. */
 static void
 __Listen(void)
@@ -417,6 +460,7 @@ __Listen(void)
     uint64_t             start;
     uint64_t             end;
     uint64_t             wait;
+    uint64_t             nextMoves;
     uint32_t             kinds;
     uint32_t             told = __NOTHING_TOLD;
     bool                 isDue;
@@ -425,7 +469,8 @@ __Listen(void)
         return;
     }
     start = now;
-    end = start + __TEST_SECONDS * 1000U;
+    end = start + g_test.Options.Seconds * 1000U;
+    nextMoves = start + __MOVES_MS;
     while (now < end) {
         usched_mtx_lock(&g_test.Lock);
         isDue = InputDevicesNextQuestion(&g_test.Devices, now, &question);
@@ -446,8 +491,12 @@ __Listen(void)
             return;
         }
         if (kinds != told && now >= start + __INSTRUCT_MS) {
-            NOTICE("inputtest: now %s", InputInstruction(kinds));
+            __SAY("inputtest: now %s", InputInstruction(kinds));
             told = kinds;
+        }
+        if (g_test.Options.Output == InputOutputScreen && (now >= nextMoves || now >= end)) {
+            __LogMoves();
+            nextMoves = now + __MOVES_MS;
         }
     }
 }
@@ -504,25 +553,25 @@ __LogSummary(void)
     char                       buttons[INPUT_SUMMARY_BUTTONS_BYTES];
     uint32_t                   i;
 
-    NOTICE("inputtest: summary: %u input devices", devices->Count);
+    __SAY("inputtest: summary: %u input devices", devices->Count);
     for (i = 0; i < devices->Count; i++) {
         __TypesText(devices->Devices[i].Types, types, sizeof(types));
-        NOTICE("inputtest: summary: device %u: %s%s", devices->Devices[i].Id, types,
+        __SAY("inputtest: summary: device %u: %s%s", devices->Devices[i].Id, types,
                devices->Devices[i].State == InputDeviceLeft ? ", gone" : "");
     }
     InputSummaryButtons(summary, buttons, sizeof(buttons));
-    NOTICE("inputtest: summary: %u key events, %u pointer events", summary->Keys, summary->Pointers);
-    NOTICE("inputtest: summary: mouse buttons: %s, wheel: %s", buttons,
+    __SAY("inputtest: summary: %u key events, %u pointer events", summary->Keys, summary->Pointers);
+    __SAY("inputtest: summary: mouse buttons: %s, wheel: %s", buttons,
            summary->WheelMoved ? "moved" : "no event");
     if (summary->FirstVertical != 0) {
-        NOTICE("inputtest: summary: first vertical move: %d, so %s counts as up if the mouse was moved up first",
+        __SAY("inputtest: summary: first vertical move: %d, so %s counts as up if the mouse was moved up first",
                summary->FirstVertical, summary->FirstVertical < 0 ? "negative" : "positive");
     } else {
-        NOTICE("inputtest: summary: first vertical move: none");
+        __SAY("inputtest: summary: first vertical move: none");
     }
 
     if (verdict == InputVerdictPass) {
-        NOTICE("inputtest: %s", InputVerdictText(verdict, kinds));
+        __SAY("inputtest: %s", InputVerdictText(verdict, kinds));
     } else {
         ERROR("inputtest: %s", InputVerdictText(verdict, kinds));
     }
@@ -539,7 +588,7 @@ __TestMain(
     if (usched_job_sleep_us((uint64_t)__QUIET_SECONDS * __US_PER_SECOND) != 0) {
         WARNING("inputtest: waiting for the end of the boot failed: %i, starting at once", errno);
     }
-    NOTICE("inputtest: started, every key and pointer event is logged for %u seconds", __TEST_SECONDS);
+    __SAY("inputtest: started, every key and pointer event is logged for %u seconds", g_test.Options.Seconds);
 
     // A failure is logged. The summary then says that there was no input device.
     if (__StartListening() == OS_EOK) {
@@ -557,6 +606,10 @@ ServiceInitialize(
 
     usched_mtx_init(&g_test.Lock, USCHED_MUTEX_PLAIN);
     usched_cnd_init(&g_test.Changed);
+    if (!InputOptionsRead(INPUTTEST_ARGUMENTS, &g_test.Options)) {
+        ERROR("inputtest: FAIL: the options \"%s\" are not \"<seconds> [screen]\"", INPUTTEST_ARGUMENTS);
+        return;
+    }
 
     // ServiceInitialize must return quickly, so the test runs in its own job.
     if (usched_job_queue(__TestMain, NULL) == UUID_INVALID) {

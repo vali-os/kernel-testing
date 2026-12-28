@@ -756,6 +756,46 @@ __ClearPages(
     CHECK(ArchMmuClearVirtualPages(&g_process, address, count, frames, &freed, &cleared) == OS_EOK);
 }
 
+// A persistent page belongs to somebody else, who gives it back. It must never be in the list.
+static void
+__TestClearPersistent(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+    paddr_t              list[3];
+    int                  freed;
+    int                  cleared;
+
+    for (int withList = 0; withList < 2; withList++) {
+        __SetPages(TEST_CODE, &frames[0], 1, MAPPING_USERSPACE | MAPPING_COMMIT);
+        __SetPages(TEST_CODE + ARM64_PAGE_SIZE, &frames[1], 1, MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_PERSISTENT);
+        __SetPages(TEST_CODE + 2 * ARM64_PAGE_SIZE, &frames[2], 1, MAPPING_USERSPACE | MAPPING_COMMIT);
+        list[0] = list[1] = list[2] = 0;
+        CHECK(ArchMmuClearVirtualPages(&g_process, TEST_CODE, 3, withList ? &list[0] : NULL, &freed, &cleared) == OS_EOK);
+        CHECK(cleared == 3 && freed == (withList ? 2 : 0));
+        CHECK(!withList || (list[0] == TEST_FRAME_A && list[1] == TEST_FRAME_C));
+        CHECK(list[2] == 0);
+    }
+}
+
+// A mapping that failed half way is taken back without a list, as its caller keeps the frames.
+static void
+__TestClearWithoutList(void)
+{
+    static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
+    int                  freed = -1;
+    int                  cleared = -1;
+
+    __SetPages(TEST_CODE, frames, 3, MAPPING_USERSPACE | MAPPING_COMMIT);
+    __WriteText("ARM64 pages cleared without a list: ");
+    CHECK(ArchMmuClearVirtualPages(&g_process, TEST_CODE, 3, NULL, &freed, &cleared) == OS_EOK);
+    CHECK(freed == 0 && cleared == 3);
+    for (int i = 0; i < 3; i++) {
+        CHECK(!__ProcessExecutes(TEST_CODE + i * ARM64_PAGE_SIZE));
+        CHECK(ArchMmuClearVirtualPages(&g_process, TEST_CODE + i * ARM64_PAGE_SIZE, 1, NULL, &freed, &cleared) == OS_ENOENT);
+    }
+    __WriteText("PASS\n");
+}
+
 static void
 __TestSyncOnSet(void)
 {
@@ -823,8 +863,10 @@ __TestSyncOnCommit(void)
 {
     static const paddr_t frames[] = { TEST_FRAME_A, TEST_FRAME_B, TEST_FRAME_C };
     static const paddr_t executable[] = { TEST_FRAME_A, TEST_FRAME_C };
+    paddr_t              physical;
     int                  reserved;
     int                  committed;
+    int                  retrieved;
 
     // The middle page is data. Its frame gets no sync.
     CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, 3, TEST_USER_CODE, &reserved) == OS_EOK);
@@ -835,11 +877,21 @@ __TestSyncOnCommit(void)
     __ExpectSyncedFrames(executable, 2);
     CHECK(__ProcessExecutes(TEST_CODE) && !__ProcessExecutes(TEST_CODE + 0x1000));
 
-    // Pages that are committed already are refused, and not synced again.
+    // Pages that are committed already keep their frame, and are not synced again. The answer
+    // tells that another thread was first, which is no error for a page fault.
     __BeginSyncs(0);
-    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 1, &committed) == OS_ENOENT);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, &frames[1], 1, &committed) == OS_EEXISTS && committed == 0);
+    CHECK(ArchMmuVirtualToPhysical(&g_process, TEST_CODE, 1, &physical, &retrieved) == OS_EOK && physical == frames[0]);
+    __ExpectNoSync();
+
+    // The second of two pages is committed already.
+    __ClearPages(TEST_CODE, 1);
+    CHECK(ArchMmuReserveVirtualPages(&g_process, TEST_CODE, 1, MAPPING_USERSPACE, &reserved) == OS_EOK);
+    CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 2, &committed) == OS_EINCOMPLETE && committed == 1);
     __ExpectNoSync();
     __ClearPages(TEST_CODE, 3);
+
+    // A page without a reservation.
     CHECK(ArchMmuCommitVirtualPage(&g_process, TEST_CODE, frames, 1, &committed) == OS_ENOENT);
     __ExpectNoSync();
 
@@ -1217,6 +1269,85 @@ __TestCodeSyncs(void)
     CHECK(!g_tableLockHeld);
 }
 
+// ArchMmuZeroFrame reaches RAM through the identity window, so its address is the physical one.
+// The test puts real memory at a few addresses that the laptop map lists as RAM.
+#define SYSCALL_MMAP        222
+#define MMAP_READ_WRITE     3
+#define MMAP_PRIVATE_FIXED  0x100032 // private, no file, at the address, never on top of something
+#define TEST_PATTERN        0xA5
+
+static uint64_t     g_cleanedPage;
+static unsigned int g_cleanedCount;
+
+// The zeros must be there before the cache lines are written back.
+void
+CpuDataCacheCleanInvalidate(
+    _In_ uintptr_t physical,
+    _In_ size_t    length)
+{
+    CHECK(length == ARM64_PAGE_SIZE && *(const uint8_t*)physical == 0);
+    CHECK(*(const uint8_t*)(physical + ARM64_PAGE_SIZE - 1) == 0);
+    g_cleanedPage = physical;
+    g_cleanedCount++;
+}
+
+static void
+__MapMemory(
+    _In_ uint64_t address)
+{
+    register long x0 __asm__("x0") = (long)address;
+    register long x1 __asm__("x1") = 3 * ARM64_PAGE_SIZE;
+    register long x2 __asm__("x2") = MMAP_READ_WRITE;
+    register long x3 __asm__("x3") = MMAP_PRIVATE_FIXED;
+    register long x4 __asm__("x4") = -1;
+    register long x5 __asm__("x5") = 0;
+    register long x8 __asm__("x8") = SYSCALL_MMAP;
+
+    __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
+    CHECK((uint64_t)x0 == address);
+}
+
+// Zeroes the page in the middle of three. The other two must stay as they are.
+static void
+__ZeroMiddlePage(
+    _In_ uint64_t     first,
+    _In_ unsigned int flags,
+    _In_ unsigned int cleaned)
+{
+    const uint8_t* bytes = (const uint8_t*)first;
+
+    memset((void*)first, TEST_PATTERN, 3 * ARM64_PAGE_SIZE);
+    g_cleanedCount = 0;
+    CHECK(ArchMmuZeroFrame(first + ARM64_PAGE_SIZE, flags) == OS_EOK);
+    for (size_t i = 0; i < 3 * ARM64_PAGE_SIZE; i++) {
+        CHECK(bytes[i] == (i / ARM64_PAGE_SIZE == 1 ? 0 : TEST_PATTERN));
+    }
+    CHECK(g_cleanedCount == cleaned && (!cleaned || g_cleanedPage == first + ARM64_PAGE_SIZE));
+    CHECK(!g_tableLockHeld);
+}
+
+static void
+__TestZeroFrame(void)
+{
+    const unsigned int cached = MAPPING_USERSPACE | MAPPING_CLEAN;
+
+    __MapMemory(TEST_FRAME_A);
+    __MapMemory(TEST_POOL_BASE);
+    CHECK(__Content(TEST_FRAME_A, 3 * ARM64_PAGE_SIZE) == Arm64RangeCachedRam);
+    CHECK(__Content(TEST_POOL_BASE, 3 * ARM64_PAGE_SIZE) == Arm64RangeUncachedRam);
+
+    // Only a page that is written through the cache and used without it is cleaned.
+    __ZeroMiddlePage(TEST_FRAME_A, cached, 0);
+    __ZeroMiddlePage(TEST_FRAME_A, cached | MAPPING_READONLY, 0);
+    __ZeroMiddlePage(TEST_FRAME_A, cached | MAPPING_NOCACHE, 1);
+    __ZeroMiddlePage(TEST_POOL_BASE, cached | MAPPING_NOCACHE, 0);
+
+    // Nothing is written where no RAM is. An access there would end this program.
+    CHECK(ArchMmuZeroFrame(0x1000, cached) == OS_EINVALPARAMS);
+    CHECK(ArchMmuZeroFrame(ARM64_BOOT_IDENTITY_LIMIT, cached) == OS_EINVALPARAMS);
+    CHECK(ArchMmuZeroFrame(TEST_FRAME_A + 8, cached) == OS_EINVALPARAMS);
+}
+
 void
 _start(void)
 {
@@ -1271,6 +1402,11 @@ _start(void)
     __TestReservationErrors();
     __TestMappedRange();
     __WriteText("ARM64 page ranges updated under bounded lock holds: PASS\n");
+    __TestClearWithoutList();
+    __TestClearPersistent();
+    __WriteText("ARM64 persistent pages left out of the list: PASS\n");
+    __TestZeroFrame();
+    __WriteText("ARM64 page of RAM zeroed before it is mapped: PASS\n");
     __Syscall(SYSCALL_EXIT, 0, 0, 0);
     __builtin_unreachable();
 }

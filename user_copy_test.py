@@ -12,7 +12,13 @@ UNLOCK = "    MutexUnlock(&context->UserCopyLock);\n"
 CODE_SYNC = "    ArchMmuSyncCode(space, (uintptr_t)userBuffer, length);\n"
 PAGE_LOOP = "    for (index = 0; index < pageCount; index++) {\n"
 VALIDATE = "    status = __ValidateUserCopyPages(space, address - offset, pageCount, toUser);\n"
-COPY_END = "        ArchCopyFromUser(destination, source, length);\n    }\n" + UNLOCK
+READ = "    status = ArchCopyFromUser(kernelBuffer, userBuffer, length, mayFill);\n"
+WRITE = "    return ArchCopyToUser(userBuffer, kernelBuffer, length, mayFill);\n"
+TRY_WRITE = "    status = ArchCopyToUser(userBuffer, kernelBuffer, length, mayFill);\n"
+READ_RANGE = "    if (!__IsRangeOfProcess(GetCurrentMemorySpace(), (uintptr_t)userBuffer, length)) {\n        return OS_EINVALPARAMS;\n    }\n\n    // The caller"
+WRITE_RANGE = "    if (!__IsRangeOfProcess(GetCurrentMemorySpace(), (uintptr_t)userBuffer, length)) {\n        return OS_EINVALPARAMS;\n    }\n    return"
+HOLD = "    struct MSContext* held = __MSContextGet(GetCurrentMemorySpace());\n    MutexLock(&held->UserCopyLock);\n"
+RELEASE = "    MutexUnlock(&held->UserCopyLock);\n"
 
 
 def main():
@@ -45,7 +51,19 @@ def main():
                 "write permission": ("if (toUser && (attributes & MAPPING_READONLY))",
                                      "if (!toUser && (attributes & MAPPING_READONLY))"),
                 "device memory": ("MAPPING_TRAPPAGE | MAPPING_DEVICE", "MAPPING_TRAPPAGE"),
-                "address ranges": ("if (!MemorySpaceIsUserRange(address, length))", "if (false)"),
+                "address ranges": ("    return MemorySpaceIsUserRange(address, length);", "    return true;"),
+                "kernel thread accepted": ("space == NULL || space->GroupGlobalHandleID == UUID_INVALID", "space == NULL"),
+                "read without the range check": (READ_RANGE, "    // The caller"),
+                "write without the range check": (WRITE_RANGE, "    return"),
+                "read holds the lock": (READ, HOLD + READ.replace("mayFill", "false") + RELEASE),
+                "read under the lock fills pages": (READ, HOLD + READ + RELEASE),
+                "write holds the lock": (WRITE, HOLD + "    oserr_t status = ArchCopyToUser(userBuffer, kernelBuffer, length, false);\n"
+                                         + RELEASE + "    return status;\n"),
+                "read does not fill pages": (READ, READ.replace("mayFill", "false")),
+                "write does not fill pages": (WRITE, WRITE.replace("mayFill", "false")),
+                "read looks a page up": (READ, "    unsigned int unused;\n    (void)GetMemorySpaceAttributes(GetCurrentMemorySpace(), "
+                                         "(uintptr_t)userBuffer, 1, &unused);\n" + READ),
+                "write looks the process up": (WRITE, "    (void)__MSContextGet(GetCurrentMemorySpace());\n" + WRITE),
             }
             mutations["busy lock"] = ("} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK) {",
                                       "} else if (MutexTryLock(&context->UserCopyLock) != OS_EOK && false) {")
@@ -101,16 +119,19 @@ def main():
                     "               MutexTryLock(&context->UserCopyLock) != OS_EOK) {"),
                 "lock kept after a refused range": (
                     "        MutexUnlock(&context->UserCopyLock);\n        return status;", "        return status;"),
-                "lock kept after a copy": (COPY_END, COPY_END.replace(UNLOCK, "")),
-                "arch routines exchanged": (
-                    "    if (toUser) {\n        ArchCopyToUser(destination, source, length);",
-                    "    if (!toUser) {\n        ArchCopyToUser(destination, source, length);"),
-                "one arch routine for both directions": (
-                    "        ArchCopyFromUser(destination, source, length);",
-                    "        ArchCopyToUser(destination, source, length);"),
-                "copy outside the lock": (
-                    "    if (toUser) {\n        ArchCopyToUser(destination, source, length);",
-                    UNLOCK + "    if (toUser) {\n        ArchCopyToUser(destination, source, length);"),
+                "lock kept after a copy": (TRY_WRITE + UNLOCK, TRY_WRITE),
+                "arch routine for the other direction": (
+                    READ, "    status = ArchCopyToUser(kernelBuffer, userBuffer, length, mayFill);\n"),
+                "failed read reported as done": (
+                    "        memset(kernelBuffer, 0, length);\n    }\n    return status;",
+                    "        memset(kernelBuffer, 0, length);\n    }\n    return OS_EOK;"),
+                "failed write reported as done": (WRITE, WRITE.replace("return", "(void)") + "    return OS_EOK;\n"),
+                "failed no-wait write reported as done": (
+                    TRY_WRITE + UNLOCK + "    return status;", TRY_WRITE + UNLOCK + "    return OS_EOK;"),
+                "half of a failed read kept": ("        memset(kernelBuffer, 0, length);\n", ""),
+                "page filled under the lock": (
+                    "    bool              mayFill = false;", "    bool              mayFill = true;"),
+                "copy outside the lock": (TRY_WRITE + UNLOCK, UNLOCK + TRY_WRITE),
             })
             check_mutations(flags, test, binary, environment, output, source, mutations,
                               "USER_COPY_SOURCE", "usercopy-mutant.c")

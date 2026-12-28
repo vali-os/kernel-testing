@@ -1,0 +1,73 @@
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=0)
+vtd_dmar_enable enable 1
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=1)
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=1)
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=0)
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=1)
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=1)
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=1)
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0x0 fmask 0x0
+vtd_switch_address_space Device 00:00.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0x8 fmask 0x0
+vtd_switch_address_space Device 00:01.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0x10 fmask 0x0
+vtd_switch_address_space Device 00:02.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0x18 fmask 0x0
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0x18 fmask 0x0
+vtd_switch_address_space Device 00:03.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0xf8 fmask 0x0
+vtd_switch_address_space Device 00:1f.0 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0xfa fmask 0x0
+vtd_switch_address_space Device 00:1f.2 switching address space (iommu enabled=1)
+vtd_inv_desc_cc_devices context invalidate devices sid 0xfb fmask 0x0
+vtd_switch_address_space Device 00:1f.3 switching address space (iommu enabled=1)
+pci_cfg_write iommu-testdev 00:03.0 @0x4 <- 0x406
+iommu_testdev_dma_write gva=0x100000 len=4
+vtd_dmar_translate dev 00:03.00 iova 0x100000 -> gpa 0x7c000000 mask 0xfff
+iommu_testdev_dma_write gva=0x8000 len=4
+vtd_dmar_fault sid 0x18 fault 5 addr 0x8000 write 1
+vtd_frr_new index 0 high 0x500000018 low 0x8000
+iommu_testdev_dma_write gva=0x101000 len=4
+vtd_dmar_fault sid 0x18 fault 5 addr 0x101000 write 1
+vtd_frr_new index 0 high 0x500000018 low 0x101000
+iommu_testdev_dma_write gva=0x100ffc len=8
+vtd_dmar_translate dev 00:03.00 iova 0x100000 -> gpa 0x7c000000 mask 0xfff
+vtd_dmar_fault sid 0x18 fault 5 addr 0x101000 write 1
+vtd_frr_new index 0 high 0x500000018 low 0x101000
+iommu_testdev_dma_write gva=0x100000 len=4
+vtd_dmar_fault sid 0x18 fault 5 addr 0x100000 write 1
+vtd_frr_new index 0 high 0x500000018 low 0x100000
+iommu_testdev_dma_write gva=0x800000 len=4
+vtd_dmar_translate dev 00:03.00 iova 0x800000 -> gpa 0x800000 mask 0xfff
+iommu_testdev_dma_write gva=0x801000 len=4
+vtd_dmar_fault sid 0x18 fault 5 addr 0x801000 write 1
+vtd_frr_new index 0 high 0x500000018 low 0x801000

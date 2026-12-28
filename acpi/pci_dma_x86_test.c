@@ -18,7 +18,7 @@
 
 // The x86 answer of FirmwareDmaQuery for a PCI segment: no IOMMU unit is
 // started, so every root gets direct, coherent DMA without a limit.
-#include "../../kernel/arch/x86/components/acpi-pci.c"
+#include "../../kernel/arch/x86/firmware/acpi/acpi-pci.c"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

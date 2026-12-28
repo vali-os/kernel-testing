@@ -46,12 +46,6 @@ typedef struct Fake {
     uint32_t LastLength;
     NetAdapterTxChecksum_t LastChecksum;
     uint8_t  LastFrame[2048];
-    NetBridge_t* HookBridge;
-    bool     ResultBeforeSubmitReturns;
-    // Submit reports a result for the frame and then fails with SubmitStatus,
-    // which breaks the contract of the registry.
-    bool     ResultBeforeFailedSubmit;
-    oserr_t  WakeStatus;
     uint32_t Wakes;
 
     // Completions delivered by the stack.
@@ -137,14 +131,6 @@ FakeTxSubmit(void* context, uuid_t device, uint32_t port, uint64_t instance, Net
     CHECK(instance == (device == 2 ? 2 : fake->InstanceId));
 
     CHECK(fake->SlotHeld && packet->Data == fake->Slot);
-    if (fake->ResultBeforeFailedSubmit) {
-        NetTestOnTransmitted(fake->HookBridge, device, port, instance, cookie, OS_EOK);
-        return fake->SubmitStatus;
-    }
-    if (fake->ResultBeforeSubmitReturns && fake->SubmitStatus == OS_EOK) {
-        // The adapter can report the result before the submitting thread resumes.
-        NetTestOnTransmitted(fake->HookBridge, device, port, instance, cookie, OS_EOK);
-    }
     if (fake->SubmitStatus != OS_EOK) {
         return fake->SubmitStatus;
     }
@@ -184,7 +170,7 @@ FakeWake(void* context)
 {
     Fake_t* fake = context;
     fake->Wakes++;
-    return fake->WakeStatus;
+    return OS_EOK;
 }
 
 static void
@@ -309,7 +295,6 @@ NewCore(
     CHECK_OK(NetOutputSetBuilder(NetCoreGetOutput(core), NET_FAMILY_IPV4, FakeOutputBuild, fake));
     fake->Core = core;
     g_current = fake;
-    fake->HookBridge = NetCoreGetBridge(core);
     CHECK_OK(NetEthernetRegister(NetCoreGetEthernet(core), TEST_ETHERTYPE, KeepHandler, fake));
     return core;
 }
@@ -401,6 +386,8 @@ SendPacket(
 }
 
 static uint8_t g_frames[64][128];
+
+static NetCore_t* NewCoreWithTakenBuffer(Fake_t* fake, NetBridgeRx_t* rxOut);
 
 // Offers a frame with the test EtherType. The token id says which buffer it is.
 static bool
@@ -537,8 +524,8 @@ TestLifecycle(void)
     CHECK(entry.Config.Mtu == 1500 && NetInterfaceIsUsable(&entry));
 
     // A burst of changes is coalesced, and the newest state wins.
-    Publish(core, 5, NET_ADAPTER_STOPPING, 1500, false);
-    Publish(core, 5, NET_ADAPTER_STOPPED, 1500, false);
+    Publish(core, 5, NET_ADAPTER_PRIME, 1500, false);
+    Publish(core, 5, NET_ADAPTER_START, 1500, false);
     Publish(core, 5, NET_ADAPTER_RUNNING, 1500, true);
     Settle(core);
     CHECK_OK(NetInterfaceTableGet(NetCoreGetInterfaces(core), &first, &entry));
@@ -647,7 +634,7 @@ TestReceiveAndRelease(void)
     // Frames of an unknown or not running instance are refused untouched.
     CHECK(!Offer(&fake, 0, 64));
     BringUp(core, 1);
-    Publish(core, 1, NET_ADAPTER_STOPPED, 1500, true);
+    Publish(core, 1, NET_ADAPTER_PRIME, 1500, true);
     CHECK(!Offer(&fake, 0, 64));
     Publish(core, 1, NET_ADAPTER_RUNNING, 1500, true);
 
@@ -726,6 +713,66 @@ TestRoomForReceivedFrames(void)
     CheckIdle(core);
 }
 
+// The number of frames in the list, counted by a walk.
+static uint32_t
+CountWaiting(
+    NetBridge_t* bridge)
+{
+    uint32_t count = 0;
+    uint32_t index;
+
+    for (index = bridge->RxReady.Head; index != NET_SLOT_NONE; index = bridge->RxLinks[index].Next) {
+        count++;
+    }
+    return count;
+}
+
+// The room follows the list over many offers and takes. The list is filled and emptied
+// completely and in part, and a refused offer and a take from an empty list change
+// nothing.
+static void
+TestRoomFollowsTheList(void)
+{
+    static const uint32_t takes[] = { 64, 1, 40, 64, 25, 64 };
+    NetAdapterRxPacket_t  refused = { .Data = g_frames[0], .Length = 64 };
+    Fake_t                fake;
+    NetCore_t*            core = NewCore(&fake, 64, 4, 32);
+    NetBridge_t*          bridge = NetCoreGetBridge(core);
+    NetSchedulerSource_t  returns;
+    NetBridgeRx_t         rx;
+    uint32_t              waiting;
+    uint32_t              id;
+    uint32_t              i;
+    uint32_t              k;
+
+    BringUp(core, 1);
+    NetBridgeGetReturnSource(bridge, &returns);
+    for (i = 0; i < sizeof(takes) / sizeof(takes[0]); i++) {
+        for (id = 0; id < 64; id++) {
+            if (!fake.InFlight[id]) {
+                CHECK(Offer(&fake, id, 64));
+            }
+            waiting = CountWaiting(bridge);
+            CHECK(NetBridgeRxHasRoom(bridge, 64 - waiting) && !NetBridgeRxHasRoom(bridge, 65 - waiting));
+        }
+        CHECK(CountWaiting(bridge) == 64 && !NetTestOfferRx(bridge, DEVICE, PORT, 1, &refused));
+        CHECK(NetBridgeRxHasRoom(bridge, 0) && !NetBridgeRxHasRoom(bridge, 1));
+
+        for (k = 0; k < takes[i]; k++) {
+            CHECK_OK(NetBridgeRxNext(bridge, &rx));
+            NetBridgeRxDrop(bridge, &rx);
+            waiting = CountWaiting(bridge);
+            CHECK(NetBridgeRxHasRoom(bridge, 64 - waiting) && !NetBridgeRxHasRoom(bridge, 65 - waiting));
+        }
+        while (returns.HasWork(returns.Context, fake.Now)) {
+            returns.RunOne(returns.Context, fake.Now);
+        }
+    }
+    CHECK_STATUS(OS_ENOENT, NetBridgeRxNext(bridge, &rx));
+    CHECK(NetBridgeRxHasRoom(bridge, 64) && !NetBridgeRxHasRoom(bridge, 65));
+    CheckIdle(core);
+}
+
 // A driver side that always has a message. Each one brings a frame.
 static uint32_t g_messages;
 static bool     g_messagesEnd;
@@ -741,7 +788,7 @@ static void
 FakeRunMessage(void* context, uint64_t now)
 {
     // The frame of this message is taken in the same round, so none waits here.
-    CHECK(!NetBridgeRxHasWork(g_current->HookBridge));
+    CHECK(!NetBridgeRxHasWork(NetCoreGetBridge(g_current->Core)));
     CHECK(now == g_current->Now);
     // The first message comes before the command of the same round.
     CHECK(g_messages != 0 || g_commandsRun == 0);
@@ -972,23 +1019,221 @@ TestFreshReturnsPassFailedOnes(void)
     CheckIdle(core);
 }
 
+// The hooks wake nobody. They run on the worker, which must see their work before it
+// sleeps. A pass reports that it has more work. A report or a transmit result can also
+// come after the pass, when the worker visits the ports, so both make the stack due at
+// once.
 static void
-TestWakeFailure(void)
+TestReportsAreSeenWithoutAWake(void)
+{
+    Fake_t              fake;
+    NetCore_t*          core = NewCore(&fake, 4, 4, 4);
+    NetPacketContext_t* packets = NetCoreGetPackets(core);
+    NetInterfaceRef_t   interfaceRef;
+    NetPacketRef_t      frame;
+    uint32_t            wakes;
+
+    BringUp(core, 1);
+    CHECK(NetCoreGetNextDeadline(core) == NET_TIME_NONE);
+    wakes = fake.Wakes;
+
+    Publish(core, 1, NET_ADAPTER_PRIME, 1500, true);
+    CHECK(fake.Wakes == wakes && NetCoreGetNextDeadline(core) == 0);
+    NetTestOnRemoved(NetCoreGetBridge(core), DEVICE, PORT, 1);
+    CHECK(fake.Wakes == wakes && NetCoreGetNextDeadline(core) == 0);
+    Settle(core);
+    CHECK(NetCoreGetNextDeadline(core) == NET_TIME_NONE);
+
+    BringUp(core, 2);
+    wakes = fake.Wakes;
+    CHECK(Offer(&fake, 0, 64));
+    CHECK(fake.Wakes == wakes);
+    Settle(core);
+
+    interfaceRef = FindInterface(core, 2);
+    frame = MakeFrame(packets, 100);
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
+    CHECK(NetCoreGetNextDeadline(core) == NET_TIME_NONE);
+    NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, 2, fake.LastCookie, OS_EOK);
+    CHECK(fake.Wakes == wakes && NetCoreGetNextDeadline(core) == 0);
+    Settle(core);
+    CHECK(fake.Completions == 1 && NetCoreGetNextDeadline(core) == NET_TIME_NONE);
+    CheckIdle(core);
+}
+
+// Checks that each receive record is in the one list that its state names, or in none
+// if its state names none.
+static void
+CheckReceiveLists(
+    NetBridge_t* bridge)
+{
+    const struct { const NetIndexList_t* List; enum NetBridgeRxState State; } lists[] = {
+        { &bridge->RxFree, NET_BRIDGE_RX_FREE }, { &bridge->RxReady, NET_BRIDGE_RX_READY },
+        { &bridge->RxDropped, NET_BRIDGE_RX_DROPPED }, { &bridge->RxDroppedRetry, NET_BRIDGE_RX_DROPPED }
+    };
+    uint32_t listed = 0;
+    uint32_t expected = 0;
+    uint32_t index;
+    uint32_t i;
+
+    for (i = 0; i < 4; i++) {
+        for (index = lists[i].List->Head; index != NET_SLOT_NONE; index = bridge->RxLinks[index].Next) {
+            CHECK(bridge->Rx[index].State == lists[i].State);
+            CHECK(++listed <= bridge->Config.RxRecords);
+        }
+    }
+    for (i = 0; i < bridge->Config.RxRecords; i++) {
+        enum NetBridgeRxState state = bridge->Rx[i].State;
+
+        expected += state == NET_BRIDGE_RX_FREE || state == NET_BRIDGE_RX_READY || state == NET_BRIDGE_RX_DROPPED;
+    }
+    CHECK(listed == expected);
+}
+
+// The four receive lists share their links, so a record is never in two of them. The
+// test takes records through every list and looks after each step.
+static void
+TestReceiveRecordIsInOneList(void)
+{
+    Fake_t        fake;
+    NetCore_t*    core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*  bridge = NetCoreGetBridge(core);
+    NetBridgeRx_t first;
+    NetBridgeRx_t second;
+    uint32_t      i;
+
+    BringUp(core, 1);
+    CheckReceiveLists(bridge);
+    for (i = 0; i < 4; i++) {
+        CHECK(Offer(&fake, i, 64));
+        CheckReceiveLists(bridge);
+    }
+    CHECK_OK(NetBridgeRxNext(bridge, &first));
+    CHECK_OK(NetBridgeRxNext(bridge, &second));
+    CheckReceiveLists(bridge);
+    NetBridgeRxDrop(bridge, &second);
+    NetBridgeRxDrop(bridge, &first);
+    CheckReceiveLists(bridge);
+
+    // The return of both dropped buffers fails for now. One of the other two frames is
+    // kept, and the last one gets a packet too.
+    fake.ReleaseStatus = OS_EBUSY;
+    fake.ReleaseFailures = 2;
+    fake.Keep = true;
+    Settle(core);
+    CHECK(fake.ReleaseCalls == 2 && fake.KeptCount == 2 && bridge->RxDroppedRetry.Head == second.Index);
+    CheckReceiveLists(bridge);
+    CHECK_OK(NetPacketRelease(NetCoreGetPackets(core), &fake.Kept[0]));
+    Settle(core);
+    CheckReceiveLists(bridge);
+
+    fake.Now += 1000;
+    Settle(core);
+    CHECK(fake.Released == 3);
+    CheckReceiveLists(bridge);
+    CHECK_OK(NetPacketRelease(NetCoreGetPackets(core), &fake.Kept[1]));
+    Settle(core);
+    CHECK(fake.Released == 4);
+    CheckReceiveLists(bridge);
+    CheckIdle(core);
+}
+
+// A dropped buffer whose return failed for now has no packet, so only its record shows
+// that the adapter waits for it. The stack is not idle and is not freed until it is back.
+static void
+TestDroppedBufferKeepsTheStack(void)
+{
+    Fake_t        fake;
+    NetBridgeRx_t rx;
+    NetCore_t*    core = NewCoreWithTakenBuffer(&fake, &rx);
+
+    NetBridgeRxDrop(NetCoreGetBridge(core), &rx);
+    CHECK(!NetBridgeIsIdle(NetCoreGetBridge(core)));
+    fake.ReleaseStatus = OS_EBUSY;
+    fake.ReleaseFailures = 1;
+    CHECK_STATUS(OS_EBUSY, NetCoreShutdown(core));
+    CHECK_STATUS(OS_EBUSY, NetCoreDestroy(core));
+    CHECK(fake.InFlight[0]);
+    fake.Now += 1000;
+    CheckIdle(core);
+    CHECK(fake.Released == 1);
+}
+
+// A driver was replaced. A frame of the old instance that comes late is refused, also
+// before the worker has read the report, and the frames of the new one are taken.
+static void
+TestLateFrameOfOldInstanceIsRefused(void)
 {
     Fake_t           fake;
     NetCore_t*       core = NewCore(&fake, 4, 4, 4);
     NetBridgeStats_t stats;
 
     BringUp(core, 1);
-    fake.WakeStatus = OS_EUNKNOWN;
+    Publish(core, 2, NET_ADAPTER_RUNNING, 1500, true);
+    fake.InstanceId = 1;
+    CHECK(!Offer(&fake, 0, 64));
+    Settle(core);
+    CHECK(!Offer(&fake, 0, 64));
+    fake.InstanceId = 2;
     CHECK(Offer(&fake, 0, 64));
-
-    // The frame is published even though the wake-up failed. The worker finds
-    // it on its next pass, and the failure is counted.
     NetBridgeGetStats(NetCoreGetBridge(core), &stats);
-    CHECK(stats.WakeFailures >= 1);
+    CHECK(stats.RxRefusedNoPort == 2 && stats.RxAccepted == 1);
     Settle(core);
     CHECK(fake.Released == 1);
+    CheckIdle(core);
+}
+
+// A stopped bridge takes no frame, also from an adapter that runs.
+static void
+TestStoppedBridgeRefusesFrames(void)
+{
+    Fake_t           fake;
+    NetCore_t*       core = NewCore(&fake, 4, 4, 4);
+    NetBridgeStats_t stats;
+
+    BringUp(core, 1);
+    NetBridgeStopAdmission(NetCoreGetBridge(core));
+    CHECK(!Offer(&fake, 0, 64));
+    NetBridgeGetStats(NetCoreGetBridge(core), &stats);
+    CHECK(stats.RxRefusedStopped == 1 && stats.RxRefusedNoPort == 0);
+    CheckIdle(core);
+}
+
+// The port entry of a removed device is freed after its last received buffer went back.
+// Until then the entry is not given to another device. The bridge has four entries.
+static void
+TestPortEntryOutlivesItsBuffers(void)
+{
+    Fake_t             fake;
+    NetCore_t*         core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*       bridge = NetCoreGetBridge(core);
+    NetAdapterStatus_t running = { .State = NET_ADAPTER_RUNNING, .Mtu = 1500 };
+    NetBridgeStats_t   stats;
+    uuid_t             device;
+
+    BringUp(core, 1);
+    fake.Keep = true;
+    CHECK(Offer(&fake, 0, 64));
+    Settle(core);
+    CHECK(fake.KeptCount == 1);
+
+    // The interface goes with the removal, so only the buffer keeps the entry.
+    NetTestOnRemoved(bridge, DEVICE, PORT, 1);
+    Publish(core, 1, NET_ADAPTER_CLOSED, 1500, false);
+    Settle(core);
+    for (device = 20; device < 24; device++) {
+        NetTestOnState(bridge, device, 0, device, &running);
+    }
+    NetBridgeGetStats(bridge, &stats);
+    CHECK(stats.LifecycleDropped == 1);
+    CHECK(bridge->Ports[bridge->Rx[0].PortIndex].Device == DEVICE);
+
+    CHECK_OK(NetPacketRelease(NetCoreGetPackets(core), &fake.Kept[0]));
+    Settle(core);
+    CHECK(fake.Released == 1);
+    NetTestOnState(bridge, 23, 0, 23, &running);
+    NetBridgeGetStats(bridge, &stats);
+    CHECK(stats.LifecycleDropped == 1);
     CheckIdle(core);
 }
 
@@ -2281,6 +2526,7 @@ TestTransmitFailurePaths(void)
 {
     Fake_t              fake;
     NetCore_t*          core = NewCore(&fake, 4, 4, 4);
+    NetBridgeRx_t       unknown = { .Index = 4 };
     NetPacketContext_t* packets;
     NetInterfaceRef_t   interfaceRef;
     NetPacketRef_t      frame;
@@ -2320,17 +2566,15 @@ TestTransmitFailurePaths(void)
     NetBridgeGetStats(NetCoreGetBridge(core), &stats);
     CHECK(stats.TxCancelFailures == 2 && stats.TxAborted == 2 && stats.TxAccepted == 0);
 
-    // A result after a failed submit cannot be trusted. We cannot tell which
-    // side still uses the slot, so the bridge faults and nothing is guessed.
-    // This is the third use of the first record, so its cookie has generation 3.
+    // The record of a failed submit waits for its cancel, and another frame is with
+    // the adapter, when the bridge is faulted. A receive record that does not exist
+    // is dropped for that.
     fake.CancelFailures = 100;
     CHECK_STATUS(OS_EBUSY, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 3));
     Settle(core);
     CHECK(!NetBridgeIsFaulted(NetCoreGetBridge(core)) && fake.Completions == 0);
-    NetTestOnTransmitted(NetCoreGetBridge(core), DEVICE, PORT, fake.InstanceId, (3ULL << 32) | 0, OS_EOK);
+    NetBridgeRxDrop(NetCoreGetBridge(core), &unknown);
     CHECK(NetBridgeIsFaulted(NetCoreGetBridge(core)));
-    NetBridgeGetStats(NetCoreGetBridge(core), &stats);
-    CHECK(stats.TxHooksUnexpected == 1);
 
     // A faulted bridge admits nothing new, but the record is still cleaned up.
     CHECK(!Offer(&fake, 0, 64));
@@ -2347,64 +2591,293 @@ TestTransmitFailurePaths(void)
     CHECK_OK(NetCoreDestroy(core));
 }
 
+// Reports a result that the bridge must refuse. Returns true if it was counted as
+// stale, no result waits and the record of the cookie kept its state.
+static bool
+RefusesStaleResult(
+    NetBridge_t* bridge,
+    uuid_t       device,
+    uint32_t     port,
+    uint64_t     instance,
+    uint64_t     cookie)
+{
+    enum NetBridgeTxState state = bridge->Tx[(uint32_t)cookie].State;
+    NetBridgeStats_t      before;
+    NetBridgeStats_t      after;
+
+    NetBridgeGetStats(bridge, &before);
+    NetTestOnTransmitted(bridge, device, port, instance, cookie, OS_EOK);
+    NetBridgeGetStats(bridge, &after);
+    return after.TxHooksStale == before.TxHooksStale + 1 && after.TxHooksDuplicate == before.TxHooksDuplicate &&
+           bridge->TxAdapterResults.Head == NET_SLOT_NONE && bridge->Tx[(uint32_t)cookie].State == state;
+}
+
+// A result is only taken for the use of the record that sent the frame, from the
+// adapter that got it. Each part of that is wrong once here.
 static void
-TestResultBeforeSubmitReturns(void)
+TestResultOfAnotherFrameIsRefused(void)
 {
     Fake_t              fake;
     NetCore_t*          core = NewCore(&fake, 4, 4, 4);
-    NetPacketContext_t* packets;
+    NetBridge_t*        bridge = NetCoreGetBridge(core);
+    NetPacketContext_t* packets = NetCoreGetPackets(core);
     NetInterfaceRef_t   interfaceRef;
     NetPacketRef_t      frame;
+    uint64_t            first;
 
     BringUp(core, 1);
-    packets = NetCoreGetPackets(core);
     interfaceRef = FindInterface(core, 1);
-
-    // The adapter reports the result from inside Submit. It must not be lost,
-    // overwritten by the state change after Submit, or delivered twice.
-    fake.ResultBeforeSubmitReturns = true;
     frame = MakeFrame(packets, 100);
-    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    first = fake.LastCookie;
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, first, OS_EOK);
     Settle(core);
-    CHECK(fake.Completions == 1 && fake.CompletedCookies[0] == 7 && fake.CompletedStatus[0] == OS_EOK);
-    CHECK(packets->Stats.PacketsInUse == 0);
+    CHECK(fake.Completions == 1);
+
+    // The second frame uses the same record.
+    frame = MakeFrame(packets, 100);
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
+    CHECK((uint32_t)fake.LastCookie == (uint32_t)first && fake.LastCookie != first);
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 1, first));
+    CHECK(RefusesStaleResult(bridge, DEVICE + 1, PORT, 1, fake.LastCookie));
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT + 1, 1, fake.LastCookie));
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 2, fake.LastCookie));
+    Settle(core);
+    CHECK(fake.Completions == 1);
+
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
+    Settle(core);
+    CHECK(fake.Completions == 2 && fake.CompletedCookies[1] == 2);
     CheckIdle(core);
 }
 
+// A result that names the current use of a record is still refused while the adapter
+// does not have the frame: after its delivery, while the frame is written, and while
+// the frame waits for the cancel of its adapter slot. The registry reports none of
+// these.
 static void
-TestResultBeforeFailedSubmitFaults(void)
+TestResultWithoutASubmittedFrameIsRefused(void)
+{
+    Fake_t                  fake;
+    NetCore_t*              core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*            bridge = NetCoreGetBridge(core);
+    NetPacketContext_t*     packets = NetCoreGetPackets(core);
+    NetBridgeTxCompletion_t completion = { .Function = FakeCompletion, .Context = &fake, .Cookie = 2 };
+    NetBindingRef_t         binding;
+    NetPacketRef_t          packet;
+    NetFrame_t              frame;
+    uint8_t                 bytes[60] = { 0 };
+    uint64_t                cookie;
+
+    BringUp(core, 1);
+    binding = FindBinding(core, 1);
+    packet = MakeFrame(packets, 100);
+    CHECK_OK(NetTestSendPacket(core, &packet, &binding, NET_PACKET_CLASS_DATA, 1));
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
+    Settle(core);
+    CHECK(bridge->Tx[0].State == NET_BRIDGE_TX_FREE);
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 1, fake.LastCookie));
+
+    CHECK_OK(NetBridgeTxBegin(bridge, &binding, NET_PACKET_CLASS_DATA, NET_FRAME_SENDER_UDP, &frame));
+    cookie = frame.Record;
+    CHECK(bridge->Tx[0].State == NET_BRIDGE_TX_BUILDING);
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 1, cookie));
+
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    fake.SubmitStatus = OS_ENOTCONNECTED;
+    fake.CancelStatus = OS_EBUSY;
+    fake.CancelFailures = 1;
+    CHECK_STATUS(OS_ENOTCONNECTED, NetBridgeTxCommit(bridge, &frame, &completion));
+    CHECK(bridge->Tx[0].State == NET_BRIDGE_TX_CANCEL_PENDING);
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 1, cookie));
+
+    // The cancel works now. The sender was told by the commit, so no result follows.
+    Settle(core);
+    CHECK(!fake.SlotHeld && fake.Completions == 1 && !NetBridgeIsFaulted(bridge));
+    CheckIdle(core);
+}
+
+// Checks that the list of results holds each record in RESULT_READY once and no other
+// record, and that the free list only holds free ones.
+static void
+CheckTransmitLists(
+    NetBridge_t* bridge)
+{
+    uint32_t listed = 0;
+    uint32_t expected = 0;
+    uint32_t index;
+    uint32_t i;
+
+    for (index = bridge->TxAdapterResults.Head; index != NET_SLOT_NONE; index = bridge->TxLinks[index].Next) {
+        CHECK(bridge->Tx[index].State == NET_BRIDGE_TX_RESULT_READY);
+        CHECK(++listed <= bridge->Config.TxRecords);
+    }
+    for (i = 0; i < bridge->Config.TxRecords; i++) {
+        expected += bridge->Tx[i].State == NET_BRIDGE_TX_RESULT_READY;
+    }
+    CHECK(listed == expected);
+    for (i = 0; i < bridge->TxFreeCount; i++) {
+        CHECK(bridge->Tx[bridge->TxFree[i]].State == NET_BRIDGE_TX_FREE);
+    }
+}
+
+// The adapter reports a frame again before the first result was delivered. The second
+// result is refused and counted, and the first one keeps its status. The results are
+// delivered in the order of the reports, one per item of work.
+static void
+TestRepeatedResultIsRefused(void)
+{
+    Fake_t               fake;
+    NetCore_t*           core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*         bridge = NetCoreGetBridge(core);
+    NetPacketContext_t*  packets = NetCoreGetPackets(core);
+    NetSchedulerSource_t source;
+    NetInterfaceRef_t    interfaceRef;
+    NetPacketRef_t       frame;
+    NetBridgeStats_t     stats;
+    uint32_t             i;
+
+    BringUp(core, 1);
+    interfaceRef = FindInterface(core, 1);
+    for (i = 0; i < 2; i++) {
+        frame = MakeFrame(packets, 100);
+        CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, i + 1));
+    }
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.SubmittedCookies[1], OS_EOK);
+    CHECK(bridge->Tx[(uint32_t)fake.SubmittedCookies[1]].State == NET_BRIDGE_TX_RESULT_READY);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.SubmittedCookies[1], OS_ECANCELLED);
+    NetBridgeGetStats(bridge, &stats);
+    CHECK(stats.TxHooksDuplicate == 1 && stats.TxHooksStale == 0);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.SubmittedCookies[0], OS_EOK);
+    CheckTransmitLists(bridge);
+
+    NetBridgeGetTxResultSource(bridge, &source);
+    CHECK(source.HasWork(source.Context, fake.Now));
+    source.RunOne(source.Context, fake.Now);
+    CHECK(fake.Completions == 1 && fake.CompletedCookies[0] == 2 && fake.CompletedStatus[0] == OS_EOK);
+    CheckTransmitLists(bridge);
+    source.RunOne(source.Context, fake.Now);
+    CHECK(fake.Completions == 2 && fake.CompletedCookies[1] == 1);
+    CHECK(!source.HasWork(source.Context, fake.Now));
+    CheckTransmitLists(bridge);
+    CheckIdle(core);
+}
+
+// The binding that the completion below sends on, and the record of the frame that it
+// is called for.
+static NetBindingRef_t g_nextBinding;
+static uint32_t        g_endedRecord;
+
+// Sends the next frame from inside a completion, as TCP does.
+static void
+SendFromCompletion(void* context, uint64_t cookie, oserr_t status)
+{
+    static const uint8_t    bytes[60] = { 0 };
+    Fake_t*                 fake = context;
+    NetBridge_t*            bridge = NetCoreGetBridge(fake->Core);
+    NetBridgeTxCompletion_t completion = { .Function = FakeCompletion, .Context = fake, .Cookie = cookie + 1 };
+    NetFrame_t              frame;
+
+    CHECK(bridge->Tx[g_endedRecord].State == NET_BRIDGE_TX_RESULT_READY);
+    FakeCompletion(context, cookie, status);
+    CHECK_OK(NetBridgeTxBegin(bridge, &g_nextBinding, NET_PACKET_CLASS_DATA, NET_FRAME_SENDER_UDP, &frame));
+    CHECK((uint32_t)frame.Record != g_endedRecord);
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    CHECK_OK(NetBridgeTxCommit(bridge, &frame, &completion));
+}
+
+// The record of a frame is not free before its completion has returned. A frame that
+// the completion begins gets another record.
+static void
+TestCompletionSendsTheNextFrame(void)
+{
+    Fake_t                  fake;
+    NetCore_t*              core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*            bridge = NetCoreGetBridge(core);
+    NetBridgeTxCompletion_t completion = { .Function = SendFromCompletion, .Context = &fake, .Cookie = 1 };
+    NetFrame_t              frame;
+    uint8_t                 bytes[60] = { 0 };
+
+    BringUp(core, 1);
+    g_nextBinding = FindBinding(core, 1);
+    CHECK_OK(NetBridgeTxBegin(bridge, &g_nextBinding, NET_PACKET_CLASS_DATA, NET_FRAME_SENDER_UDP, &frame));
+    CHECK_OK(NetFrameAppend(&frame, bytes, sizeof(bytes)));
+    CHECK_OK(NetBridgeTxCommit(bridge, &frame, &completion));
+    g_endedRecord = (uint32_t)fake.LastCookie;
+
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
+    Settle(core);
+    CHECK(fake.Completions == 1 && fake.Submitted == 2);
+    CHECK(bridge->Tx[g_endedRecord].State == NET_BRIDGE_TX_FREE);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
+    Settle(core);
+    CHECK(fake.Completions == 2 && fake.CompletedCookies[1] == 2);
+    CheckIdle(core);
+}
+
+// The adapter gives its frames back after the bridge was stopped or faulted. Their
+// results are still delivered, or the stack would wait for them without an end.
+static void
+TestResultsArriveAfterStopAndFault(void)
 {
     Fake_t              fake;
-    NetCore_t*          core;
-    NetPacketContext_t* packets;
+    NetCore_t*          core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*        bridge = NetCoreGetBridge(core);
+    NetPacketContext_t* packets = NetCoreGetPackets(core);
+    NetBridgeRx_t       unknown = { .Index = 4 };
+    NetInterfaceRef_t   interfaceRef;
+    NetPacketRef_t      frame;
+    uint32_t            i;
+
+    BringUp(core, 1);
+    interfaceRef = FindInterface(core, 1);
+    for (i = 0; i < 2; i++) {
+        frame = MakeFrame(packets, 100);
+        CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, i + 1));
+    }
+
+    NetBridgeStopAdmission(bridge);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.SubmittedCookies[0], OS_ECANCELLED);
+    Settle(core);
+    CHECK(fake.Completions == 1 && fake.CompletedStatus[0] == OS_ECANCELLED);
+    NetBridgeRxDrop(bridge, &unknown);
+    CHECK(NetBridgeIsFaulted(bridge));
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.SubmittedCookies[1], OS_ECANCELLED);
+    Settle(core);
+    CHECK(fake.Completions == 2);
+    CheckIdle(core);
+}
+
+// A record that has used its last generation is not used again, since an old cookie
+// could match it then. The other records go on.
+static void
+TestRecordWithoutGenerationsIsRetired(void)
+{
+    Fake_t              fake;
+    NetCore_t*          core = NewCore(&fake, 4, 4, 4);
+    NetBridge_t*        bridge = NetCoreGetBridge(core);
+    NetPacketContext_t* packets = NetCoreGetPackets(core);
     NetInterfaceRef_t   interfaceRef;
     NetPacketRef_t      frame;
 
-    NET_TEST_KEEP_MEMORY_BEGIN();
-    core = NewCore(&fake, 4, 4, 4);
     BringUp(core, 1);
-    packets = NetCoreGetPackets(core);
     interfaceRef = FindInterface(core, 1);
-
-    // The adapter reports a result for the frame, and then Submit says it
-    // failed. Nobody can tell whether the adapter still uses the slot, so the
-    // bridge faults and keeps the record and the slot. The sender gets the
-    // error of Submit, and the result is never delivered. Without the check,
-    // the record was freed while its index stayed in the adapter result
-    // queue, where a later use of the same record could take it as its own
-    // result.
-    fake.ResultBeforeFailedSubmit = true;
-    fake.SubmitStatus = OS_EUNKNOWN;
+    bridge->Tx[0].Generation = UINT32_MAX - 1;
     frame = MakeFrame(packets, 100);
-    CHECK_STATUS(OS_EUNKNOWN, SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 7));
-    CHECK(NetPacketRefIsValid(&frame));
-    CHECK_OK(NetPacketRelease(packets, &frame));
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 1));
+    CHECK(fake.LastCookie == (uint64_t)UINT32_MAX << 32);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
     Settle(core);
-    CHECK(NetBridgeIsFaulted(NetCoreGetBridge(core)));
-    CHECK(fake.Completions == 0 && fake.SlotHeld);
-    CHECK_STATUS(OS_EBUSY, NetCoreShutdown(core));
-    CHECK_STATUS(OS_EBUSY, NetCoreDestroy(core));
-    NET_TEST_KEEP_MEMORY_END();
+    CHECK(fake.Completions == 1 && bridge->Tx[0].State == NET_BRIDGE_TX_RETIRED && bridge->TxFreeCount == 3);
+    CHECK(RefusesStaleResult(bridge, DEVICE, PORT, 1, fake.LastCookie));
+
+    frame = MakeFrame(packets, 100);
+    CHECK_OK(SendPacket(core, packets, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, 2));
+    CHECK((uint32_t)fake.LastCookie == 1);
+    NetTestOnTransmitted(bridge, DEVICE, PORT, 1, fake.LastCookie, OS_EOK);
+    Settle(core);
+    CHECK(fake.Completions == 2);
+    CheckIdle(core);
 }
 
 static void
@@ -2623,7 +3096,7 @@ TestImportAfterDropIsRefused(void)
 }
 
 // Only a buffer that NetBridgeRxNext handed out can be imported or dropped. A
-// record that still waits in the ready queue is refused, and the worker then
+// record that still waits in the ready list is refused, and the worker then
 // takes it the normal way.
 static void
 TestRecordThatWasNotTakenIsRefused(void)
@@ -2642,7 +3115,7 @@ TestRecordThatWasNotTakenIsRefused(void)
     CHECK(!NetPacketRefIsValid(&packet));
     NetBridgeRxDrop(bridge, &waiting);
 
-    // The record is still in the ready queue and is handled once from there.
+    // The record is still in the ready list and is handled once from there.
     Settle(core);
     CHECK(NetCoreGetEthernet(core)->Received == 1);
     CHECK(!fake.InFlight[0] && fake.ReleaseCalls == 1 && fake.Released == 1);
@@ -2677,7 +3150,7 @@ TestCoreCreateRefusesBadConfigurations(void)
     bad[7].MaxPassNanoseconds = 0;
     // A rule of a part is found when the part is created. The parts that were
     // created before it are freed again.
-    bad[8].Bridge.RxRecords = 3;
+    bad[8].Bridge.RxRecords = 0;
     for (i = 0; i < 9; i++) {
         CHECK_STATUS(OS_EINVALPARAMS, NetCoreCreate(&bad[i], &core));
         CHECK(core == NULL);
@@ -2700,12 +3173,10 @@ TestBridgeCreateRefusesBadConfigurations(void)
     NetInterfaceTable_t* interfaces = NetCoreGetInterfaces(core);
     NetCoreConfig_t      coreConfig;
     NetBridgeConfig_t    good;
-    NetBridgeConfig_t    bad[15];
+    NetBridgeConfig_t    bad[13];
     NetBridge_t*         bridge = NULL;
     uint32_t             i;
 
-    // The stack fills in the wake function of its own bridge. A bridge that
-    // is created directly gets it in its configuration.
     FillCoreConfig(&fake, 4, 4, 4, &coreConfig);
     good = (NetBridgeConfig_t) {
         .RxRecords = coreConfig.Bridge.RxRecords,
@@ -2714,9 +3185,7 @@ TestBridgeCreateRefusesBadConfigurations(void)
         .TxControlReserve = 1,
         .MaxPorts = coreConfig.Bridge.MaxPorts,
         .RetryNanoseconds = coreConfig.Bridge.RetryNanoseconds,
-        .Backend = coreConfig.Bridge.Backend,
-        .Wake = FakeWake,
-        .WakeContext = &fake
+        .Backend = coreConfig.Bridge.Backend
     };
 
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeCreate(NULL, packets, interfaces, &bridge));
@@ -2724,48 +3193,94 @@ TestBridgeCreateRefusesBadConfigurations(void)
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeCreate(&good, packets, NULL, &bridge));
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeCreate(&good, packets, interfaces, NULL));
 
-    for (i = 0; i < 15; i++) {
+    for (i = 0; i < 13; i++) {
         bad[i] = good;
     }
-    // Record pools that are not a power of two.
+    // No records.
     bad[0].RxRecords = 0;
-    bad[1].RxRecords = 3;
-    bad[2].TxRecords = 0;
-    bad[3].TxRecords = 6;
+    bad[1].TxRecords = 0;
     // No port, and more ports than the bridge has entries.
-    bad[4].MaxPorts = 0;
-    bad[5].MaxPorts = NET_BRIDGE_MAX_PORTS + 1;
+    bad[2].MaxPorts = 0;
+    bad[3].MaxPorts = NET_BRIDGE_MAX_PORTS + 1;
     // A reserve that leaves no record for data frames.
-    bad[6].TxControlReserve = 4;
+    bad[4].TxControlReserve = 4;
     // No share for an interface, and one that does not fit beside the reserve.
-    bad[7].TxPerInterface = 0;
-    bad[8].TxPerInterface = 4;
-    bad[9].Backend.RxRelease = NULL;
-    bad[10].Backend.TxAcquire = NULL;
-    bad[11].Backend.TxSubmit = NULL;
-    bad[12].Backend.TxCancel = NULL;
+    bad[5].TxPerInterface = 0;
+    bad[6].TxPerInterface = 4;
+    bad[7].Backend.RxRelease = NULL;
+    bad[8].Backend.TxAcquire = NULL;
+    bad[9].Backend.TxSubmit = NULL;
+    bad[10].Backend.TxCancel = NULL;
     // The largest share that fits is accepted without the reserve, and refused
     // with it.
-    bad[13].TxControlReserve = 2;
+    bad[11].TxControlReserve = 2;
     // A share that is smaller than the number of senders, which each have a
     // place kept for them.
-    bad[14].TxPerInterface = NET_FRAME_SENDER_COUNT - 1;
-    for (i = 0; i < 15; i++) {
+    bad[12].TxPerInterface = NET_FRAME_SENDER_COUNT - 1;
+    for (i = 0; i < 13; i++) {
         CHECK_STATUS(OS_EINVALPARAMS, NetBridgeCreate(&bad[i], packets, interfaces, &bridge));
         CHECK(bridge == NULL);
     }
 
-    // The configuration that the bad ones were made from is accepted, and so
-    // is one without a wake function, which may be missing.
-    CHECK_OK(NetBridgeCreate(&good, packets, interfaces, &bridge));
-    CHECK_OK(NetBridgeDestroy(bridge));
-    good.Wake = NULL;
+    // The configuration that the bad ones were made from is accepted.
     CHECK_OK(NetBridgeCreate(&good, packets, interfaces, &bridge));
     CHECK_OK(NetBridgeDestroy(bridge));
     CheckIdle(core);
 }
 
-// A release must refer to the terminal revision the worker processed.
+// The numbers of records can be any numbers. This bridge has 6 for received frames and
+// 12 for transmits, and every one of them is used in both rounds.
+static void
+TestRecordCountsAreFree(void)
+{
+    static const enum NetFrameSender senders[4] = {
+        NET_FRAME_SENDER_UDP, NET_FRAME_SENDER_UDP, NET_FRAME_SENDER_ICMP, NET_FRAME_SENDER_TCP
+    };
+    Fake_t            fake;
+    NetCore_t*        core = NewCore(&fake, 6, 12, 6);
+    NetBridge_t*      bridge = NetCoreGetBridge(core);
+    NetInterfaceRef_t interfaceRef;
+    NetBridgeStats_t  stats;
+    NetPacketRef_t    frame;
+    uint64_t          cookies[12];
+    uint32_t          used;
+    uint32_t          round;
+    uint32_t          i;
+
+    BringUp(core, 1);
+    interfaceRef = FindInterface(core, 1);
+    for (round = 1; round <= 2; round++) {
+        for (i = 0; i < 6; i++) {
+            CHECK(Offer(&fake, i, 64));
+        }
+        CHECK(!Offer(&fake, 6, 64));
+        Settle(core);
+        CHECK(fake.Released == round * 6);
+        CheckReceiveLists(bridge);
+
+        // Each record is in use once, and its result finds it.
+        for (used = 0, i = 0; i < 12; i++) {
+            frame = MakeFrame(NetCoreGetPackets(core), 100);
+            CHECK_OK(SendPacketFrom(core, &frame, &interfaceRef, NET_PACKET_CLASS_DATA, senders[i % 4], i));
+            cookies[i] = fake.LastCookie;
+            used |= 1U << (uint32_t)cookies[i];
+        }
+        CHECK(used == 0xFFF);
+        fake.Completions = 0;
+        for (i = 0; i < 12; i++) {
+            NetTestOnTransmitted(bridge, DEVICE, PORT, 1, cookies[(i * 5) % 12], OS_EOK);
+        }
+        Settle(core);
+        CHECK(fake.Completions == 12);
+    }
+    NetBridgeGetStats(bridge, &stats);
+    CHECK(stats.RxAccepted == 12 && stats.RxRefusedFull == 2 && stats.TxAccepted == 24 && stats.TxResults == 24);
+    CHECK(NetBridgeIsIdle(bridge));
+    CheckIdle(core);
+}
+
+// A release must name the terminal state that the port entry still shows. An entry with
+// a report that nobody read is not freed, and it stays in the list once.
 static void
 TestRetirementAfterRecovery(void)
 {
@@ -2781,36 +3296,41 @@ TestRetirementAfterRecovery(void)
     NetTestOnState(bridge, 1, 0, 1, &failed);
     CHECK_OK(NetBridgeLifecycleNext(bridge, &old));
 
-    // A request that cannot name a terminal revision of a port entry is
-    // refused before the entry is looked at.
+    // A request that names no port entry or no terminal state is refused before the
+    // entry is looked at.
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeReleasePort(bridge, NULL));
     bad = old;
     bad.PortIndex = 4;
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeReleasePort(bridge, &bad));
     bad = old;
-    bad.Revision = 0;
-    CHECK_STATUS(OS_EINVALPARAMS, NetBridgeReleasePort(bridge, &bad));
-    bad = old;
     bad.State = NET_ADAPTER_RUNNING;
     CHECK_STATUS(OS_EINVALPARAMS, NetBridgeReleasePort(bridge, &bad));
 
+    // The same state is reported again. It has not been read, so the entry stays.
+    NetTestOnState(bridge, 1, 0, 1, &failed);
+    CHECK_STATUS(OS_ENOENT, NetBridgeReleasePort(bridge, &old));
+    CHECK_OK(NetBridgeLifecycleNext(bridge, &old));
+
+    // Two reports are read as one.
+    NetTestOnState(bridge, 1, 0, 1, &failed);
     NetTestOnState(bridge, 1, 0, 1, &running);
     CHECK_STATUS(OS_ENOENT, NetBridgeReleasePort(bridge, &old));
     NetTestOnState(bridge, 2, 3, 2, &running);
     CHECK_OK(NetBridgeLifecycleNext(bridge, &next));
     CHECK(next.Device == 1 && next.Port == 0 && next.InstanceId == 1);
-    CHECK(next.State == NET_ADAPTER_RUNNING && next.Revision != old.Revision);
+    CHECK(next.State == NET_ADAPTER_RUNNING && next.PortIndex == old.PortIndex);
+    CHECK_STATUS(OS_ENOENT, NetBridgeReleasePort(bridge, &old));
     CHECK_OK(NetBridgeLifecycleNext(bridge, &next));
     CHECK(next.Device == 2 && next.Port == 3 && next.InstanceId == 2);
     CHECK(next.PortIndex != old.PortIndex);
+    CHECK(!NetBridgeLifecycleHasWork(bridge));
     CheckIdle(core);
 }
 
 // The bridge keeps a release that cannot go ahead yet and finishes it itself.
 // The release waits while the interface of the device and port exists, a
-// stale event never takes its place, and it is dropped when the worker reads
-// a newer revision. The bridge has one port entry, so a second device only
-// fits after the entry of the first was given back.
+// stale event never takes its place, and a new report drops it. The bridge has one
+// port entry, so a second device only fits after the entry of the first was freed.
 static void
 TestBridgeFinishesPortReleases(void)
 {
@@ -2844,7 +3364,7 @@ TestBridgeFinishesPortReleases(void)
     CHECK_OK(NetBridgeLifecycleNext(bridge, &old));
     NetTestOnState(bridge, 7, 0, 1, &closed);
     CHECK_OK(NetBridgeLifecycleNext(bridge, &terminal));
-    CHECK(terminal.Revision != old.Revision);
+    CHECK(terminal.State == NET_ADAPTER_CLOSED && old.State == NET_ADAPTER_FAILED);
 
     // The interface of the device and port exists, so the release waits. A
     // stale event is refused and does not take the place of that release.
@@ -2864,8 +3384,8 @@ TestBridgeFinishesPortReleases(void)
     CHECK_OK(NetBridgeLifecycleNext(bridge, &event));
     CHECK(event.Device == 8 && event.InstanceId == 2 && event.PortIndex == terminal.PortIndex);
 
-    // Instance 2 recovers while its release waits. Reading the newer revision
-    // drops the release, so the entry stays in use after the interface is gone.
+    // Instance 2 recovers while its release waits. The report drops the release, so the
+    // entry stays in use after the interface is gone.
     interfaceConfig.Device = 8;
     CHECK_OK(NetInterfaceTableAdd(interfaces, &interfaceConfig, &interfaceRef));
     CHECK_STATUS(OS_EBUSY, NetBridgeReleasePort(bridge, &event));
@@ -3327,9 +3847,9 @@ TestAdapterShortOfTransmitSlots(void)
     CHECK(stats.BindingsShortOfTxSlots == 1);
 
     // A report that changes nothing about that is not counted again, and
-    // neither is the stop.
+    // neither is a state in which the adapter does not run.
     NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
-    status.State = NET_ADAPTER_STOPPED;
+    status.State = NET_ADAPTER_PRIME;
     NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
     Settle(core);
     NetCoreGetStats(core, &stats);
@@ -3343,14 +3863,14 @@ TestAdapterShortOfTransmitSlots(void)
     NetCoreGetStats(core, &stats);
     CHECK(stats.BindingsShortOfTxSlots == 2);
 
-    status.State = NET_ADAPTER_STOPPED;
+    status.State = NET_ADAPTER_PRIME;
     NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
     Settle(core);
     status.State = NET_ADAPTER_RUNNING;
     status.TxSlots = 8;
     NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
     Settle(core);
-    status.State = NET_ADAPTER_STOPPED;
+    status.State = NET_ADAPTER_PRIME;
     NetTestOnState(NetCoreGetBridge(core), DEVICE, PORT, 1, &status);
     Settle(core);
     status.State = NET_ADAPTER_RUNNING;
@@ -3679,11 +4199,25 @@ TestBridgeRefusesBlockFrame(void)
 int
 main(void)
 {
+    TestReceiveRecordIsInOneList();
+    TestRecordCountsAreFree();
+    TestRepeatedResultIsRefused();
+    TestResultOfAnotherFrameIsRefused();
+    TestResultWithoutASubmittedFrameIsRefused();
+    TestCompletionSendsTheNextFrame();
+    TestResultsArriveAfterStopAndFault();
+    TestRecordWithoutGenerationsIsRetired();
+    TestDroppedBufferKeepsTheStack();
+    TestLateFrameOfOldInstanceIsRefused();
+    TestStoppedBridgeRefusesFrames();
+    TestPortEntryOutlivesItsBuffers();
+    TestReportsAreSeenWithoutAWake();
     TestRetirementAfterRecovery();
     TestBridgeFinishesPortReleases();
     TestPhysicalRemovalReclaimsInterfaces();
     TestRemovalBeforeRediscovery();
     TestRoomForReceivedFrames();
+    TestRoomFollowsTheList();
     TestAdapterSource();
     TestFrameIsWrittenIntoTheSlot();
     TestFrameLimit();
@@ -3701,7 +4235,6 @@ main(void)
     TestStaleInterfaceDropsAreReturned();
     TestReleaseFailures();
     TestFreshReturnsPassFailedOnes();
-    TestWakeFailure();
     TestCommands();
     TestInstanceIdentity();
     TestReplacedDriverRefusesTheOldBinding();
@@ -3721,8 +4254,6 @@ main(void)
     TestTransmitRejections();
     TestTransmitBusyAndSaturation();
     TestTransmitFailurePaths();
-    TestResultBeforeSubmitReturns();
-    TestResultBeforeFailedSubmitFaults();
     TestShutdown();
     TestStopDoesNotHideFault();
     TestDoubleImportIsRefused();
