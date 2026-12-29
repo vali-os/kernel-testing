@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/rpi-firmware"
-COMMON = ROOT / "modules/platform/common"
+COMMON = ROOT / "librt/libddk/platform"
 # Sources linked into the test. device.c is included by the test file, so it
 # can reach its file-local state. The shared controller host, its module part
 # and the adapters of the module's contracts (modules/platform/common) are
@@ -262,7 +262,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON / "include" if module_root == MODULE else module_root.parent / "common/include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -287,7 +287,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -307,7 +307,7 @@ def run_test(output, module_root, binary, environment):
     flags = host_flags(output, module_root)
     flags.append('-DRPI_FIRMWARE_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str((COMMON if module_root == MODULE else module_root.parent / "common") / source) for source in COMMON_SOURCES]
     sources += [str(ROOT / "testing/rpi_firmware_test.c"), str(ROOT / "librt/libds/list.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=120)

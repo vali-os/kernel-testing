@@ -11,7 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <arch/utils.h>
+#include <arch/types.h>
 #include <component/cpu.h>
 #include <machine.h>
 #include <log.h>
@@ -34,7 +34,7 @@ CpuCoreCurrent(void)
     return &g_core;
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     _In_ SystemCpuCore_t* core)
 {

@@ -38,7 +38,7 @@ oserr_t ArchProcessorSendInterrupt(uuid_t target, uuid_t interrupt) {
     if (g_failSend) return OS_EUNKNOWN;
     atomic_store(&g_ipi[target], 1); return OS_EOK;
 }
-void CpuInvalidateMemoryCache(void* address, size_t size) {
+void ArchMmuInvalidateTlb(void* address, size_t size) {
     CHECK(!g_irq && address == (void*)0x10001000 && size == 4096);
     atomic_fetch_add(&g_flushes[g_coreId], 1);
 }

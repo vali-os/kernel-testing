@@ -610,8 +610,8 @@ def host_flags(module, generated):
              '-include', 'time.h', '-include', str(ROOT / 'librt/libc/include/ioset.h')]
     # testing/graphics comes last, as its directory display would hide display/backend.h.
     for include in (HERE, JOBS, ROOT / 'testing/include', module,
-                    GRAPHICS / 'display-common/include', GRAPHICS / 'session-handle/include',
-                    GRAPHICS / 'common/include', ROOT / 'librt/libos/include', ROOT / 'librt/libddk/include',
+                    ROOT / 'librt/libddk/display/include', ROOT / 'librt/libddk/session-handle/include',
+                    ROOT / 'librt/libddk/graphics/include', ROOT / 'librt/libos/include', ROOT / 'librt/libddk/include',
                     ROOT / 'librt/libgracht/include', HERE.parent):
         flags += ['-I', str(include)]
     return flags + ['-isystem', str(generated), '-idirafter', str(ROOT / 'librt/libc/include')]
@@ -623,9 +623,9 @@ def sources_of(test, module):
     if test != 'module':
         return memory + [module / (test + '.c')], []
     return (memory + [HERE / 'module_host.c', HERE.parent / 'handle_host.c', JOBS / 'jobs.c',
-                      GRAPHICS / 'session-handle/service.c'] +
+                      ROOT / 'librt/libddk/session-handle/service.c'] +
             [module / name for name in MODULE_SOURCES] +
-            [GRAPHICS / 'display-common' / name for name in DISPLAY_SOURCES],
+            [ROOT / 'librt/libddk/display' / name for name in DISPLAY_SOURCES],
             # ddk/convert.h, which main.c includes, needs libusb and libds, compares an
             # int with a count and has functions that main.c does not use.
             ['-pthread', '-Wno-sign-compare', '-Wno-unused-function',
@@ -692,8 +692,8 @@ def cross_compile(generated, output):
         return
     includes = ['-isystem', str(generated)]
     for include in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
-                    'librt/libusb/include', 'librt/libgracht/include', 'modules/graphics/display-common/include',
-                    'modules/graphics/session-handle/include', 'modules/graphics/fb-display'):
+                    'librt/libusb/include', 'librt/libgracht/include', 'librt/libddk/display/include',
+                    'librt/libddk/session-handle/include', 'modules/graphics/fb-display'):
         includes += ['-I', str(ROOT / include)]
     for arch in ('i386', 'amd64', 'aarch64'):
         flags = [str(compiler), '--target=' + arch + '-uml-vali', '-std=gnu11', '-fms-extensions',

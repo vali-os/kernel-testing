@@ -84,7 +84,7 @@ include_directories(${VALI_ROOT}/testing/include ${VALI_ROOT}/librt/libos/includ
 # GRAPHICS_COMMON_DIR may point to a copy of the core's sources, so a mutation
 # check can change the copy and leave the tree alone. Tests that read private
 # state still include the private headers of the tree.
-set(GRAPHICS_COMMON_DIR ${VALI_ROOT}/modules/graphics/common CACHE PATH "Sources of the graphics core")
+set(GRAPHICS_COMMON_DIR ${VALI_ROOT}/librt/libddk/graphics CACHE PATH "Sources of the graphics core")
 add_subdirectory(${GRAPHICS_COMMON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/common)
 # Exercise the real libos dependency and fence implementations. OS futex/TLS and
 # diagnostics use host shims; clients never receive writable fence storage.
@@ -96,16 +96,16 @@ target_include_directories(graphics-host-sync PRIVATE ${VALI_ROOT}/librt/libddk/
 target_compile_options(graphics-host-sync PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_compile_definitions(graphics-host-sync PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
-target_link_libraries(graphics-core PUBLIC graphics-host-sync)
+target_link_libraries(ddk-graphics-core PUBLIC graphics-host-sync)
 # The layout of the progress record is a DDK header (ddk/graphics/progress-record.h).
-target_include_directories(graphics-core PUBLIC ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(ddk-graphics-core PUBLIC ${VALI_ROOT}/librt/libddk/include)
 # The kernel's handle service for the session handles. A core without a
 # module gets the calls of GraphicsHandleHostOps.
 add_library(graphics-host-handles STATIC handle_host.c)
-target_link_libraries(graphics-host-handles PUBLIC graphics-core)
+target_link_libraries(graphics-host-handles PUBLIC ddk-graphics-core)
 target_compile_options(graphics-host-handles PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_library(graphics-test-backend STATIC backend.c storage.c jobs.c gpu_memory.c)
-target_link_libraries(graphics-test-backend PUBLIC graphics-core graphics-host-handles)
+target_link_libraries(graphics-test-backend PUBLIC ddk-graphics-core graphics-host-handles)
 
 add_library(graphics-clients STATIC
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_service_client.c
@@ -127,10 +127,10 @@ target_link_libraries(graphics-clients PUBLIC gracht_static Threads::Threads)
 add_library(graphics-test-protocol STATIC requests.c
     ${GRAPHICS_GENERATED_DIR}/ctt_graphics_test_service_server.c)
 add_dependencies(graphics-test-protocol contract_servers)
-target_link_libraries(graphics-test-protocol PUBLIC graphics-common graphics-test-backend)
+target_link_libraries(graphics-test-protocol PUBLIC ddk-graphics graphics-test-backend)
 
 add_library(graphics-host-transport STATIC transport.c)
-target_link_libraries(graphics-host-transport PUBLIC graphics-common graphics-clients)
+target_link_libraries(graphics-host-transport PUBLIC ddk-graphics graphics-clients)
 
 add_executable(graphics-core-test core_test.c)
 target_link_libraries(graphics-core-test PRIVATE graphics-test-backend)
@@ -150,7 +150,7 @@ add_test(NAME graphics-process-clients
         $<TARGET_FILE:graphics-test-server> $<TARGET_FILE:graphics-test-client>)
 set_tests_properties(graphics-core graphics-protocol graphics-process-clients PROPERTIES TIMEOUT 20)
 
-foreach(TARGET graphics-core graphics-common graphics-test-backend graphics-clients graphics-test-protocol graphics-host-sync
+foreach(TARGET ddk-graphics-core ddk-graphics graphics-test-backend graphics-clients graphics-test-protocol graphics-host-sync
     graphics-host-transport graphics-core-test graphics-protocol-test graphics-test-server graphics-test-client)
     target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Werror)
 endforeach()
@@ -198,7 +198,7 @@ set_tests_properties(graphics-mappings PROPERTIES TIMEOUT 20)
 # Host allocations sit below those wrappers at the syscall boundary.
 # GRAPHICS_SHM_DIR may point to a copy of the adapter's sources, so a
 # mutation check can change the copy and leave the tree alone.
-set(GRAPHICS_SHM_DIR ${VALI_ROOT}/modules/graphics/shm CACHE PATH "Sources of the SHM storage adapter")
+set(GRAPHICS_SHM_DIR ${VALI_ROOT}/librt/libddk/graphics-shm CACHE PATH "Sources of the SHM storage adapter")
 add_subdirectory(${GRAPHICS_SHM_DIR} ${CMAKE_CURRENT_BINARY_DIR}/shm)
 # memory_host.c stands in for the libos memory calls of the board test
 # program's cache tests, and answers memory queries from the SHM model.
@@ -213,25 +213,25 @@ set_source_files_properties(handle_host_os.c PROPERTIES
 target_compile_options(graphics-host-shm PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int
     -Wall -Wextra -Werror -UNDEBUG)
-target_compile_options(graphics-shm PRIVATE -Wall -Wextra -Werror)
+target_compile_options(ddk-graphics-shm PRIVATE -Wall -Wextra -Werror)
 # Device storage (device_storage.c) includes the DDK's DMA header, which needs
 # the same host settings as the libos sources above. Its DMACreateStorage
 # comes from the host DMA model (dma_host.c) in the programs that create
 # device storage.
-target_include_directories(graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/include)
-target_compile_definitions(graphics-shm PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
-target_compile_options(graphics-shm PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
+target_include_directories(ddk-graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(ddk-graphics-shm PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_compile_options(ddk-graphics-shm PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_link_libraries(graphics-host-shm PUBLIC graphics-host-sync graphics-host-handles)
 
 add_executable(graphics-shm-test shm_test.c)
 target_link_libraries(graphics-shm-test PRIVATE
-    graphics-test-backend graphics-shm graphics-host-shm)
+    graphics-test-backend ddk-graphics-shm graphics-host-shm)
 target_compile_options(graphics-shm-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-shm COMMAND graphics-shm-test)
 set_tests_properties(graphics-shm PROPERTIES TIMEOUT 20)
 
 # The same wire/client test also runs with the native SHM storage adapter.
-target_link_libraries(graphics-test-server PRIVATE graphics-shm graphics-host-shm)
+target_link_libraries(graphics-test-server PRIVATE ddk-graphics-shm graphics-host-shm)
 add_test(NAME graphics-shm-process-clients
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/process_test.py
         $<TARGET_FILE:graphics-test-server> $<TARGET_FILE:graphics-test-client> --shm)
@@ -245,19 +245,19 @@ target_compile_options(graphics-view-client PRIVATE -Wall -Wextra -Werror -UNDEB
 
 add_executable(graphics-client-view-test client_view_test.c)
 target_link_libraries(graphics-client-view-test PRIVATE
-    graphics-job-fixture graphics-shm graphics-view-client graphics-host-shm)
+    graphics-job-fixture ddk-graphics-shm graphics-view-client graphics-host-shm)
 target_compile_options(graphics-client-view-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-client-views COMMAND graphics-client-view-test)
 
 add_executable(graphics-client-view-job-test client_view_job_test.c)
 target_link_libraries(graphics-client-view-job-test PRIVATE
-    graphics-job-fixture graphics-shm graphics-view-client graphics-host-shm)
+    graphics-job-fixture ddk-graphics-shm graphics-view-client graphics-host-shm)
 target_compile_options(graphics-client-view-job-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-client-view-jobs COMMAND graphics-client-view-job-test)
 
 add_executable(graphics-protocol-client-views-test protocol_client_views_test.c)
 target_link_libraries(graphics-protocol-client-views-test PRIVATE graphics-host-transport
-    graphics-test-backend graphics-test-protocol graphics-shm graphics-view-client graphics-host-shm)
+    graphics-test-backend graphics-test-protocol ddk-graphics-shm graphics-view-client graphics-host-shm)
 target_compile_options(graphics-protocol-client-views-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-protocol-client-views COMMAND graphics-protocol-client-views-test)
 set_tests_properties(graphics-client-views graphics-client-view-jobs graphics-protocol-client-views PROPERTIES TIMEOUT 20)
@@ -265,7 +265,7 @@ set_tests_properties(graphics-client-views graphics-client-view-jobs graphics-pr
 # Imported buffers (import_buffer). An exporter runs as its own security
 # group and shares storage through the real libos SHM and grant functions.
 add_executable(graphics-import-test import_test.c)
-target_link_libraries(graphics-import-test PRIVATE graphics-job-fixture graphics-shm graphics-host-shm)
+target_link_libraries(graphics-import-test PRIVATE graphics-job-fixture ddk-graphics-shm graphics-host-shm)
 target_compile_options(graphics-import-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-import COMMAND graphics-import-test)
 set_tests_properties(graphics-import PROPERTIES TIMEOUT 20)
@@ -281,7 +281,7 @@ set(BCM_DISPLAY_MODULE_DIR ${VALI_ROOT}/modules/graphics/bcm-display/module CACH
     "Sources of the bcm-display module")
 add_executable(graphics-progress-record-test progress_record_test.c ${BCM_DISPLAY_MODULE_DIR}/record_futex.c)
 target_include_directories(graphics-progress-record-test PRIVATE ${BCM_DISPLAY_MODULE_DIR})
-target_link_libraries(graphics-progress-record-test PRIVATE graphics-wait-fixture graphics-shm graphics-host-shm)
+target_link_libraries(graphics-progress-record-test PRIVATE graphics-wait-fixture ddk-graphics-shm graphics-host-shm)
 target_compile_options(graphics-progress-record-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-progress-record COMMAND graphics-progress-record-test)
 set_tests_properties(graphics-progress-record PROPERTIES TIMEOUT 20)
@@ -290,7 +290,7 @@ set_tests_properties(graphics-progress-record PROPERTIES TIMEOUT 20)
 # the test backend, and a buffer larger than 16 MiB in native SHM storage.
 add_executable(graphics-buffer-limits-test buffer_limits_test.c)
 target_link_libraries(graphics-buffer-limits-test PRIVATE
-    graphics-job-fixture graphics-shm graphics-view-client graphics-host-shm)
+    graphics-job-fixture ddk-graphics-shm graphics-view-client graphics-host-shm)
 target_compile_options(graphics-buffer-limits-test PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME graphics-buffer-limits COMMAND graphics-buffer-limits-test)
 set_tests_properties(graphics-buffer-limits PROPERTIES TIMEOUT 60)
@@ -406,12 +406,12 @@ target_compile_options(graphics-v3d-hardware PUBLIC -idirafter ${VALI_ROOT}/libr
 target_compile_options(graphics-v3d-hardware PRIVATE -Wall -Wextra -Werror)
 # The hardware library links graphics-shm. Its libos SHM calls come from the
 # host SHM model here, which must follow it on the link line.
-target_link_libraries(graphics-shm PUBLIC graphics-host-shm)
+target_link_libraries(ddk-graphics-shm PUBLIC graphics-host-shm)
 add_library(graphics-v3d-model STATIC v3d_model.c dma_host.c)
 target_link_libraries(graphics-v3d-model PUBLIC graphics-v3d-hardware graphics-host-shm)
 target_compile_options(graphics-v3d-model PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_library(graphics-v3d-hardware-fixture STATIC v3d_hardware_fixture.c)
-target_link_libraries(graphics-v3d-hardware-fixture PUBLIC graphics-v3d-model graphics-v3d-double graphics-shm
+target_link_libraries(graphics-v3d-hardware-fixture PUBLIC graphics-v3d-model graphics-v3d-double ddk-graphics-shm
     graphics-view-client)
 target_compile_options(graphics-v3d-hardware-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 
@@ -434,17 +434,17 @@ set(V3D_MODULE_DIR ${VALI_ROOT}/modules/graphics/v3d/module CACHE PATH "Sources 
 # module uses too (modules/graphics/session-handle), built unchanged. Its
 # kernel calls come from handle_host_os.c. SESSION_HANDLE_DIR may point to a
 # copy of its sources.
-set(SESSION_HANDLE_DIR ${VALI_ROOT}/modules/graphics/session-handle CACHE PATH "Sources of the session handle service")
+set(SESSION_HANDLE_DIR ${VALI_ROOT}/librt/libddk/session-handle CACHE PATH "Sources of the session handle service")
 add_subdirectory(${SESSION_HANDLE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/session-handle)
-target_include_directories(session-handle PRIVATE ${VALI_ROOT}/librt/libddk/include)
-target_compile_definitions(session-handle PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
+target_include_directories(ddk-session-handle PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_compile_definitions(ddk-session-handle PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 # internal/_tls.h needs struct tm, and the queue wait needs the event flags of
 # the Vali ioset.h. testing/include holds a stand-in with the same include
 # guard that only declares the structure, so the Vali header comes first.
 set(VALI_IOSET_OPTIONS "SHELL:-include time.h" "SHELL:-include ${VALI_ROOT}/librt/libc/include/ioset.h")
-target_compile_options(session-handle PRIVATE -Wall -Wextra -Werror ${VALI_IOSET_OPTIONS}
+target_compile_options(ddk-session-handle PRIVATE -Wall -Wextra -Werror ${VALI_IOSET_OPTIONS}
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
-target_link_libraries(session-handle PUBLIC graphics-host-shm)
+target_link_libraries(ddk-session-handle PUBLIC graphics-host-shm)
 
 add_library(graphics-v3d-module STATIC
     ${V3D_MODULE_DIR}/interrupt.c
@@ -452,11 +452,11 @@ add_library(graphics-v3d-module STATIC
     ${V3D_MODULE_DIR}/service.c
     ${V3D_MODULE_DIR}/session_handle.c)
 target_include_directories(graphics-v3d-module PUBLIC ${V3D_MODULE_DIR})
-target_link_libraries(graphics-v3d-module PUBLIC graphics-v3d-hardware graphics-common session-handle)
+target_link_libraries(graphics-v3d-module PUBLIC graphics-v3d-hardware ddk-graphics ddk-session-handle)
 target_compile_options(graphics-v3d-module PRIVATE -Wall -Wextra -Werror)
 add_library(graphics-v3d-module-fixture STATIC v3d_module_host.c v3d_module_fixture.c)
 target_link_libraries(graphics-v3d-module-fixture PUBLIC graphics-v3d-module graphics-v3d-model
-    graphics-v3d-double graphics-shm graphics-host-transport)
+    graphics-v3d-double ddk-graphics-shm graphics-host-transport)
 target_compile_options(graphics-v3d-module-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 
 foreach(TEST start interrupt service reset session)
@@ -520,7 +520,7 @@ target_link_libraries(graphics-v3d-vali-mesa PUBLIC Threads::Threads)
 
 add_library(graphics-v3d-vali-fixture STATIC v3d_vali_fixture.c)
 target_link_libraries(graphics-v3d-vali-fixture PUBLIC graphics-v3d-vali graphics-host-transport
-    graphics-test-backend graphics-test-protocol graphics-shm graphics-host-shm graphics-v3d-double
+    graphics-test-backend graphics-test-protocol ddk-graphics-shm graphics-host-shm graphics-v3d-double
     graphics-v3d-model)
 target_compile_options(graphics-v3d-vali-fixture PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 # The fixture writes wrong answers into five replies of the service, between

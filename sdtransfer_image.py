@@ -189,7 +189,8 @@ class Program:
 
 PROGRAMS = {
     'sdtransfer': Program('sdtransfer', ('pattern.c', 'sdtransfer.c'), 'TRANSFER_ARGUMENTS'),
-    'sdtiming': Program('sdtiming', ('statistics.c', 'sdtiming.c'), 'TIMING_ARGUMENTS'),
+    'sdtiming': Program('sdtiming', ('statistics.c', 'sdtiming.c'), 'TIMING_ARGUMENTS',
+                        protocol_sources=('sys_file_service_client.c',)),
     # The V3D board test takes no arguments. The graphics clients are in no
     # library of the OS build, so the program compiles them itself.
     'v3dtest': Program('v3dtest', ('test_run.c', 'test_calls.c', 'test_views.c', 'render_list.c', 'clear.c',
@@ -267,9 +268,9 @@ VIOARR_CLIENT_DIRECTORY = ROOT / 'testing/target/vioarrclient'
 DISPLAY_OVERLAYS = (('pi4', 'vali-display-pi4'), ('pi5', 'vali-display-pi5'))
 
 # Libraries a service links against, as in the link line of the services
-# in the OS build (for example build/<arch>/services/served). libddk.lib
-# holds StorageTransfer and the sys_file client that sdtiming calls.
-LINK_LIBRARIES = ('libddk.lib', 'libds.lib', 'librt.lib', 'gracht.dll.lib', 'c.dll.lib')
+# in the OS build (for example build/<arch>/services/served). ddk-storage.lib
+# holds StorageTransfer and StorageFlush.
+LINK_LIBRARIES = ('ddk-storage.lib', 'ddk-system.lib', 'libds.lib', 'librt.lib', 'gracht.dll.lib', 'c.dll.lib')
 
 # Seconds mkvafs may take. Compressing the normal ramdisk takes seconds, but
 # aplib, the only compression the ramdisk reader knows, is slow on large

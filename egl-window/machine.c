@@ -18,7 +18,7 @@
  */
 
 #include <assert.h>
-#include <display/service.h>
+#include <ddk/display/service.h>
 #include <gracht/server.h>
 #include <stdarg.h>
 #include <stdio.h>

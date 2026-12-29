@@ -18,13 +18,13 @@
  * modules/storage/sdhci/adma.c is built against plain memory. Every check
  * reads the encoded table bytes directly, so a wrong byte order, length or
  * attribute fails even when the return code is right. The response field
- * helper from modules/storage/sd/host.h is checked here as well.
+ * helper from librt/libddk/sd/include/ddk/sd/host.h is checked here as well.
  */
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "sd/host.h"
+#include <ddk/sd/host.h>
 #include "sdhci/adma.h"
 
 #define PAGE_SIZE      4096U

@@ -1,7 +1,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "../../modules/eth/common/phy.h"
+#include <ddk/eth/phy.h>
 
 struct __PhyModel {
     uint16_t Registers[32];

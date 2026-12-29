@@ -30,7 +30,6 @@
  */
 #include <arch/mmu.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <x86/memory.h>
 #include <x86/usercopy.h>
@@ -218,10 +217,10 @@ size_t GetMemorySpacePageSize(void) { return PAGE_SIZE; }
 void LogEnterPanicMode(void) { }
 oserr_t ArchThreadContextDump(Context_t* context) { (void)context; return OS_EOK; }
 MemorySpace_t* ThreadMemorySpace(Thread_t* thread) { (void)thread; abort(); }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; abort(); }
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; abort(); }
 oserr_t DebugSingleStep(Context_t* context) { (void)context; abort(); }
 oserr_t DebugBreakpoint(Context_t* context) { (void)context; abort(); }
-bool TssUpdateOnFault(Context_t* context, PlatformCpuCoreBlock_t* block, const uint8_t* ioMap)
+bool TssUpdateOnFault(Context_t* context, ArchCpuCoreBlock_t* block, const uint8_t* ioMap)
 { (void)context; (void)block; (void)ioMap; abort(); }
 void ArchMmuSyncCode(MemorySpace_t* space, vaddr_t address, size_t length) { (void)space; (void)address; (void)length; abort(); }
 void* LookupGlobalHandle(uuid_t handle, HandleType_t type) { (void)handle; (void)type; return &g_context; }
@@ -347,7 +346,7 @@ DebugPageFault(
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     void*  start,
     size_t length)
 {

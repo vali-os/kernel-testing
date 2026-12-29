@@ -799,7 +799,7 @@ DOMAIN_REQUESTER_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) requester 
 DOMAIN_DEVICE_LINE = re.compile(r'__LogCreatedDomain: domain (\d+) serves device (\d+)')
 
 # The virtio driver's refusal of a disk without ACCESS_PLATFORM behind a
-# translating IOMMU (modules/virtio/common/pci.c).
+# translating IOMMU (librt/libddk/virtio/pci.c).
 VIRTIO_ACCESS_PLATFORM_REFUSAL = ('refusing the device. Its DMA is translated, but it does not offer '
                                   'ACCESS_PLATFORM')
 
@@ -815,7 +815,7 @@ GIC_ERROR = re.compile(r'^(ITS[ :]|(its_\w+|gicv3_\w+|gic[dr]_\w+|process_\w+|do
 # The kernel's line for each PCI function that gets a message controller
 # through the GICv3 ITS (kernel/arch/aarch64/acpi/its-pci.c), its line for
 # each device the ITS maps on its first message (its-device.c), and libddk's
-# line for the interrupt mode a driver selected (librt/libddk/interrupts/pci.c).
+# line for the interrupt mode a driver selected (librt/libddk/system/interrupts/pci.c).
 ITS_FUNCTION_LINE = re.compile(r'GICv3 ITS PCI function: segment=(\d+) requester=([0-9a-f]{4}) its=(\d+) '
                                r'device-id=(\d+) controller=(\d+) doorbell=(\w+)')
 ITS_DEVICE_MAPPED_LINE = re.compile(r'GICv3 ITS device mapped: id=(\d+) device-id=(\d+) ')

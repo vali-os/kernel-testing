@@ -11,14 +11,14 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "modules/serial/i2c/designware"
 # The shared I2C library, which serves the contract for the driver.
-LIBRARY = ROOT / "modules/serial/i2c/common"
+LIBRARY = ROOT / "librt/libddk/i2c"
 # Driver sources linked into the test.
 TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "main.c", "timing.c", "transfer.c")
 LIBRARY_SOURCES = ("i2c-controller.c", "i2c-service.c")
 # Sources that must also build for every Vali target.
 TARGET_SOURCES = TEST_SOURCES
 HEADERS = ("designware-i2c.h", "engine.h", "interrupt.h", "registers.h", "timing.h", "transfer.h")
-LIBRARY_HEADERS = ("i2c-controller.h",)
+LIBRARY_HEADERS = ("include/ddk/i2c/i2c-controller.h",)
 
 # Each mutation must make an assertion in designware_i2c_test.c fail.
 MUTATIONS = (
@@ -186,7 +186,7 @@ def check_headers(flags, output):
         probe = output / "header_probe.c"
         include = '#include "' + str(header) + '"\n'
         probe.write_text(include + include + "int main(void) { return 0; }\n")
-        subprocess.run(flags + ["-I" + str(LIBRARY), "-fsyntax-only", str(probe)], check=True)
+        subprocess.run(flags + ["-I" + str(LIBRARY / "include"), "-fsyntax-only", str(probe)], check=True)
         print("Header compiles alone and twice:", header.name, flush=True)
 
 
@@ -227,7 +227,7 @@ def cross_compile(output, generated):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-isystem", str(generated), "-I" + str(LIBRARY)]
+    includes = ["-isystem", str(generated), "-I" + str(LIBRARY / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include", "librt/libusb/include")]
@@ -263,7 +263,7 @@ def reject_handler_mutations(output, generated):
         print("Vali compiler not found, handler mutations skipped:", compiler, flush=True)
         return
     flags = [compiler, "--target=amd64-uml-vali", "-std=gnu11", "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",
-             "-isystem", str(generated), "-I" + str(DRIVER), "-I" + str(LIBRARY)]
+             "-isystem", str(generated), "-I" + str(DRIVER), "-I" + str(LIBRARY / "include")]
     flags += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include", "librt/libds/include",
         "librt/libgracht/include", "librt/libusb/include")]
@@ -284,17 +284,17 @@ def reject_handler_mutations(output, generated):
 def run_test(flags, tree, generated, binary, environment):
     sources = [str(ROOT / "testing/designware_i2c_test.c")]
     sources += [str(tree / "designware" / source) for source in TEST_SOURCES]
-    sources += [str(tree / "common" / source) for source in LIBRARY_SOURCES]
+    sources += [str((LIBRARY if tree == DRIVER.parent else tree / "common") / source) for source in LIBRARY_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
     # The builders and readers of an evaluation, used by the driver and by the test's
     # answer.
-    sources.append(str(ROOT / "librt/libddk/devices/acpi-evaluate.c"))
+    sources.append(str(ROOT / "librt/libddk/system/devices/acpi-evaluate.c"))
     # The generated bindings are not held to the driver's warning rules.
     for name in ("ctt_i2c_service_client", "ctt_i2c_service_server", "ctt_driver_service_server"):
         objectFile = binary.parent / (name + ".o")
         subprocess.run(flags + ["-w", "-c", str(generated / (name + ".c")), "-o", str(objectFile)], check=True)
         sources.append(str(objectFile))
-    includes = ["-I" + str(tree / "designware"), "-I" + str(tree / "common")]
+    includes = ["-I" + str(tree / "designware"), "-I" + str(LIBRARY / "include" if tree == DRIVER.parent else tree / "common/include")]
     subprocess.run(flags + includes + sources + ["-o", str(binary)], check=True)
     # Core files of a crashing test go to the temporary directory, if any.
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=120,

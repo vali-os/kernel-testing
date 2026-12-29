@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../../modules/eth/common/netadapter-private.h"
+#include "../../librt/libddk/eth/netadapter-private.h"
 #include <os/convert/grants.h>
 #include <os/usched/mutex.h>
 

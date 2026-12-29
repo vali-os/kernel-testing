@@ -22,13 +22,13 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -D__time64_t=int64_t -DNDEBUG -DVALI -Wno-macro-redefined -Wno-unused-command-line-argument
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include \
-               services/deviced services/deviced/include; do
+               librt/libddk/include librt/libddk/sd/include librt/libds/include librt/libgracht/include \
+               librt/libacpi/source/include services/deviced services/deviced/include; do
     flags+=(-I "$root/$include")
 done
 for source in services/deviced/firmware/tree/node.c services/deviced/firmware/bindings/regulators.c \
-              librt/libddk/devices/supply.c librt/libddk/devices/clock.c librt/libddk/devices/firmware-node.c \
-              modules/storage/sd/firmware.c; do
+              librt/libddk/system/devices/supply.c librt/libddk/system/devices/clock.c librt/libddk/system/devices/firmware-node.c \
+              librt/libddk/sd/firmware.c; do
     clang "${flags[@]}" -fsyntax-only "$root/$source"
 done
 
@@ -95,23 +95,23 @@ import sys
 root = Path(sys.argv[1])
 output = Path(sys.argv[2])
 mutations = {
-    "sd-allow-contradiction": ("modules/storage/sd/firmware.c",
+    "sd-allow-contradiction": ("librt/libddk/sd/firmware.c",
                                "if (((flags & __SLOT_NON_REMOVABLE) && (cdPresent || (flags & __SLOT_BROKEN_CD))) ||\n"
                                "        ((flags & __SLOT_BROKEN_CD) && cdPresent)) {",
                                "if (0) {"),
-    "sd-width-absent-filled-in": ("modules/storage/sd/firmware.c",
+    "sd-width-absent-filled-in": ("librt/libddk/sd/firmware.c",
                                   "        *busWidth = 0;", "        *busWidth = 4;"),
-    "sd-ignore-function": ("modules/storage/sd/firmware.c",
+    "sd-ignore-function": ("librt/libddk/sd/firmware.c",
                            "            *role = SDFirmwareRoleSdio;", "            *role = SDFirmwareRoleMemory;"),
-    "sd-disabled-function": ("modules/storage/sd/firmware.c",
+    "sd-disabled-function": ("librt/libddk/sd/firmware.c",
                              "if ((child.Flags & DEVICE_FIRMWARE_CHILD_ENABLED) && (child.Flags & DEVICE_FIRMWARE_CHILD_HAS_REG)) {",
                              "if (child.Flags & DEVICE_FIRMWARE_CHILD_HAS_REG) {"),
-    "sd-second-line": ("modules/storage/sd/firmware.c",
+    "sd-second-line": ("librt/libddk/sd/firmware.c",
                        "    if (length != __GPIO_ENTRY_SIZE) {", "    if (0) {"),
-    "sd-hs400-property-ignored": ("modules/storage/sd/firmware.c",
+    "sd-hs400-property-ignored": ("librt/libddk/sd/firmware.c",
                                   "    { \"mmc-hs400-1_8v\",            SD_FIRMWARE_TIMING_MMC_HS400_1V8 },",
                                   "    { \"mmc-hs400-1_8v\",            0 },"),
-    "sd-strobe-property-ignored": ("modules/storage/sd/firmware.c",
+    "sd-strobe-property-ignored": ("librt/libddk/sd/firmware.c",
                                    "    { \"mmc-hs400-enhanced-strobe\", SD_FIRMWARE_TIMING_MMC_HS400_STROBE }",
                                    "    { \"mmc-hs400-enhanced-strobe\", 0 }"),
     "plan-gpio-line-unchecked": ("services/deviced/firmware/bindings/dependencies.c",
@@ -192,7 +192,7 @@ PYTHON
         # The mutated copy lives in the temporary directory, so the headers next
         # to the original source are searched first. kernel/include has a
         # firmware.h of its own, which must not hide the SD module's.
-        clang -I "$root/modules/storage/sd" "${flags[@]}" \
+        clang -I "$root/librt/libddk/sd/include" "${flags[@]}" \
             "-D$macro=\"$temporary/$mutation.c\"" \
             "$root/testing/firmware/supply_decode_test.c" "$root/librt/libfdt/parser.c" -o "$temporary/$mutation"
         if "$temporary/$mutation" synthetic "$temporary/supply.dtb" > "$temporary/$mutation.log" 2>&1; then

@@ -11,7 +11,7 @@
 #include <drm-uapi/v3d_drm.h>
 #include <v3d_vali.h>
 #include <v3d_vali_convert.h>
-#include <graphics/shm_storage.h>
+#include <ddk/graphics/shm_storage.h>
 #include <graphics/v3d_protocol.h>
 #include <os/memory.h>
 #include <aio.h>

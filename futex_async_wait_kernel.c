@@ -3,6 +3,7 @@
  * calls (kernel/api/sync.c), the futex (kernel/sync/futex.c) and the wait records
  * (kernel/sync/async_queue.c) are real. This file replaces what they call.
  */
+#include <arch/cpu.h>
 #include <async_queue.h>
 #include <component/cpu.h>
 #include <futex.h>
@@ -34,7 +35,7 @@ irqstate_t         ArchIrqStateRestore(irqstate_t state) { return state; }
 void               SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void               SpinlockAcquireIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 1) == 0); }
 void               SpinlockReleaseIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 0) == 1); }
-uuid_t             ArchGetProcessorCoreId(void) { return 0; }
+uuid_t             ArchProcessorCoreId(void) { return 0; }
 void               ArchThreadYield(void) { assert(!"no thread sleeps in this test"); }
 Thread_t*          CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
 SystemCpuCore_t*   GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }

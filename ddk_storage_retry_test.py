@@ -31,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix='vali-ddk-storage-retry-') as directory:
     subprocess.run(command, check=True)
     subprocess.run([binary], check=True)
     if args.mutation_check:
-        source = ROOT / 'librt/libddk/services/storage.c'
+        source = ROOT / 'librt/libddk/storage/transfer.c'
         for before, after, reason in (
             ('#define STORAGE_BUSY_RETRY_COUNT    50', '#define STORAGE_BUSY_RETRY_COUNT    49',
              'one retry too few'),

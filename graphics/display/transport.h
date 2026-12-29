@@ -24,7 +24,7 @@
 #ifndef __DISPLAY_TEST_TRANSPORT_H__
 #define __DISPLAY_TEST_TRANSPORT_H__
 
-#include <display/protocol.h>
+#include <ddk/display/protocol.h>
 #include <gracht/client.h>
 
 /**

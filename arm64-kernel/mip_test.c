@@ -2,7 +2,7 @@
 // Model the ARM GIC's full ID space even when running under x64 ASan.
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
-#include <arch/platform.h>
+#include <arch/types.h>
 #undef MAX_SUPPORTED_INTERRUPTS
 #define MAX_SUPPORTED_INTERRUPTS 1020
 #define main InterruptRegressionMain

@@ -155,7 +155,7 @@ static int                  g_lockIsStuck;
 static uint8_t              g_lineCores[SERIAL_LINES_MAX];
 static size_t               g_lineCount;
 
-// Whether this CPU is inside SerialPutCharacter, and the message that is logged
+// Whether this CPU is inside ArchConsoleSerialPutChar, and the message that is logged
 // from there, once.
 static _Thread_local int    g_isInSerial;
 static const char*          g_nestedMessage;
@@ -275,13 +275,13 @@ __AfterChange(
 }
 
 BootTerminal_t*
-VideoGetTerminal(void)
+ArchConsoleGetTerminal(void)
 {
     return &g_terminal;
 }
 
 void
-SerialPutCharacter(
+ArchConsoleSerialPutChar(
         _In_ int character)
 {
     // Outside panic mode the printing CPU runs with interrupts disabled, so it
@@ -311,7 +311,7 @@ SerialPutCharacter(
 }
 
 oserr_t
-SerialPortInitialize(void)
+ArchConsoleSerialInitialize(void)
 {
     return OS_EOK;
 }
@@ -324,7 +324,7 @@ SystemTimerGetTimestamp(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return g_coreId;
 }

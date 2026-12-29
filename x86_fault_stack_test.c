@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/idt.h>
 #include <x86/idt_stubs.h>

@@ -8,7 +8,7 @@
 #ifndef __EDID_TEST_BUILDER_H__
 #define __EDID_TEST_BUILDER_H__
 
-#include <edid/edid.h>
+#include <ddk/edid/edid.h>
 
 // Descriptor tags of block 0.
 #define TEST_TAG_NAME              0xFCU

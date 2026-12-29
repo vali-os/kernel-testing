@@ -42,7 +42,7 @@ TESTS = (
         ("zero timeout does not wait forever",
          "if (timeout != 0 && waited >= timeout) {", "if (waited >= timeout) {"),
     )),
-    ("ddk_device_test", "librt/libddk/devices/device.c", "DDK_DEVICE_SOURCE", (
+    ("ddk_device_test", "librt/libddk/system/devices/device.c", "DDK_DEVICE_SOURCE", (
         ("registration result read after a failed send",
          '        ERROR("DeviceRegister: send failed: %i", status);\n        return UUID_INVALID;\n', ""),
         ("registration result read after a failed wait",
@@ -68,7 +68,7 @@ TESTS = (
          '        WARNING("DeviceUnregister: device %u decode failed: %i", deviceId, status);\n'
          '        return OS_EOK;\n'),
     )),
-    ("ddk_deviceio_test", "librt/libddk/io/deviceio.c", "DDK_DEVICEIO_SOURCE", (
+    ("ddk_deviceio_test", "librt/libddk/system/io/deviceio.c", "DDK_DEVICEIO_SOURCE", (
         ("16-bit write widened to 32 bits",
          "*(volatile uint16_t*)address = (uint16_t)(value & 0xFFFF);",
          "*(volatile uint32_t*)address = (uint32_t)(value & 0xFFFF);"),

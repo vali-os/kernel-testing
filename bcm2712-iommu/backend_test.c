@@ -18,6 +18,7 @@
  * BCM2712 IOMMU backend.
  */
 
+#include <arch/iommu.h>
 #include "model.h"
 #include "dt_fixtures.h"
 #include <dma/iommu.h>

@@ -9,6 +9,7 @@
  * records which thread a wake reached and lets it return from its wait. A
  * thread that times out is ready before a wake finds it (see __TimeOut).
  */
+#include <arch/cpu.h>
 #include <async_queue.h>
 #include <futex.h>
 #include <handles/types.h>
@@ -98,7 +99,7 @@ void SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void SpinlockAcquireIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 1) == 0); }
 void SpinlockReleaseIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 0) == 1); }
 
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }
 Thread_t* CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
 uuid_t ThreadCurrentHandle(void) { return (uuid_t)g_turn; }

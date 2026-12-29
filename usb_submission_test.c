@@ -1,11 +1,11 @@
 // Submission and cleanup run on yielding service jobs. Exercise the real manager
 // and RPC entry points with cancellation injected inside attachment and handoff.
-#include "../modules/serial/usb/common/hci.h"
+#include <ddk/usb-hci/hci.h>
 #define UsbManagerGetController __UnusedGetController
-#include "../modules/serial/usb/common/manager.c"
+#include "../librt/libddk/usb-hci/manager.c"
 #include "usb_pipe_none.inc"
 #undef UsbManagerGetController
-#include "../modules/serial/usb/common/transfer/transfer.c"
+#include "../librt/libddk/usb-hci/transfer/transfer.c"
 #include "../librt/libds/list.c"
 #include <stdio.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)

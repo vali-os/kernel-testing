@@ -1,7 +1,7 @@
 #define __need_minmax
 #define __TRACE
 #include <stdlib.h>
-#include "../modules/serial/usb/common/hci.h"
+#include <ddk/usb-hci/hci.h>
 
 static oserr_t __TestElementsNeeded(UsbManagerTransfer_t*, uint32_t,
     enum USBTransferDirection, int*);
@@ -13,7 +13,7 @@ static void* __TestReallocate(void* memory, size_t length);
 // Real xHCI element/ring code and common DMA preparation with translated addresses.
 #define HCITransferElementsNeeded __TestElementsNeeded
 #define HCITransferElementFill __TestElementFill
-#include "../modules/serial/usb/common/transfer/dma.c"
+#include "../librt/libddk/usb-hci/transfer/dma.c"
 #undef HCITransferElementsNeeded
 #undef HCITransferElementFill
 #include "../modules/serial/usb/xhci/transfer.c"
@@ -49,7 +49,7 @@ static oserr_t __FixtureControllerDestroy(UsbManagerController_t* controller);
 #undef DMAOpen
 #undef XhciQueueInitialize
 #undef UsbManagerRegisterController
-#include "../modules/serial/usb/common/scheduler/settings.c"
+#include "../librt/libddk/usb-hci/scheduler/settings.c"
 #include "../librt/libds/list.c"
 #undef realloc
 #include <stdio.h>

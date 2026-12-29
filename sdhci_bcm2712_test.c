@@ -43,8 +43,8 @@
  */
 
 #include "sdhci_fake_host.inc"
-#include "sd/card.h"
-#include "sd/mmc_commands.h"
+#include <ddk/sd/card.h>
+#include <ddk/sd/mmc_commands.h>
 #include "sdhci/tuning.h"
 #include "sdhci/variants/bcm2712.h"
 

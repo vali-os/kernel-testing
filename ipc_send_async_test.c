@@ -9,6 +9,7 @@
  * the send again, as IPCContextSend in librt/libos/ipc.c does. No send may fork
  * its thread, and a message must arrive once.
  */
+#include <arch/cpu.h>
 #include <async_queue.h>
 #include <component/cpu.h>
 #include <component/timer.h>
@@ -65,7 +66,7 @@ irqstate_t    ArchIrqStateDisable(void) { return 0; }
 irqstate_t    ArchIrqStateRestore(irqstate_t state) { return state; }
 void          SpinlockConstruct(Spinlock_t* lock) { memset(lock, 0, sizeof(*lock)); }
 void          SpinlockReleaseIrq(Spinlock_t* lock) { assert(atomic_exchange(&lock->Current, 0) == 1); }
-uuid_t        ArchGetProcessorCoreId(void) { return 0; }
+uuid_t        ArchProcessorCoreId(void) { return 0; }
 Thread_t*     CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
 oserr_t       SchedulerGetTimeoutReason(void) { return OS_EOK; }
 MemorySpace_t* GetCurrentMemorySpace(void) { return &g_space; }

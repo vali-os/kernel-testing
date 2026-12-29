@@ -28,6 +28,7 @@
  *
  * Each rule has a name. A broken rule prints one line, "FAIL <name>: ...".
  */
+#include <x86/layout.h>
 #include <arch/mmu.h>
 #include <arch/x86/arch.h>
 #include <x86/cpu.h>
@@ -374,10 +375,10 @@ void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void
 void DebugPanic(int scope, Context_t* context, const char* message, ...)
 { (void)scope; (void)context; printf("the kernel stopped: %s\n", message); exit(3); }
 
-// The boot core. MmuLoadKernel sets the address aside where it zeroes pages.
-static PlatformCpuCoreBlock_t g_bootBlock;
+// The boot core. ArchMmuLoadKernel sets the address aside where it zeroes pages.
+static ArchCpuCoreBlock_t g_bootBlock;
 uuid_t CpuCoreId(SystemCpuCore_t* core) { (void)core; return 0; }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core)
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core)
 {
     if (core != g_machine.Processor.Cores) {
         printf("FAIL boot: the block of another core is used\n");
@@ -708,7 +709,7 @@ __TestClone(void)
 
     memset(&g_child, 0, sizeof(g_child));
     g_child.ParentHandle = 1;
-    EXPECT("clone", MmuCloneVirtualSpace(&g_parent, &g_child, 1) == OS_EOK);
+    EXPECT("clone", ArchMmuCloneVirtualSpace(&g_parent, &g_child, 1) == OS_EOK);
     for (int i = 0; i < PAGES; i++) {
         uintptr_t page = USER_RANGE + i * PAGE_SIZE;
         EXPECT_ENTRY("clone", __EntryOf(&g_child, page), __EntryOf(&g_parent, page));
@@ -731,7 +732,7 @@ __TestClone(void)
 
     g_case = "end of a clone";
     g_freedCount = 0;
-    EXPECT("destroy", MmuDestroyVirtualSpace(&g_child) == OS_EOK);
+    EXPECT("destroy", ArchMmuDestroyVirtualSpace(&g_child) == OS_EOK);
     EXPECT("destroy", g_freedCount == 2 && g_freed[0] == TLS_FRAME && g_freed[1] == own);
     EXPECT("destroy", __CountChunks() == chunks);
     __CheckFrames(&g_parent, USER_RANGE);
@@ -739,7 +740,7 @@ __TestClone(void)
     // The end of the process frees the pages that it still has.
     g_case = "end of a process";
     g_freedCount = 0;
-    EXPECT("destroy", MmuDestroyVirtualSpace(&g_parent) == OS_EOK);
+    EXPECT("destroy", ArchMmuDestroyVirtualSpace(&g_parent) == OS_EOK);
     EXPECT("destroy", g_freedCount == PAGES + 1 && g_freed[0] == TLS_FRAME);
     for (int i = 0; i < PAGES; i++) {
         EXPECT("destroy", g_freed[1 + i] == g_frames[i]);
@@ -790,7 +791,7 @@ __TestBoot(void)
     boot.ConfigurationEntrySize  = 24;
     boot.Ramdisk.Data           = BOOT_BASE + 0x100000;
     boot.Ramdisk.Length         = 3 * PAGE_SIZE;
-    EXPECT("boot", MmuLoadKernel(&g_kernel, &boot, mappings) == OS_EOK);
+    EXPECT("boot", ArchMmuLoadKernel(&g_kernel, &boot, mappings) == OS_EOK);
     EXPECT("boot", g_loadedCr3 == g_kernel.PlatformData.Cr3PhysicalAddress);
     EXPECT("smep-start", g_smepCalls == 1);
 
@@ -906,7 +907,7 @@ main(void)
     g_case = "first memory space of a process";
     g_parent.ParentHandle = UUID_INVALID;
     g_parent.Flags = MEMORY_SPACE_APPLICATION;
-    EXPECT("clone", MmuCloneVirtualSpace(NULL, &g_parent, 0) == OS_EOK);
+    EXPECT("clone", ArchMmuCloneVirtualSpace(NULL, &g_parent, 0) == OS_EOK);
 
     __TestNothingSetsBit();
     __TestMappings();

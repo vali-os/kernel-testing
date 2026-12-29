@@ -70,7 +70,7 @@ __NowMs(void)
 
 #define timespec_get __TestTimespecGet
 #ifndef REQUEST_WAIT_SOURCE
-#define REQUEST_WAIT_SOURCE "../../librt/libddk/ipc/request-wait.c"
+#define REQUEST_WAIT_SOURCE "../../librt/libddk/system/ipc/request-wait.c"
 #endif
 #include REQUEST_WAIT_SOURCE
 // shutdown.c prepares a power-off through the namespace code in builds with

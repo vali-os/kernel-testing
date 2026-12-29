@@ -21,7 +21,7 @@ SHUTDOWN = "services/deviced/core/shutdown.c"
 DRIVERS = "services/deviced/core/drivers.c"
 DEVICES = "services/deviced/core/devices.c"
 REQUESTS = "services/deviced/core/requests.c"
-REQUEST_WAIT = "librt/libddk/ipc/request-wait.c"
+REQUEST_WAIT = "librt/libddk/system/ipc/request-wait.c"
 
 # The steps 3 and 4 of DmDeviceDriverLost, in production order and swapped.
 DMA_STEP = (

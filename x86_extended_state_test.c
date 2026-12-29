@@ -12,9 +12,11 @@
 // host. A host without XSAVE or without AVX leaves the parts out that need it, and says so.
 //
 // x86_extended_state_test.py builds and runs this file.
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/cpu.h>
 #include <arch/interrupts.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <x86/apic.h>
 #include <x86/cpu.h>
 #include <x86/usercopy.h>
@@ -165,7 +167,7 @@ extern void ExceptionEntry(Context_t* context);
 
 // The threads of the test. A Thread_t pointer is the address of a member.
 struct ModelThread {
-    PlatformThreadBlock_t Block;
+    ArchThreadBlock_t Block;
     unsigned int          Flags;
 };
 enum { THREAD_A, THREAD_B, THREAD_KERNEL, THREAD_IDLE, THREAD_COUNT };
@@ -433,16 +435,16 @@ void OutputInitialize(void) { }
 oserr_t SmBiosInitialize(void) { return OS_EOK; }
 void _rdmsr(size_t reg, uint64_t* value) { (void)reg; *value = 0; }
 void _wrmsr(size_t reg, uint64_t* value) { (void)reg; (void)value; }
-PlatformThreadBlock_t* ThreadPlatformBlock(Thread_t* thread) { return &((struct ModelThread*)thread)->Block; }
+ArchThreadBlock_t* ThreadPlatformBlock(Thread_t* thread) { return &((struct ModelThread*)thread)->Block; }
 unsigned int ThreadFlags(Thread_t* thread) { return ((struct ModelThread*)thread)->Flags; }
 
 // ArchThreadEnter calls these for the memory space and the kernel stack.
 MemorySpace_t* ThreadMemorySpace(Thread_t* thread) { static MemorySpace_t space; (void)thread; return &space; }
 void MemorySpaceSwitch(MemorySpace_t* memorySpace) { (void)memorySpace; }
 Context_t* ThreadContext(Thread_t* thread, int context) { (void)thread; (void)context; return NULL; }
-void TssUpdateIo(PlatformCpuCoreBlock_t* block, uint8_t* ioMap) { (void)block; (void)ioMap; }
-void TssUpdateThreadStack(PlatformCpuCoreBlock_t* block, uintptr_t stack) { (void)block; (void)stack; }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
+void TssUpdateIo(ArchCpuCoreBlock_t* block, uint8_t* ioMap) { (void)block; (void)ioMap; }
+void TssUpdateThreadStack(ArchCpuCoreBlock_t* block, uintptr_t stack) { (void)block; (void)stack; }
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
 void CpuCoreSetId(SystemCpuCore_t* core, uuid_t coreId) { core->Id = coreId; }
 
 // Switches like ThreadingAdvance. The registers are in use while it runs, so it gets the
@@ -466,11 +468,11 @@ SwitchThreads(void)
 // The idle thread sets up its core when it is created.
 // The APIC of the boot core works by the time that another core starts.
 static uuid_t g_coreId;
-uuid_t ArchGetProcessorCoreId(void) { return g_coreId; }
-void CpuInvalidateMemoryCache(void* start, size_t length) { (void)start; (void)length; }
+uuid_t ArchProcessorCoreId(void) { return g_coreId; }
+void ArchMmuInvalidateTlb(void* start, size_t length) { (void)start; (void)length; }
 oserr_t ApicIsInitialized(void) { return g_coreId != 0 ? OS_EOK : OS_ENOTSUPPORTED; }
 SystemCpuCore_t* GetProcessorCore(uuid_t coreId) { (void)coreId; return NULL; }
-oserr_t TssInitialize(PlatformCpuCoreBlock_t* block) { (void)block; return OS_EOK; }
+oserr_t TssInitialize(ArchCpuCoreBlock_t* block) { (void)block; return OS_EOK; }
 
 // The exception code calls these.
 uintptr_t __getcr2(void) { return 0; }
@@ -509,7 +511,7 @@ oserr_t GetMemorySpaceAttributes(MemorySpace_t* memorySpace, vaddr_t address, si
 // No page fault is raised here.
 bool X86UserCopyHandleFault(Context_t* context, uintptr_t address, bool isWrite)
 { (void)context; (void)address; (void)isWrite; abort(); }
-bool TssUpdateOnFault(Context_t* context, PlatformCpuCoreBlock_t* block, const uint8_t* ioMap)
+bool TssUpdateOnFault(Context_t* context, ArchCpuCoreBlock_t* block, const uint8_t* ioMap)
 { (void)context; (void)block; (void)ioMap; abort(); }
 const char* ThreadName(Thread_t* thread) { (void)thread; abort(); }
 irqstate_t ArchIrqStateDisable(void) { abort(); }

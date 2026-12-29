@@ -16,8 +16,8 @@ __DdkFree(void* allocation)
 
 #define calloc __MsixTestAllocate
 #define free __DdkFree
-#include "../librt/libddk/interrupts/interrupt.c"
-#include "../librt/libddk/interrupts/pci.c"
+#include "../librt/libddk/system/interrupts/interrupt.c"
+#include "../librt/libddk/system/interrupts/pci.c"
 #undef calloc
 #undef free
 

@@ -187,7 +187,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "status = Syscall_DmaAttachmentRegisterTranslated(\n        manager,\n        parameters,\n"
                  "        &attachment\n    );\n    if (true) {"),
             )
-            original = (ROOT / "librt/libddk/dma/attachment.c").read_text()
+            original = (ROOT / "librt/libddk/system/dma/attachment.c").read_text()
             for name, before, after in client_mutations:
                 assert original.count(before) == 1, name
                 mutant = output / "client-mutant.c"
@@ -221,7 +221,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
             for source in ("kernel/memory/dma/region_operation.c",
                            "kernel/memory/dma_shm/region_mapping.c", "kernel/memory/dma_shm/region_session.c",
                            "kernel/memory/dma_shm/region_use.c", "kernel/api/dma_region.c",
-                           "librt/libddk/dma/region.c", "testing/dma_region_abi.c",
+                           "librt/libddk/system/dma/region.c", "testing/dma_region_abi.c",
                            "kernel/memory/shm/region.c", "kernel/memory/shm/region_usage.c",
                            "kernel/sync/spinlock.c", "kernel/memory/dma/iommu/unit.c",
                            "kernel/memory/dma/domain.c", "kernel/memory/dma/domain_create.c",
@@ -240,7 +240,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                            "kernel/memory/dma/groups.c",
                            "kernel/memory/dma/events.c", "kernel/memory/dma/recovery.c", "kernel/api/dma_attachment.c",
                            "kernel/api/dma_domain.c", "kernel/memory/dma/doorbell.c",
-                           "kernel/api/entry.c", "librt/libddk/dma/attachment.c",
+                           "kernel/api/entry.c", "librt/libddk/system/dma/attachment.c",
                            "testing/dma_attachment_abi_test.c"):
                 definitions = ["-DLIBC_KERNEL", "-D__LIBDS_KERNEL__"] if source.startswith("kernel/") else []
                 subprocess.run(target_flags + includes + definitions + ["-c", str(ROOT / source),

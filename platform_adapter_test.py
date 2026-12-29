@@ -14,10 +14,10 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMON = ROOT / "modules/platform/common"
+COMMON = ROOT / "librt/libddk/platform"
 SOURCES = ("controller-host.c", "controller-module.c", "contract-clock.c", "contract-firmware.c",
            "contract-gpio.c", "contract-pins.c", "contract-power-domain.c", "contract-reset.c")
-HEADERS = ("controller-contracts.h", "controller-module.h")
+HEADERS = ("include/ddk/platform/controller-contracts.h", "include/ddk/platform/controller-module.h")
 CONTRACTS = ("driver", "gpio", "clock", "pins", "reset", "power_domain", "firmware")
 CHECK_EXIT = 1
 SANITIZER_EXIT = 86
@@ -204,7 +204,7 @@ def host_flags(output, common_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread",
-             "-I" + str(output), "-I" + str(common_root)]
+             "-I" + str(output), "-I" + str(common_root / "include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -227,7 +227,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(COMMON)]
+    includes = ["-I" + str(output), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]

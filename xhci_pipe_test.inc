@@ -1,4 +1,4 @@
-// Pipes of the usbhost contract (modules/serial/usb/common/transfer/pipe.c),
+// Pipes of the usbhost contract (librt/libddk/usb-hci/transfer/pipe.c),
 // run with the real xHCI transfer, command and endpoint code and the real USB
 // manager against the command ring model of xhci_command_test.inc.
 //

@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the SD card layer. The real modules/storage/sd/sequence.c,
+ * Host test for the SD card layer. The real librt/libddk/sd/sequence.c,
  * sd_registers.c and sd_setup.c run against a scripted fake host:
  *
  * - Submit records the request and returns. The test answers it later and
@@ -40,12 +40,12 @@
 #include <string.h>
 #include <ddk/dma.h>
 #include <ddk/utils.h>
-#include "sd/card.h"
-#include "sd/sd_commands.h"
-#include "sd/sd_registers.h"
-#include "sd/sd_setup.h"
-#include "sd/sequence.h"
-#include "sd/setup.h"
+#include <ddk/sd/card.h>
+#include <ddk/sd/sd_commands.h>
+#include <ddk/sd/sd_registers.h>
+#include "sd_setup.h"
+#include <ddk/sd/sequence.h>
+#include "setup.h"
 
 #define MAX_EVENTS 1024
 

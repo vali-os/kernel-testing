@@ -52,7 +52,7 @@
 
 #include <firmware/acpi/sleep.h>
 #include <firmware/acpi/tables.h>
-#include <arch/acpi.h>
+#include <arch/firmware.h>
 #include <arch/io.h>
 #include <arch/mmu.h>
 #include <heap.h>
@@ -191,7 +191,7 @@ oserr_t
 ArchFirmwareClassifyMemory(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     // The reader must ask for whole pages, as the real classifiers expect.
     assert(length != 0 && physical % TEST_PAGE_SIZE == 0 && length % TEST_PAGE_SIZE == 0);
@@ -281,7 +281,7 @@ static uintptr_t g_portWriteFailPort;
 static size_t    g_portWriteFailValue;
 
 oserr_t
-WriteDirectIo(
+ArchIoWrite(
     _In_ DeviceIoType_t type,
     _In_ uintptr_t      address,
     _In_ size_t         width,
@@ -305,7 +305,7 @@ static struct {
 static unsigned int g_portValueCount;
 
 oserr_t
-ReadDirectIo(
+ArchIoRead(
     _In_  DeviceIoType_t type,
     _In_  uintptr_t      address,
     _In_  size_t         width,

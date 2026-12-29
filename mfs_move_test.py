@@ -106,7 +106,7 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-move-') as directory:
     # buffer. Their alignment is outside this test.
     flags += ['-fno-sanitize=alignment']
     flags += ['-I' + str(ROOT / path) for path in
-              ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
+              ('testing/include', 'librt/libddk/fs/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
     # MFS reads the destroy flags of the filesystem contract.
     subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),
@@ -127,8 +127,10 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-move-') as directory:
         subprocess.run(flags + sources + library + ['-o', binary], check=True)
 
     def mutant_file(path, text):
-        # A copy outside the source tree must find the MFS header.
+        # A copy outside the source tree must find the MFS header and old
+        # commits still spell the moved DDK header <fs/common.h>.
         text = text.replace('#include "mfs.h"', '#include "' + str(ROOT / MFS / 'mfs.h') + '"')
+        text = text.replace('#include <fs/common.h>', '#include <ddk/fs/common.h>')
         mutant = output / ('mutant_' + Path(path).name)
         mutant.write_text(text)
         return str(mutant)

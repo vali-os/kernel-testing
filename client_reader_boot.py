@@ -41,7 +41,8 @@ import sdtransfer_image
 import thread_end_boot
 
 ROOT = Path(__file__).resolve().parents[1]
-PROGRAM = sdtransfer_image.Program('clientreader', ('waits.c', 'clientreader.c'), 'CLIENTREADER_ARGUMENTS')
+PROGRAM = sdtransfer_image.Program('clientreader', ('waits.c', 'clientreader.c'), 'CLIENTREADER_ARGUMENTS',
+                                   protocol_sources=('sys_process_service_client.c',))
 CONSOLE_SOURCES = ('waits.c', 'clientconsole.c')
 CONSOLE_FILE = 'clientconsole.run'
 
@@ -130,9 +131,9 @@ def build_console(build, work, log):
     objects = []
     program = work / CONSOLE_FILE
     commands = []
-    for source in CONSOLE_SOURCES:
-        output = work / f'console-{source}.obj'
-        commands.append(flags + includes + ['-c', str(PROGRAM.directory / source), '-o', str(output)])
+    for source in [PROGRAM.directory / name for name in CONSOLE_SOURCES] + [build / 'protocols/sys_process_service_client.c']:
+        output = work / f'console-{source.name}.obj'
+        commands.append(flags + includes + ['-c', str(source), '-o', str(output)])
         objects.append(str(output))
     commands.append(flags + ['-Xlinker', '-lldmap', '-o', str(program)] + objects +
                     [str(build / 'lib' / library) for library in sdtransfer_image.LINK_LIBRARIES])

@@ -4,7 +4,7 @@ $root = (Resolve-Path "$PSScriptRoot/..").Path
 $output = Join-Path $root 'build/interrupt-tests/dma-api-compile'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $includes = @()
-foreach ($include in @('modules/storage/sata', 'modules/virtio/common/include', 'kernel/include', 'boot/include', 'librt/libc/include',
+foreach ($include in @('modules/storage/sata', 'librt/libddk/virtio/include', 'librt/libddk/eth/include', 'kernel/include', 'boot/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'librt/libusb/include', 'services/deviced', 'services/deviced/include', 'build/windows/protocols')) {
@@ -23,24 +23,24 @@ foreach ($arch in @('i386', 'x86_64', 'aarch64')) {
     } else {
         $flags += @('-D__OSCONFIG_ACPI_SUPPORT', '-D__OSCONFIG_HAS_LEGACY_PCI')
     }
-    foreach ($source in @('modules/virtio/common/pci.c', 'modules/virtio/common/queue.c',
+    foreach ($source in @('librt/libddk/virtio/pci.c', 'librt/libddk/virtio/queue.c',
         'modules/virtio/blk/device.c', 'modules/virtio/blk/request.c', 'modules/virtio/blk/main.c',
         'modules/virtio/blk/interrupt.c',
         'modules/virtio/net/device.c', 'modules/virtio/net/queue.c', 'modules/virtio/net/main.c',
         'modules/virtio/net/interrupt.c',
-        'modules/eth/common/pools.c', 'modules/eth/common/session.c',
-        'modules/storage/ide/ide.c', 'librt/libddk/utils/bufferpool.c',
+        'librt/libddk/eth/pools.c', 'librt/libddk/eth/session.c',
+        'modules/storage/ide/ide.c', 'librt/libddk/system/utils/bufferpool.c',
         'modules/storage/ahci/ahci.c', 'modules/storage/ahci/port.c',
         'modules/storage/ahci/main.c', 'modules/storage/ahci/manager.c',
         'modules/storage/ahci/dispatch.c', 'modules/storage/ahci/transactions.c',
-        'librt/libddk/dma/resource.c', 'librt/libddk/dma/buffer.c', 'librt/libddk/dma/mapping.c',
-        'librt/libddk/dma/context.c',
+        'librt/libddk/system/dma/resource.c', 'librt/libddk/system/dma/buffer.c', 'librt/libddk/system/dma/mapping.c',
+        'librt/libddk/system/dma/context.c',
         'librt/libos/handles.c', 'librt/libos/shm.c', 'kernel/memory/shm/ms_shm.c', 'kernel/api/dma.c', 'kernel/api/entry.c', 'kernel/memory/shm/ms_shm_device.c', 'kernel/memory/shm/ms_shm_device_context.c', 'services/deviced/core/dma.c',
-        'modules/serial/usb/common/manager.c', 'modules/serial/usb/common/service.c',
+        'librt/libddk/usb-hci/manager.c', 'librt/libddk/usb-hci/service.c',
         'modules/serial/usb/ehci/controller.c', 'modules/serial/usb/ohci/controller.c',
-        'modules/serial/usb/uhci/controller.c', 'modules/serial/usb/common/transfer/transfer.c',
-        'modules/serial/usb/common/transfer/dma.c', 'modules/serial/usb/common/transfer/transfer_bounce.c',
-        'modules/serial/usb/common/scheduler/scheduler.c', 'modules/serial/usb/common/scheduler/arena.c',
+        'modules/serial/usb/uhci/controller.c', 'librt/libddk/usb-hci/transfer/transfer.c',
+        'librt/libddk/usb-hci/transfer/dma.c', 'librt/libddk/usb-hci/transfer/bounce.c',
+        'librt/libddk/usb-hci/scheduler/scheduler.c', 'librt/libddk/usb-hci/scheduler/arena.c',
         'modules/serial/usb/uhci/queue.c',
         'modules/serial/usb/uhci/port.c', 'modules/serial/usb/ohci/port.c',
         'modules/serial/usb/ehci/port.c', 'modules/serial/usb/hub/main.c',

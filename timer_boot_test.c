@@ -16,10 +16,10 @@ void ApicTimerInitialize(void) { CHECK(g_selected && g_calibrations == 1); g_cal
 void RtcSetCalibrationMode(int enable) { CHECK(enable); }
 void PitSetCalibrationMode(int enable) { CHECK(enable); }
 int main(void) {
-    CHECK(PlatformTimersInitialize() == OS_EOK);
+    CHECK(ArchPlatformInitializeTimers() == OS_EOK);
     CHECK(g_selected && g_calibrations == 2 && g_refreshes == 2);
     g_missing = 1; g_calibrations = 0;
-    CHECK(PlatformTimersInitialize() == OS_ENOTSUPPORTED);
+    CHECK(ArchPlatformInitializeTimers() == OS_ENOTSUPPORTED);
     CHECK(g_calibrations == 0);
     puts("Timer boot: reference selected before calibration, retained fallback, missing-clock failure passed");
     return 0;

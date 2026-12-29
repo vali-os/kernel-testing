@@ -27,7 +27,7 @@
 #define __DISPLAY_TEST_FIXTURE_H__
 
 #include <ctt_display_service_client.h>
-#include <display/protocol.h>
+#include <ddk/display/protocol.h>
 #include "backend.h"
 #include "handles.h"
 

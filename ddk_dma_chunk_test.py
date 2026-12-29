@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "librt/libddk/dma/chunk.c"
+SOURCE = "librt/libddk/system/dma/chunk.c"
 
 
 def main():

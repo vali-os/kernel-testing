@@ -32,7 +32,7 @@ TIMEOUT = 60
 RESERVED = 'if ((context->ErrorCode & PAGE_FAULT_PRESENT) && (context->ErrorCode & PAGE_FAULT_RESERVED)) {'
 FETCH = '        } else if (context->ErrorCode & PAGE_FAULT_FETCH) {\n'
 REFUSED = '            if (!(attributes & MAPPING_EXECUTABLE) || (isKernelFetch && (attributes & MAPPING_USERSPACE))) {\n'
-RETRY = '''            CpuInvalidateMemoryCache((void*)address, GetMemorySpacePageSize());
+RETRY = '''            ArchMmuInvalidateTlb((void*)address, GetMemorySpacePageSize());
             return true;
 '''
 USER_READ = '        } else if (context->ErrorCode & PAGE_FAULT_USER) {\n'

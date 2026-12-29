@@ -16,7 +16,7 @@
  * for each wait index), and buffer storage, which is made on create_buffer.
  */
 #include "backend.h"
-#include "../../modules/graphics/common/private.h"
+#include "../../librt/libddk/graphics/private.h"
 #include <os/fence_pool.h>
 #include <assert.h>
 #include <stdio.h>

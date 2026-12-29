@@ -3,7 +3,7 @@
 #define __get_reserved __UnusedBounceGetReserved
 #define __set_reserved __UnusedBounceSetReserved
 #include <stdlib.h>
-#include "../modules/serial/usb/common/transfer/transfer.h"
+#include <ddk/usb-hci/transfer/transfer.h>
 
 oserr_t g_bounceReserveStatus;
 

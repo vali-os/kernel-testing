@@ -154,7 +154,7 @@ static oserr_t __TestAttachmentBind(uuid_t manager, const OSDmaBindParameters_t*
 #define Syscall_DmaDomainCreate __TestDomainCreate
 #define Syscall_DmaDomainDestroy __TestDomainDestroy
 #define Syscall_DmaAttachmentRegisterTranslated __TestRegisterTranslated
-#include "../librt/libddk/dma/attachment.c"
+#include "../librt/libddk/system/dma/attachment.c"
 
 #ifndef DMA_SERVICE_SOURCE
 #define DMA_SERVICE_SOURCE "../services/deviced/core/dma.c"

@@ -8,7 +8,7 @@
  * job held in Finishing.
  */
 #include "wait_fixture.h"
-#include "../../modules/graphics/common/private.h"
+#include "../../librt/libddk/graphics/private.h"
 #include <assert.h>
 #include <stdio.h>
 

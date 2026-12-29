@@ -214,7 +214,7 @@ MUTATIONS = [
     ('the wrong bit of CR0 is set', BOTH, {
         BOOT[64]: [('\tbts rax, 16\t', '\tbts rax, 18\t')], BOOT[32]: [('\tbts eax, 16\t', '\tbts eax, 18\t')]}),
     ('only the first core obeys read-only pages', (64,), {
-        CPU: [('    CpuEnableWriteProtect();\n', '    if (ArchGetProcessorCoreId() == 0) {\n        CpuEnableWriteProtect();\n    }\n')]}),
+        CPU: [('    CpuEnableWriteProtect();\n', '    if (ArchProcessorCoreId() == 0) {\n        CpuEnableWriteProtect();\n    }\n')]}),
     ('a second bit of CR0 is set', BOTH, {
         BOOT[64]: [('\tbts rax, 16\t\t; Set Write Protect (Bit 16)\n', '\tbts rax, 16\t\t; Set Write Protect (Bit 16)\n\tbts rax, 29\n')],
         BOOT[32]: [('\tbts eax, 16\t\t; Set Write Protect (Bit 16)\n', '\tbts eax, 16\t\t; Set Write Protect (Bit 16)\n\tbts eax, 29\n')]}),

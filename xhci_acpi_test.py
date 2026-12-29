@@ -70,7 +70,7 @@ def flags(directory):
               '-Wno-macro-redefined', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g',
               '-I' + str(directory)]
     for include in ('librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/include', 'librt/libddk/usb-hci/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include', 'services/deviced',
                     'services/deviced/include', 'librt/libusb/include'):
         result.append('-I' + str(ROOT / include))
@@ -105,9 +105,6 @@ def mutated_tree(directory, name, before, after):
     for path in DRIVER.iterdir():
         if path.is_file():
             (driver / path.name).write_text(path.read_text())
-    common = tree / 'modules/serial/usb/common'
-    if not common.exists():
-        common.symlink_to(ROOT / 'modules/serial/usb/common')
     text = (DRIVER / name).read_text()
     if text.count(before) != 1:
         raise SystemExit(f'mutation anchor missing or repeated in {name}: {before!r}')

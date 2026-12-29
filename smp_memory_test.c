@@ -20,13 +20,13 @@ void DynamicMemoryPoolConstruct(DynamicMemoryPool_t* pool, uintptr_t start, size
     (void)pool; (void)start; (void)length; (void)chunk;
 }
 void DynamicMemoryPoolDestroy(DynamicMemoryPool_t* pool) { (void)pool; }
-oserr_t MmuCloneVirtualSpace(MemorySpace_t* parent, MemorySpace_t* child, int inherit) {
+oserr_t ArchMmuCloneVirtualSpace(MemorySpace_t* parent, MemorySpace_t* child, int inherit) {
     CHECK(parent == NULL && inherit == 0);
     CHECK(child != NULL && child->Flags == MEMORY_SPACE_INHERIT);
     if (g_failClone) return OS_EOOM;
     g_cloned++; return OS_EOK;
 }
-oserr_t MmuDestroyVirtualSpace(MemorySpace_t* space) { CHECK(space != NULL); g_destroyed++; return OS_EOK; }
+oserr_t ArchMmuDestroyVirtualSpace(MemorySpace_t* space) { CHECK(space != NULL); g_destroyed++; return OS_EOK; }
 // Kernel spaces have no process context, so they hold no interrupts.
 void InterruptReleaseProcess(uuid_t process) { (void)process; abort(); }
 uuid_t CreateHandle(HandleType_t type, HandleDestructorFn grantCleanup, HandleDestructorFn destructor, void* resource) { (void)grantCleanup;

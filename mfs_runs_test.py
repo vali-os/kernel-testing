@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory(prefix='vali-mfs-runs-') as directory:
     # the host libc does not have.
     flags += ['-DPRIuIN="zu"', '-DPRIxIN="zx"']
     flags += ['-I' + str(ROOT / path) for path in
-              ('testing/include', 'modules/filesystems/common/include', 'librt/libos/include',
+              ('testing/include', 'librt/libddk/fs/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
     # MFS reads the destroy flags of the filesystem contract.
     subprocess.run(['python3', str(ROOT / 'librt/libgracht/generator/parser.py'),

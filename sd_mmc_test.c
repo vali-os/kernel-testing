@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for the MMC and eMMC setup. The real
- * modules/storage/sd/sequence.c, sd_registers.c, setup.c, sd_setup.c,
+ * librt/libddk/sd/sequence.c, sd_registers.c, setup.c, sd_setup.c,
  * mmc_registers.c and mmc_setup.c run against a scripted fake host, built the
  * same way as in sd_card_test.c:
  *
@@ -43,7 +43,7 @@
 #include <string.h>
 #include <ddk/dma.h>
 #include <ddk/utils.h>
-#include "sd/mmc_setup.h"
+#include "mmc_setup.h"
 
 #define MAX_EVENTS 1024
 

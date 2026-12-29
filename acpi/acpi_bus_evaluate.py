@@ -4,7 +4,7 @@ deviced work that reversed I7 and I11 of docs/acpi-input-design.md on
 2026-12-21).
 
 acpi_bus_test.py links services/deviced/firmware/acpi/evaluate.c with the
-other namespace files, librt/libddk/devices/acpi-evaluate.c, and
+other namespace files, librt/libddk/system/devices/acpi-evaluate.c, and
 acpi_bus_evaluate_test.c, which sends the requests. The fake OSDeviceIOCtl of
 that file passes a request of libddk to the bus operations of the device, so
 the libddk calls run end to end through the bus, the AML thread and ACPICA.
@@ -46,7 +46,7 @@ import aml
 FIRMWARE = 'services/deviced/firmware/acpi/'
 EVALUATE = FIRMWARE + 'evaluate.c'
 NAMESPACE = FIRMWARE + 'namespace.c'
-DDK_EVALUATE = 'librt/libddk/devices/acpi-evaluate.c'
+DDK_EVALUATE = 'librt/libddk/system/devices/acpi-evaluate.c'
 BUS_DEVICE = 'services/deviced/bus/acpi/device.c'
 TEST = 'testing/acpi/acpi_bus_evaluate_test.c'
 FAKES = [TEST, DDK_EVALUATE]

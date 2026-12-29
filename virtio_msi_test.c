@@ -10,8 +10,8 @@ void _ReadBarrier(void);
 void _WriteBarrier(void);
 void _ReadWriteBarrier(void);
 #endif
-#include "../modules/virtio/common/pci.c"
-#include "../modules/virtio/common/queue.c"
+#include "../librt/libddk/virtio/pci.c"
+#include "../librt/libddk/virtio/queue.c"
 #include "virtio_dma_model.h"
 
 #define CHECK(x) do { if (!(x)) { printf( "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)

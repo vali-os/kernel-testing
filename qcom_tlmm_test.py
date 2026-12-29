@@ -17,7 +17,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/qcom-tlmm"
-COMMON = ROOT / "modules/platform/common"
+COMMON = ROOT / "librt/libddk/platform"
 SOURCES = ("device.c", "route.c")
 # The shared host, the module and the GPIO adapter, linked from the copy next
 # to the module.
@@ -122,7 +122,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON / "include" if module_root == MODULE else module_root.parent / "common/include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -133,7 +133,7 @@ def host_flags(output, module_root):
 def run_test(output, module_root, binary):
     flags = host_flags(output, module_root)
     sources = [str(module_root / source) for source in SOURCES]
-    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str((COMMON if module_root == MODULE else module_root.parent / "common") / source) for source in COMMON_SOURCES]
     sources += [str(ROOT / "testing/qcom_tlmm_test.c"), str(ROOT / "librt/libds/list.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     environment = dict(os.environ)
@@ -146,7 +146,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]

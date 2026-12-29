@@ -1,7 +1,7 @@
 // The real DDK wrappers must report conversion and transport errors to their
 // caller. A request with an answer is sent, waited for and decoded in three
 // steps, and a failed step must end the request without running the next one.
-#include "../librt/libddk/services/usb.c"
+#include "../librt/libusb/service.c"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

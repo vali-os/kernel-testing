@@ -400,13 +400,13 @@ __RecordCacheCall(
 }
 
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     return 64;
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -414,7 +414,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheInvalidate(
+ArchDataCacheInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -422,7 +422,7 @@ CpuDataCacheInvalidate(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

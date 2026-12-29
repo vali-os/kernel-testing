@@ -20,7 +20,9 @@
  * A tree the platform cannot use ends the boot before both.
  */
 
-#include <arch/utils.h>
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/firmware.h>
 #include <arm64/board.h>
 #include <arm64/devicetree.h>
 #include <arm64/platform.h>
@@ -43,7 +45,7 @@
 
 struct Arm64Platform          g_arm64Platform;
 static SystemMachine_t        g_machine;
-static PlatformCpuCoreBlock_t g_bootBlock;
+static ArchCpuCoreBlock_t g_bootBlock;
 static oserr_t                g_platformStatus;
 static unsigned int           g_consoles;
 static unsigned int           g_reports;
@@ -67,11 +69,11 @@ GetMachine(void)
 }
 
 void
-SetMachineUmaMode(void)
+ArchPlatformSetUmaMode(void)
 {
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     SystemCpuCore_t* core)
 {

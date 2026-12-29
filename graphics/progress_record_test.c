@@ -61,9 +61,9 @@
 #undef FUTEX_OP
 #include "wait_fixture.h"
 #include "shm_host.h"
-#include "../../modules/graphics/common/private.h"
-#include <graphics/progress_record.h>
-#include <graphics/shm_storage.h>
+#include "../../librt/libddk/graphics/private.h"
+#include <ddk/graphics/progress_record.h>
+#include <ddk/graphics/shm_storage.h>
 #include <os/futex.h>
 #include <os/grants.h>
 #include <os/memory.h>

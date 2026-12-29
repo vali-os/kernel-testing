@@ -10,11 +10,12 @@ registration to its removal, and the unload.
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORIES = ('modules/input/hid-usb', 'modules/input/hid-common')
+DIRECTORIES = ('modules/input/hid-usb', 'librt/libddk/hid')
 TESTS = ('hid_setup_test.c', 'hid_removal_test.c')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
@@ -22,7 +23,7 @@ args = parser.parse_args()
 
 # The device build keeps the per-event trace lines off. They are only
 # compiled in when __TRACE is defined at the top of report_handler.c.
-handler = (ROOT / 'modules/input/hid-common/report_handler.c').read_text()
+handler = (ROOT / 'librt/libddk/hid/report_handler.c').read_text()
 if '\n//#define __TRACE\n' not in handler:
     raise RuntimeError('report_handler.c must keep __TRACE off in normal builds')
 
@@ -41,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
              '-fno-sanitize-recover=all', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include', 'librt/libusb/include')]
+               'librt/libddk/include', 'librt/libddk/hid/include', 'librt/libgracht/include', 'librt/libusb/include')]
     binary = str(Path(directory) / 'hid_setup_test')
 
     def build_and_run(sources, test):
@@ -52,11 +53,13 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
         layout. Returns the result, or None on a timeout."""
         for name in DIRECTORIES:
             copy = Path(directory) / name
-            copy.mkdir(parents=True, exist_ok=True)
-            for path in (ROOT / name).iterdir():
-                if path.is_file():
-                    key = path.parent.name + '/' + path.name
-                    (copy / path.name).write_text(sources.get(key, path.read_text()))
+            if copy.exists():
+                shutil.rmtree(copy)
+            shutil.copytree(ROOT / name, copy)
+            for path in copy.glob('*.c'):
+                key = path.parent.name + '/' + path.name
+                if key in sources:
+                    path.write_text(sources[key])
         mirror = Path(directory) / 'testing'
         mirror.mkdir(exist_ok=True)
         for name in TESTS:
@@ -88,25 +91,25 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
         mutations = {
             # The first-report line comes with every report.
             'first-report line repeats': change(
-                'hid-common/report_handler.c', '        state->InputState = HID_INPUT_STARTED;\n', ''),
+                'hid/report_handler.c', '        state->InputState = HID_INPUT_STARTED;\n', ''),
             # The start line is missing.
             'no start line': change('hid-usb/hid.c', '    __LogDeviceStart(hidDevice);\n', ''),
             # The line of a keyboard names no key.
             'first key not recorded': change(
-                'hid-common/report_handler.c', '        state->FirstKeyUsage = keyUsage;', '        (void)0;'),
+                'hid/report_handler.c', '        state->FirstKeyUsage = keyUsage;', '        (void)0;'),
             # A second top-level collection replaces the first, as before N1.
             'only one top-level collection': change(
-                'hid-common/report_parser.c',
+                'hid/report_parser.c',
                 '        if (context->CurrentCollection->Parent == context->RootCollection) {',
                 '        if (context->CurrentCollection->Parent == context->RootCollection) {\n'
                 '            context->RootCollection->Childs = NULL;'),
             # The consumer control is described as other.
             'consumer control not named': change(
-                'hid-common/hid.c', '        return __COLLECTION_CONSUMER_CONTROL;',
+                'hid/hid.c', '        return __COLLECTION_CONSUMER_CONTROL;',
                 '        return __COLLECTION_OTHER;'),
             # The input reports are not counted.
             'reports not counted': change(
-                'hid-common/report_parser.c', '            state->InputReportCount++;', ''),
+                'hid/report_parser.c', '            state->InputReportCount++;', ''),
             # The events of the library go nowhere.
             'button events not sent': change(
                 'hid-usb/functions.c', '    ctt_input_event_button_event_all(\n', '    if (0) ctt_input_event_button_event_all(\n'),
@@ -161,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
                 '            return osStatus;\n        }'),
             # The key trace line is missing.
             'no key trace line': change(
-                'hid-common/report_handler.c',
+                'hid/report_handler.c',
                 '                        TRACE("HID %u: key 0x%x %s, usage 0x%x, modifiers 0x%x",',
                 '                        if (0) TRACE("HID %u: key 0x%x %s, usage 0x%x, modifiers 0x%x",'),
         }

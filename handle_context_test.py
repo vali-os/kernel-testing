@@ -38,7 +38,7 @@ def main():
                  "-Wno-unused-function", "-Wno-unused-parameter", "-Wno-sign-compare",
                  "-g", "-fno-sanitize=function", '-DPRIxIN="zx"', "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "kernel/include", "kernel/arch/x86/memory/include", "librt/libos/include")]
+                  ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include", "kernel/arch/x86/memory/include", "librt/libos/include")]
         flags += ["-isystem" + str(ROOT / path) for path in
                   ("librt/libds/include", "librt/libddk/include", "boot/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
@@ -51,7 +51,7 @@ def main():
         paging_source = ROOT / "kernel/arch/x86/memory/vmem-api-x64.c"
         paging_object = output / "paging.o"
         paging_flags = [flag for flag in flags if flag != "-Wl,--gc-sections"]
-        paging_flags += ["-DMmuDestroyVirtualSpace=TestMmuDestroyVirtualSpace"]
+        paging_flags += ["-DArchMmuDestroyVirtualSpace=TestMmuDestroyVirtualSpace"]
         subprocess.run(paging_flags + ["-c", str(paging_source), "-o", str(paging_object)], check=True)
         command = flags + [str(ROOT / path) for path in sources] + [str(paging_object), "-o", binary]
         subprocess.run(command, check=True)

@@ -37,7 +37,7 @@ STOPPED = ('off', 'reboot', 'shutdown')
 
 # What an excerpt keeps of the serial log.
 SERIAL_PARTS = ('__LogUnit: VT-d unit at', '__StartWaitingUnits:', 'the IOMMU fault worker polls',
-                'powertest: calling SystemPower', 'ScSystemPower:', 'ArchSystemPower:', 'VTDUnitStop:')
+                'powertest: calling SystemPower', 'ScSystemPower:', 'ArchPlatformPower:', 'VTDUnitStop:')
 
 STOP_LINE = 'VTDUnitStop: unit at'
 TRACE_OFF = 'vtd_dmar_enable enable 0'

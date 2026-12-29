@@ -22,6 +22,7 @@
 #include <arm64/board.h>
 #include <arm64/device-pool.h>
 #include <arm64/memory.h>
+#include <arm64/layout.h>
 #include <arch/aarch64/arch.h>
 #include <assert.h>
 #include <stdio.h>
@@ -163,7 +164,7 @@ __GetPlacedPool(
     realStdout = stdout;
     stdout = open_memstream(&text, &length);
     assert(stdout != NULL);
-    status = MmuGetDevicePool(pool);
+    status = ArchMmuGetDevicePool(pool);
     assert(fclose(stdout) == 0);
     stdout = realStdout;
 
@@ -290,7 +291,7 @@ main(int argc, char** argv)
     g_forbidAllocation = true;
     status = Arm64PrepareDevicePool(&boot);
     if (status != expectedStatus) {
-        (void)MmuGetDevicePool(&pool);
+        (void)ArchMmuGetDevicePool(&pool);
         fflush(stdout);
         fprintf(stderr, "unexpected pool status %u (expected %u)\n", status, expectedStatus);
     }
@@ -301,7 +302,7 @@ main(int argc, char** argv)
         assert(Arm64SelectedDevicePool().Length == 0);
         __ExpectUnchanged(&pool);
         __BeginCapture();
-        assert(MmuGetDevicePool(&pool) == status);
+        assert(ArchMmuGetDevicePool(&pool) == status);
         message = __EndCapture();
         __ExpectUnchanged(&pool);
 #if defined(__OSCONFIG_DEVICETREE_SUPPORT)
@@ -356,7 +357,7 @@ main(int argc, char** argv)
 #if defined(__OSCONFIG_DEVICETREE_SUPPORT)
     assert(__GetPlacedPool(&pool, expectedBase) == OS_EOK);
 #else
-    assert(MmuGetDevicePool(&pool) == OS_EOK);
+    assert(ArchMmuGetDevicePool(&pool) == OS_EOK);
 #endif
     assert(pool.Base == saved.Base && pool.Length == saved.Length && pool.Cached == saved.Cached);
 #if defined(__OSCONFIG_DEVICETREE_SUPPORT)
@@ -364,7 +365,7 @@ main(int argc, char** argv)
     pool = (PlatformDevicePool_t) { .Base = 0xfeed, .Length = 0xfeed, .Cached = true };
     assert(Arm64PrepareDevicePool(&boot) != OS_EOK);
     assert(Arm64SelectedDevicePool().Length == 0);
-    assert(MmuGetDevicePool(&pool) != OS_EOK);
+    assert(ArchMmuGetDevicePool(&pool) != OS_EOK);
     __ExpectUnchanged(&pool);
     __ExpectReport(0, 0);
 #endif

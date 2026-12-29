@@ -38,9 +38,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 BCM_DIR = ROOT / 'modules/graphics/bcm-display'
-HANDLE_DIR = ROOT / 'modules/graphics/session-handle'
-EDID_DIR = ROOT / 'modules/graphics/edid'
-DISPLAY_DIR = ROOT / 'modules/graphics/display-common'
+HANDLE_DIR = ROOT / 'librt/libddk/session-handle'
+EDID_DIR = ROOT / 'librt/libddk/edid'
+DISPLAY_DIR = ROOT / 'librt/libddk/display'
 
 # The source directories a mutation can change ('tree'), bcm-display unless it
 # names another.
@@ -4283,7 +4283,7 @@ def include_flags(bcm_dir: Path, handle_dir: Path) -> list[str]:
         f'-I{ROOT}/testing/include',
         f'-I{ROOT}/librt/libos/include',
         f'-I{ROOT}/librt/libddk/include',
-        f'-I{ROOT}/modules/graphics/display-common/include',
+        f'-I{ROOT}/librt/libddk/display/include',
         f'-I{EDID_DIR}/include',
         f'-I{handle_dir}/include',
         f'-I{bcm_dir}/hardware/include',
@@ -4332,7 +4332,7 @@ def build_and_run(trees: dict[str, Path], work_dir: Path, clang: str, gen_dir: P
     incs = include_flags(bcm_dir, handle_dir)
     module_srcs = [str(bcm_dir / s) for s in MODULE_SOURCES] + [
         str(bcm_dir / 'hardware/common/mode.c'), str(handle_dir / 'service.c'),
-        str(ROOT / 'librt/libddk/devices/firmware-node.c')]
+        str(ROOT / 'librt/libddk/system/devices/firmware-node.c')]
     hw_srcs = [str(bcm_dir / s) for s in HW_SOURCES]
     host_srcs = [str(HERE / 'module_host.c'), str(HERE / 'monitor_host.c')]
     detect_srcs = [str(bcm_dir / s) for s in DETECT_SOURCES] + [
@@ -4432,7 +4432,7 @@ def vali_include_flags(bcm_dir: Path, gen_dir: Path) -> list[str]:
         f'-I{ROOT}/librt/libc/include',
         f'-I{ROOT}/librt/libos/include',
         f'-I{ROOT}/librt/libddk/include',
-        f'-I{ROOT}/modules/graphics/display-common/include',
+        f'-I{ROOT}/librt/libddk/display/include',
         f'-I{EDID_DIR}/include',
         f'-I{HANDLE_DIR}/include',
         f'-I{bcm_dir}/hardware/include',

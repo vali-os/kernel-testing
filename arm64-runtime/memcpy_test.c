@@ -1,3 +1,4 @@
+#include <arch/cpu.h>
 #include <os/mollenos.h>
 
 #define memcpy vali_memcpy
@@ -88,32 +89,32 @@ __TestCpuFeatures(void)
     unsigned int coreId;
 
     __machine.NumberOfCores = 0;
-    __Check(Arm64GetCpuFeatures() == 0, 30);
+    __Check(ArchProcessorGetFeatures() == 0, 30);
     __machine.NumberOfCores = ARM64_CPU_COUNT + 1;
-    __Check(Arm64GetCpuFeatures() == 0, 31);
+    __Check(ArchProcessorGetFeatures() == 0, 31);
     __machine.NumberOfCores = 4;
     for (coreId = 0; coreId < 4; coreId++) {
         atomic_store(&g_arm64CpuLocals[coreId].UserCpuFeatures,
             OSSYSTEMCPUFEATURE_NEON | OSSYSTEMCPUFEATURE_MOPS);
         atomic_store(&g_arm64CpuLocals[coreId].Startup, Arm64CpuStartupJoined);
     }
-    __Check(Arm64GetCpuFeatures() ==
+    __Check(ArchProcessorGetFeatures() ==
         (OSSYSTEMCPUFEATURE_NEON | OSSYSTEMCPUFEATURE_MOPS), 32);
     atomic_store(&g_arm64CpuLocals[2].UserCpuFeatures, OSSYSTEMCPUFEATURE_NEON);
-    __Check(Arm64GetCpuFeatures() == OSSYSTEMCPUFEATURE_NEON, 33);
+    __Check(ArchProcessorGetFeatures() == OSSYSTEMCPUFEATURE_NEON, 33);
     atomic_store(&g_arm64CpuLocals[3].UserCpuFeatures, 0);
-    __Check(Arm64GetCpuFeatures() == 0, 34);
+    __Check(ArchProcessorGetFeatures() == 0, 34);
 
     // Core 3 has published nothing. Cores that will never run code must not
     // remove features; a core that may still join must.
     atomic_store(&g_arm64CpuLocals[3].Startup, Arm64CpuStartupNotStarted);
-    __Check(Arm64GetCpuFeatures() == OSSYSTEMCPUFEATURE_NEON, 35);
+    __Check(ArchProcessorGetFeatures() == OSSYSTEMCPUFEATURE_NEON, 35);
     atomic_store(&g_arm64CpuLocals[3].Startup, Arm64CpuStartupTimedOut);
-    __Check(Arm64GetCpuFeatures() == OSSYSTEMCPUFEATURE_NEON, 36);
+    __Check(ArchProcessorGetFeatures() == OSSYSTEMCPUFEATURE_NEON, 36);
     atomic_store(&g_arm64CpuLocals[3].Startup, Arm64CpuStartupFailed);
-    __Check(Arm64GetCpuFeatures() == OSSYSTEMCPUFEATURE_NEON, 37);
+    __Check(ArchProcessorGetFeatures() == OSSYSTEMCPUFEATURE_NEON, 37);
     atomic_store(&g_arm64CpuLocals[3].Startup, Arm64CpuStartupWaiting);
-    __Check(Arm64GetCpuFeatures() == 0, 38);
+    __Check(ArchProcessorGetFeatures() == 0, 38);
 }
 
 static void*

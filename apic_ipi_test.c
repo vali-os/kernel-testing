@@ -1,3 +1,4 @@
+#include <arch/cpu.h>
 #include "../kernel/arch/x86/interrupts/apic/apicipi.c"
 #include <component/timer.h>
 #include <stdio.h>
@@ -36,7 +37,7 @@ ArchIrqStateRestore(irqstate_t state)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }

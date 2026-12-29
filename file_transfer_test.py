@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
                'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
-               'librt/libusb/include', 'modules/filesystems/common/include')]
+               'librt/libusb/include', 'librt/libddk/fs/include')]
     binary = str(output / 'test')
     command = flags + [str(ROOT / 'testing/file_transfer_test.c'), '-o', binary]
     environment = dict(os.environ)
@@ -80,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
         if result.returncode == 0:
             raise RuntimeError('Undetected result-bound mutation')
         print('Rejected file result-bound mutation')
-        storage_source = (ROOT / 'modules/filesystems/common/storage.c').read_text()
+        storage_source = (ROOT / 'librt/libddk/fs/storage.c').read_text()
         for name, before, after in (
             ('file storage not flushed through filed',
              '            return OSFlushFile(storageParameters->Storage.File.HandleID);',

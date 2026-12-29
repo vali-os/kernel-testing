@@ -1,14 +1,14 @@
 // Count the boot translation tables the production boot map code uses for a
 // memory map shaped like the one of the Snapdragon X2 Elite laptop, and check
 // the identity map it builds, the range lookup and Device mappings on those
-// tables, the saved memory map, and how MmuCloneVirtualSpace fills a new
+// tables, the saved memory map, and how ArchMmuCloneVirtualSpace fills a new
 // root. The production
 // kernel/arch/aarch64/common/memory.c is included as it is, and only its boot
 // map path runs (Arm64ValidateBootMemory and __MapBootMemory). The table
 // arena is the real one inside memory.c. The tables are only written, never
 // used for translation, so the high physical addresses in the map are never
 // touched. It also checks the mask that __AllocateTable passes to the
-// physical allocator after boot, and the layout MmuGetMemoryConfiguration
+// physical allocator after boot, and the layout ArchMmuGetConfiguration
 // reports. The next part maps, commits and protects pages of a process and
 // checks which frames get a code sync, and when. The last part checks that a
 // range of pages is mapped under one hold of the page table lock, with one
@@ -120,7 +120,7 @@ AllocatePhysicalMemory(
     return OS_EOK;
 }
 
-// Records the page MmuCloneVirtualSpace gives back when it fails.
+// Records the page ArchMmuCloneVirtualSpace gives back when it fails.
 void
 FreePhysicalMemory(
     _In_ int              pageCount,
@@ -367,7 +367,7 @@ __TestTableMask(void)
     CHECK(table == (uintptr_t)g_allocatedPages[0] && g_allocatedPages[0][0] == 0);
     CHECK(g_allocatedMask == UINT64_MAX);
 
-    MmuGetMemoryConfiguration(&configuration);
+    ArchMmuGetConfiguration(&configuration);
     CHECK(configuration.MemoryMaskCount == 3);
     CHECK(configuration.MemoryMasks[0] == 0x7fffffffULL);
     CHECK(configuration.MemoryMasks[1] == 0xffffffffULL);
@@ -584,7 +584,7 @@ __TestRamKernelAddress(void)
     CHECK(Arm64RamKernelAddress(ARM64_BOOT_IDENTITY_LIMIT - 1) == ARM64_BOOT_IDENTITY_LIMIT - 1);
 }
 
-// MmuCloneVirtualSpace splits a new root at ARM64_USER_ROOT_SLOT. Below it,
+// ArchMmuCloneVirtualSpace splits a new root at ARM64_USER_ROOT_SLOT. Below it,
 // every populated identity slot is linked from g_identityTable and marked
 // inherited. The process branch is created at ARM64_USER_ROOT_SLOT. With
 // inheritance, the user slots up to the thread-local slot are linked from the
@@ -606,7 +606,7 @@ __TestCloneSlots(void)
     g_failAllocation = 0;
 
     // A fresh space: identity slots, a new process branch, nothing else.
-    CHECK(MmuCloneVirtualSpace(NULL, &parent, 0) == OS_EOK);
+    CHECK(ArchMmuCloneVirtualSpace(NULL, &parent, 0) == OS_EOK);
     root = (uint64_t*)parent.PlatformData.TablePhysical;
     CHECK(root == g_allocatedPages[0] && parent.PlatformData.KernelTablePhysical == g_kernelTable);
     for (unsigned int i = 0; i < ARM64_USER_ROOT_SLOT; i++) {
@@ -626,7 +626,7 @@ __TestCloneSlots(void)
     root[ARM64_USER_ROOT_SLOT + 1] = (uintptr_t)g_allocatedPages[5] | TABLE_NEXT;
     root[ARM64_THREAD_ROOT_SLOT - 1] = (uintptr_t)g_allocatedPages[6] | TABLE_NEXT;
     root[ARM64_THREAD_ROOT_SLOT] = (uintptr_t)g_allocatedPages[7] | TABLE_NEXT;
-    CHECK(MmuCloneVirtualSpace(&parent, &child, 1) == OS_EOK);
+    CHECK(ArchMmuCloneVirtualSpace(&parent, &child, 1) == OS_EOK);
     childRoot = (uint64_t*)child.PlatformData.TablePhysical;
     CHECK(childRoot == g_allocatedPages[2] && g_allocatedCount == 3);
     for (unsigned int i = 0; i < ARM64_USER_ROOT_SLOT; i++) {
@@ -639,7 +639,7 @@ __TestCloneSlots(void)
 
     // When the process branch can't be created, the new root is given back.
     g_failAllocation = g_allocatedCount + 2;
-    CHECK(MmuCloneVirtualSpace(NULL, &failed, 0) == OS_EOOM);
+    CHECK(ArchMmuCloneVirtualSpace(NULL, &failed, 0) == OS_EOOM);
     CHECK(g_freedPage == (uintptr_t)g_allocatedPages[3]);
     g_failAllocation = 0;
 }
@@ -1256,7 +1256,7 @@ __TestCodeSyncs(void)
     g_bootAllocating = 0;
     g_allocatedCount = 0;
     g_failAllocation = 0;
-    CHECK(MmuCloneVirtualSpace(NULL, &g_process, 0) == OS_EOK);
+    CHECK(ArchMmuCloneVirtualSpace(NULL, &g_process, 0) == OS_EOK);
 
     // The page tables do not know the flag of a loader's mapping.
     CHECK(__EncodeAttributes(MAPPING_USERSPACE | MAPPING_COMMIT | MAPPING_XHWSYNC) ==
@@ -1281,7 +1281,7 @@ static unsigned int g_cleanedCount;
 
 // The zeros must be there before the cache lines are written back.
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

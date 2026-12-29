@@ -24,8 +24,8 @@ def main():
                  "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                        "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
-                        "librt/libusb/include"):
+                        "librt/libddk/include", "librt/libddk/usb-hci/include", "librt/libds/include",
+                        "librt/libgracht/include", "librt/libusb/include"):
             flags += ["-I", str(ROOT / include)]
         flags += ["-I", directory]
         environment = dict(os.environ)
@@ -53,10 +53,12 @@ def main():
             subprocess.run([binary], check=True, env=environment)
         # The fixtures use selected source files. Compile integration points too
         # so header and startup/teardown mistakes cannot hide in discarded code.
-        for source in ("common/transfer/bounce.c", "common/transfer/dma.c", "common/transfer/transfer.c",
-                       "common/manager.c", "uhci/transfer.c", "uhci/queue.c", "uhci/controller.c"):
+        for source in ("librt/libddk/usb-hci/transfer/bounce.c", "librt/libddk/usb-hci/transfer/dma.c",
+                       "librt/libddk/usb-hci/transfer/transfer.c", "librt/libddk/usb-hci/manager.c",
+                       "modules/serial/usb/uhci/transfer.c", "modules/serial/usb/uhci/queue.c",
+                       "modules/serial/usb/uhci/controller.c"):
             subprocess.run(flags + ["-Wno-unused-command-line-argument", "-fsyntax-only",
-                           str(ROOT / "modules/serial/usb" / source)], check=True)
+                           str(ROOT / source)], check=True)
 
 
 if __name__ == "__main__":

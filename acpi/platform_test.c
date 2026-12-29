@@ -17,7 +17,10 @@
 
 // Exercise the production readers and publication hook. ACPICA returns bounded
 // byte buffers so ASan catches reads beyond a declared table prefix or entry.
-#include <arch/acpi.h>
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/console.h>
+#include <arch/firmware.h>
 #include <component/cpu.h>
 #include <machine.h>
 #include "../../kernel/components/cpu_private.h"
@@ -99,7 +102,7 @@ GetProcessorCore(
     assert(id < ARM64_CPU_COUNT);
     return &g_cores[id];
 }
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     _In_ SystemCpuCore_t* core)
 {
@@ -127,7 +130,7 @@ Arm64AcpiReadConsole(
     return g_consoleStatus;
 }
 oserr_t
-SerialPortInitialize(void)
+ArchConsoleSerialInitialize(void)
 {
     g_serialCalls++;
     return g_serialStatus;
@@ -155,7 +158,7 @@ ArmIortInitialize(
     return g_iortStatus;
 }
 void
-SetMachineUmaMode(void)
+ArchPlatformSetUmaMode(void)
 {
     g_uma++;
 }
@@ -399,7 +402,7 @@ __GicV4MadtTests(void)
     assert(g_arm64Platform.Gic.Distributor == 0x17000000 && !g_arm64Platform.Gic.RegionCount);
     assert(g_machine.Processor.NumberOfCores == 18 && g_registered == 17);
     for (i = 0; i < 18; i++) {
-        const PlatformCpuCoreBlock_t* core = &g_cores[i].PlatformData;
+        const ArchCpuCoreBlock_t* core = &g_cores[i].PlatformData;
         unsigned int index = ((core->Affinity >> 16) & 0xff) * 6 + ((core->Affinity >> 8) & 0xff);
 
         assert((core->Affinity & 0xff) == 0 && index < 18);

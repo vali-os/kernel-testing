@@ -9,7 +9,7 @@
 #define dma_mb() __TestFullBarrier()
 static void __TestFullBarrier(void);
 #ifndef VIRTIO_QUEUE_SOURCE
-#define VIRTIO_QUEUE_SOURCE "../modules/virtio/common/queue.c"
+#define VIRTIO_QUEUE_SOURCE "../librt/libddk/virtio/queue.c"
 #endif
 #include VIRTIO_QUEUE_SOURCE
 #ifndef VIRTIO_BLK_REQUEST_SOURCE

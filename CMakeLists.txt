@@ -424,12 +424,13 @@ FetchContent_MakeAvailable(cmocka)
 
 add_executable(hid_parser_test
         ${CMAKE_CURRENT_SOURCE_DIR}/hid_parser_test.c
-        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/hid.c
-        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/report_parser.c
-        ${CMAKE_SOURCE_DIR}/modules/input/hid-common/report_handler.c)
+        ${CMAKE_SOURCE_DIR}/librt/libddk/hid/hid.c
+        ${CMAKE_SOURCE_DIR}/librt/libddk/hid/report_parser.c
+        ${CMAKE_SOURCE_DIR}/librt/libddk/hid/report_handler.c)
 target_include_directories(hid_parser_test PRIVATE
         ${CMAKE_SOURCE_DIR}/testing/include
-        ${CMAKE_SOURCE_DIR}/modules/input/hid-common
+        ${CMAKE_SOURCE_DIR}/librt/libddk/hid
+        ${CMAKE_SOURCE_DIR}/librt/libddk/hid/include
         ${CMAKE_SOURCE_DIR}/librt/libddk/include
         ${CMAKE_SOURCE_DIR}/librt/libos/include
         ${CMAKE_SOURCE_DIR}/librt/libds/include
@@ -616,6 +617,8 @@ add_test(NAME scheduler_timeout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_timeout_test.py --mutation-check)
 add_test(NAME futex_wake_timeout_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/futex_wake_timeout_test.py --mutation-check)
+add_test(NAME scheduler_expedite_test
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/scheduler_expedite_test.py --mutation-check)
 add_test(NAME txu_message_test
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/testing/txu_message_test.py --mutation-check)
 add_test(NAME thread_end_test

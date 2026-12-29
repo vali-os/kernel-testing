@@ -26,7 +26,7 @@
 #define __BCM_DISPLAY_TEST_MONITOR_HOST_H__
 
 #include <ddk/devices/connections.h>
-#include <edid/edid.h>
+#include <ddk/edid/edid.h>
 #include <os/types/grants.h>
 #include <os/types/handle.h>
 #include <stdbool.h>

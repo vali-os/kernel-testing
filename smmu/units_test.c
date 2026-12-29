@@ -24,6 +24,7 @@
 // in for the shared start state, the fault worker start and ThreadCreate, so
 // the cases control every input and see every call. The list itself is
 // tested in testing/iommu/boot_units_test.c.
+#include <arch/iommu.h>
 #include <os/osdefs.h>
 #include <assert.h>
 #include <stdarg.h>

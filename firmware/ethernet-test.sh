@@ -25,7 +25,7 @@ for include in kernel/include boot/include librt/libc/include librt/libos/includ
 done
 for source in services/deviced/dependency/consumer/requests.c \
               services/deviced/bus/rp1/child-resources.c services/deviced/bus/rp1/waiting.c \
-              services/deviced/bus/rp1/publish.c librt/libddk/devices/resources.c; do
+              services/deviced/bus/rp1/publish.c librt/libddk/system/devices/resources.c; do
     clang "${flags[@]}" "${includes[@]}" -I "$root/services/deviced" -I "$root/services/deviced/include" \
         -Wno-unused-command-line-argument -fsyntax-only "$root/$source"
 done

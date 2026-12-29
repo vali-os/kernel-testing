@@ -6,7 +6,7 @@
  */
 // This opt-in test must execute its checks in Release builds as well.
 #undef NDEBUG
-#include <arch/utils.h>
+#include <arch/cpu.h>
 #include <arch/interrupts.h>
 #include <assert.h>
 #include <component/cpu.h>
@@ -59,7 +59,7 @@ __Ipi(
 {
     (void)functions;
     (void)context;
-    __atomic_fetch_add(&g_ipis[ArchGetProcessorCoreId()], 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_ipis[ArchProcessorCoreId()], 1, __ATOMIC_RELEASE);
     return IRQSTATUS_HANDLED;
 }
 

@@ -54,8 +54,8 @@ bool HPETIsEmulatingLegacyController(void) { return g_hpetLegacy; }
 oserr_t HPETComparatorStart(int a, uint64_t b, int c, int d) { CHECK(g_hpetLegacy && b != 0); g_starts++; return g_startStatus; }
 oserr_t HPETComparatorStop(int a) { CHECK(g_hpetLegacy); g_stops++; return g_stopStatus; }
 oserr_t InterruptUnregister(uuid_t id) { CHECK(id == 1); g_unregistered++; return OS_EOK; }
-oserr_t ReadDirectIo(DeviceIoType_t t, uintptr_t a, size_t w, size_t* v) { abort(); }
-oserr_t WriteDirectIo(DeviceIoType_t t, uintptr_t a, size_t w, size_t v) { abort(); }
+oserr_t ArchIoRead(DeviceIoType_t t, uintptr_t a, size_t w, size_t* v) { abort(); }
+oserr_t ArchIoWrite(DeviceIoType_t t, uintptr_t a, size_t w, size_t v) { abort(); }
 uuid_t InterruptRegister(InterruptDescriptor_t* d, unsigned int f) { return 1; }
 oserr_t CpuHasFeatures(unsigned int a, unsigned int b) { return OS_EOK; }
 void _rdtsc(uint64_t* value) { *value = g_referenceTick * 1000000; }

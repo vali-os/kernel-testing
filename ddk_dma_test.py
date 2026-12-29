@@ -93,14 +93,14 @@ def main():
         )
         test_source = (ROOT / "testing/ddk_dma_test.c").read_text()
         for name, filename, old, new in mutations:
-            original = (ROOT / "librt/libddk/dma" / filename).read_text()
-            include = '#include "../librt/libddk/dma/' + filename + '"'
+            original = (ROOT / "librt/libddk/system/dma" / filename).read_text()
+            include = '#include "../librt/libddk/system/dma/' + filename + '"'
             assert test_source.count(include) == 1, name
             assert original.count(old) == 1, name
             mutant = output / "dma-mutant.c"
             mutant.write_text(original.replace(old, new).replace(
                 '#include "private.h"',
-                '#include "' + str(ROOT / "librt/libddk/dma/private.h") + '"'))
+                '#include "' + str(ROOT / "librt/libddk/system/dma/private.h") + '"'))
             mutant_test = output / "ddk_dma_test_mutant.c"
             mutant_test.write_text(test_source.replace(include, '#include "' + str(mutant) + '"'))
             mutant_binary = output / "ddk-dma-mutant"

@@ -5,7 +5,7 @@
 #include "v3d_program_fixture.h"
 #include "shm_host.h"
 #include "transport.h"
-#include "../../modules/graphics/common/private.h"
+#include "../../librt/libddk/graphics/private.h"
 #include <aio.h>
 #include <os/shm.h>
 #include <os/types/syslog.h>

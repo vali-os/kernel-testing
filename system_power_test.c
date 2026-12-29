@@ -133,7 +133,7 @@ CapabilityVerify(
     return g_capabilityResult;
 }
 
-uuid_t ArchGetProcessorCoreId(void) { return 2; }
+uuid_t ArchProcessorCoreId(void) { return 2; }
 Thread_t* ThreadCurrentForCore(uuid_t coreId) { CHECK(coreId == 2); return (Thread_t*)&g_steps; }
 const char* ThreadName(Thread_t* thread) { CHECK(thread == (Thread_t*)&g_steps); return "powertest"; }
 uuid_t ThreadHandle(Thread_t* thread) { CHECK(thread == (Thread_t*)&g_steps); return 7; }
@@ -329,7 +329,7 @@ __TestPsci(void)
     __CallUntilHalt(OSSYSTEMPOWER_OFF);
     CHECK(__Logged("not every core halted within"));
     CHECK(__StepCount(StepPsciCall) == 1);
-    CHECK(ArchSystemPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
+    CHECK(ArchPlatformPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
     puts("system power: PSCI SYSTEM_OFF and SYSTEM_RESET, no call method, a core that does not halt");
 }
 #endif
@@ -412,7 +412,7 @@ __TestRpiTrees(void)
     CHECK(TestRpiInitialize(__TreePath(RPI_FIRMWARE_DIR, "bcm2711-rpi-4-b.dtb")) == OS_EOOM);
     g_testPsci.Conduit = 0;
     TestPsciApply();
-    CHECK(ArchSystemPower(OSSYSTEMPOWER_REBOOT) == OS_ENOTSUPPORTED);
+    CHECK(ArchPlatformPower(OSSYSTEMPOWER_REBOOT) == OS_ENOTSUPPORTED);
     CHECK(g_testPm.WriteCount == 0);
     puts("system power: the Raspberry Pi power management block in the device tree");
 }
@@ -507,7 +507,7 @@ __TestRpiPowerOff(void)
     CHECK(g_testPm.WriteCount == 0);
     CHECK(__Logged("no power management block and no PSCI"));
     CHECK(__Logged("could not do the reboot: 8, halting"));
-    CHECK(ArchSystemPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
+    CHECK(ArchPlatformPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
     puts("system power: the Raspberry Pi 4 power-off through boot partition 63, the halt without it");
 }
 
@@ -651,7 +651,7 @@ __TestX86(void)
     g_testX86.AcpiAvailable = ACPI_NOT_AVAILABLE;
     __CallUntilHalt(OSSYSTEMPOWER_REBOOT);
     CHECK(__StepCount(StepAcpiReset) == 0 && g_testX86.PortWriteCount == 3);
-    CHECK(ArchSystemPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
+    CHECK(ArchPlatformPower((enum OSSystemPowerKind)0) == OS_EINVALPARAMS);
     puts("system power: ACPI S5, the ACPI reset, port 0xCF9 and the keyboard controller");
 }
 #endif

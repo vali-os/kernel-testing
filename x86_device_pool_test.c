@@ -24,7 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// MmuGetDevicePool picks the highest free block below 4 GiB that is aligned
+// ArchMmuGetDevicePool picks the highest free block below 4 GiB that is aligned
 // to the pool size (X86_DEVICE_POOL_SIZE). The test map has one RAM entry
 // that covers all of that memory, so the pool ends at 4 GiB. AMD64 uses
 // 16 MiB and i386 2 MiB. The runner builds this test for both.
@@ -74,8 +74,8 @@ main(int argc, char** argv)
         entry.Type = VBootMemoryType_Reserved;
     }
 
-    assert(MmuGetDevicePool(NULL) == OS_EINVALPARAMS);
-    status = MmuGetDevicePool(&pool);
+    assert(ArchMmuGetDevicePool(NULL) == OS_EINVALPARAMS);
+    status = ArchMmuGetDevicePool(&pool);
     assert(status == (fail ? OS_ENOENT : OS_EOK));
     if (fail) {
         assert(pool.Base == 0xfeed && pool.Length == 0xfeed && !pool.Cached);
@@ -87,7 +87,7 @@ main(int argc, char** argv)
 
     // Change the boot map after selection. Success and failure remain saved.
     entry.Type = fail ? VBootMemoryType_Available : VBootMemoryType_Reserved;
-    assert(MmuGetDevicePool(&pool) == status);
+    assert(ArchMmuGetDevicePool(&pool) == status);
     assert(pool.Base == (fail ? 0xfeed : EXPECTED_POOL_BASE));
     assert(pool.Length == (fail ? 0xfeed : EXPECTED_POOL_LENGTH));
     assert(pool.Cached == !fail);
@@ -98,7 +98,7 @@ main(int argc, char** argv)
         PlatformMemoryConfiguration_t configuration;
 
         memset(&configuration, 0xA5, sizeof(configuration));
-        MmuGetMemoryConfiguration(&configuration);
+        ArchMmuGetConfiguration(&configuration);
         assert(configuration.FirstAllocatableAddress == 0x1000);
         assert(configuration.FirstAllocatableAddress % configuration.PageSize == 0);
     }

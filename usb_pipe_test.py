@@ -3,7 +3,7 @@
 they catch the regressions listed below.
 
 The tests are the cases of testing/xhci_pipe_test.inc. They run the pipes of
-the usbhost contract (modules/serial/usb/common/transfer/pipe.c) with the
+the usbhost contract (librt/libddk/usb-hci/transfer/pipe.c) with the
 real xHCI transfer, command and endpoint code and the real USB manager,
 against the command ring model of testing/xhci_command_test.inc. The program
 is xhci_dma_manager_test.c, which testing/xhci_mmio_test.sh and
@@ -31,14 +31,15 @@ import xhci_command_test as harness  # noqa: E402
 
 ROOT = harness.ROOT
 USB = ROOT / 'modules/serial/usb'
+USB_HCI = ROOT / 'librt/libddk/usb-hci'
 SOURCES = ('xhci_dma_manager_test.c', 'xhci_dma_manager_host.c', 'usb_transfer_bounce_host.c')
 
-PIPE = 'common/transfer/pipe.c'
-MANAGER = 'common/manager.c'
-TRANSFER = 'xhci/transfer.c'
-COMMAND = 'xhci/command.c'
+PIPE = 'librt/libddk/usb-hci/transfer/pipe.c'
+MANAGER = 'librt/libddk/usb-hci/manager.c'
+TRANSFER = 'modules/serial/usb/xhci/transfer.c'
+COMMAND = 'modules/serial/usb/xhci/command.c'
 
-# (file under modules/serial/usb, the exact text, its replacement, what the mutation breaks)
+# (file under repo root, the exact text, its replacement, what the mutation breaks)
 MUTATIONS = [
     # Who gets the events of a pipe, and how it is named in them.
     (PIPE, '    if (gracht_server_register_client(message) != 0) {', '    if (false) {',
@@ -270,14 +271,20 @@ MUTATIONS = [
 
 
 def copy_tree(directory):
-    """A copy of the xHCI driver, the common USB code and the test sources,
-    at the same relative places. librt is linked from the working tree."""
+    """A copy of the xHCI driver, the USB HCI library and the test sources,
+    at the same relative places. The rest of librt is linked from the working tree."""
     tree = Path(directory) / 'tree'
     if tree.exists():
         shutil.rmtree(tree)
-    for part in ('xhci', 'common'):
-        shutil.copytree(USB / part, tree / 'modules/serial/usb' / part)
-    (tree / 'librt').symlink_to(ROOT / 'librt')
+    shutil.copytree(USB / 'xhci', tree / 'modules/serial/usb/xhci')
+    (tree / 'librt/libddk').mkdir(parents=True)
+    shutil.copytree(USB_HCI, tree / 'librt/libddk/usb-hci')
+    for entry in (ROOT / 'librt').iterdir():
+        if entry.name != 'libddk':
+            (tree / 'librt' / entry.name).symlink_to(entry)
+    for entry in (ROOT / 'librt/libddk').iterdir():
+        if entry.name != 'usb-hci':
+            (tree / 'librt/libddk' / entry.name).symlink_to(entry)
     testing = tree / 'testing'
     testing.mkdir()
     for path in (ROOT / 'testing').iterdir():
@@ -292,7 +299,7 @@ def main():
     args = parser.parse_args()
 
     for name, before, _, reason in MUTATIONS:
-        count = (USB / name).read_text().count(before)
+        count = (ROOT / name).read_text().count(before)
         if count != 1:
             raise SystemExit(f'mutation "{reason}": its text is found {count} times in {name}')
 
@@ -310,7 +317,7 @@ def main():
         survivors = []
         for name, before, after, reason in MUTATIONS:
             tree = copy_tree(directory)
-            source = tree / 'modules/serial/usb' / name
+            source = tree / name
             source.write_text(source.read_text().replace(before, after))
             binary = harness.build(directory, SOURCES, Path(directory) / 'mutant', tree)
             try:

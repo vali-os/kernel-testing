@@ -70,14 +70,14 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         & $Compiler @flags @sourceFlags @includes -DLIBC_KERNEL -D__LIBDS_KERNEL__ -c (Join-Path $root $source) -o $object
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $arch $source" }
     }
-    & $Compiler @flags @includes -c "$root/librt/libddk/interrupts/interrupt.c" -o "$output/$arch-ddk.obj"
+    & $Compiler @flags @includes -c "$root/librt/libddk/system/interrupts/interrupt.c" -o "$output/$arch-ddk.obj"
     if ($LASTEXITCODE -ne 0) { throw "DDK compilation failed: $arch" }
-    & $Compiler @flags @includes -c "$root/librt/libddk/interrupts/pci.c" -o "$output/$arch-ddk-pci.obj"
+    & $Compiler @flags @includes -c "$root/librt/libddk/system/interrupts/pci.c" -o "$output/$arch-ddk-pci.obj"
     if ($LASTEXITCODE -ne 0) { throw "PCI policy compilation failed: $arch" }
     & $Compiler @flags @includes -c "$root/testing/interrupt_contract_compile.c" -o "$output/$arch-contract.obj"
     if ($LASTEXITCODE -ne 0) { throw "Interrupt wire layout failed: $arch" }
     foreach ($source in @('services/deviced/bus/pci/msi.c', 'services/deviced/bus/pci/msix.c',
-        'services/deviced/bus/pci/msix-device.c', 'librt/libddk/io/deviceio.c', 'services/deviced/bus/pci/device.c',
+        'services/deviced/bus/pci/msix-device.c', 'librt/libddk/system/io/deviceio.c', 'services/deviced/bus/pci/device.c',
         'services/deviced/bus/pci/discovery.c', 'services/deviced/bus/pci/host.c',
         'testing/modules/edu/main.c', 'testing/modules/rocker/main.c')) {
         & $Compiler @flags @includes -c "$root/$source" -o "$output/$arch-$($source.Replace('/','_')).obj"

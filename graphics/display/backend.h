@@ -27,7 +27,7 @@
 #ifndef __DISPLAY_TEST_BACKEND_H__
 #define __DISPLAY_TEST_BACKEND_H__
 
-#include <display/service.h>
+#include <ddk/display/service.h>
 
 #define DISPLAY_TEST_OUTPUTS 2U
 #define DISPLAY_TEST_MODES 2U

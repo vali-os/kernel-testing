@@ -4,7 +4,7 @@
 // __ModelStep, which plays the hardware: it consumes commands and FIFO words,
 // and reports a finished transfer. Register values are taken from the Linux
 // GENI driver headers, written out here independently of the kernel code.
-#include <arch/output.h>
+#include <arch/console.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -124,7 +124,7 @@ __Print(
     const char* text)
 {
     while (*text) {
-        SerialPutCharacter(*text++);
+        ArchConsoleSerialPutChar(*text++);
     }
 }
 
@@ -137,8 +137,8 @@ main(void)
     // the newline as "\r\n", every FIFO word holding its character in all
     // four bytes, and the status cleared after each transfer.
     __Reset();
-    assert(SerialPortInitialize() == OS_EOK && g_maps == 1);
-    assert(VideoGetTerminal()->AvailableOutputs & VIDEO_UART);
+    assert(ArchConsoleSerialInitialize() == OS_EOK && g_maps == 1);
+    assert(ArchConsoleGetTerminal()->AvailableOutputs & VIDEO_UART);
     __Print("Hi\nV");
     assert(g_sentCount == 5 && g_commands == 5 && !g_badWords);
     assert(!memcmp(g_sent, "Hi\r\nV", 5));
@@ -149,10 +149,10 @@ main(void)
     // The engine must run the UART protocol, and must not be in DMA mode.
     __Reset();
     REG(MODEL_FW_REVISION) = 1U << 8;
-    assert(SerialPortInitialize() == OS_ENOTSUPPORTED && g_consoleState == ConsoleUnavailable);
+    assert(ArchConsoleSerialInitialize() == OS_ENOTSUPPORTED && g_consoleState == ConsoleUnavailable);
     REG(MODEL_FW_REVISION) = 2U << 8;
     REG(MODEL_DMA_MODE) = 1;
-    assert(SerialPortInitialize() == OS_ENOTSUPPORTED);
+    assert(ArchConsoleSerialInitialize() == OS_ENOTSUPPORTED);
     __Print("x");
     assert(!g_commands && !g_sentCount);
 
@@ -161,14 +161,14 @@ main(void)
     __Reset();
     REG(MODEL_STATUS) = 1;
     g_wordPending = 1;
-    assert(SerialPortInitialize() == OS_EOK && g_sentCount == 1);
+    assert(ArchConsoleSerialInitialize() == OS_EOK && g_sentCount == 1);
     __Reset();
     REG(MODEL_STATUS) = 1;
-    assert(SerialPortInitialize() == OS_ETIMEOUT && g_consoleState == ConsoleUnavailable);
+    assert(ArchConsoleSerialInitialize() == OS_ETIMEOUT && g_consoleState == ConsoleUnavailable);
 
     // A FIFO that never drains: nothing is written, and the console stops.
     __Reset();
-    assert(SerialPortInitialize() == OS_EOK);
+    assert(ArchConsoleSerialInitialize() == OS_EOK);
     g_fifoStuck = 1;
     REG(MODEL_FIFO_STATUS) = 16;
     __Print("A");
@@ -177,7 +177,7 @@ main(void)
     // A transfer that never reports done stops the console. After that no
     // register is written again.
     __Reset();
-    assert(SerialPortInitialize() == OS_EOK);
+    assert(ArchConsoleSerialInitialize() == OS_EOK);
     g_noDone = 1;
     __Print("B");
     assert(g_commands == 1 && g_consoleState == ConsoleStalled);

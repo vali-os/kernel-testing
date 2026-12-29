@@ -23,8 +23,8 @@ These programs are built:
                     well: the registration of a hub, the limit of the wait
                     for the controller driver and the depth usbd tells a
                     SuperSpeed hub.
-  usb_registration  testing/usb_registration_test.c with libddk's
-                    services/usb.c, which
+  usb_registration  testing/usb_registration_test.c with libusb's
+                    service.c, which
                     testing/usb_controller_cleanup_test.sh builds as well: the
                     limit of the hub driver's wait for usbd, and when the hub
                     is unregistered after a failure.
@@ -79,7 +79,8 @@ HEADER = f'{HUB}/hub.h'
 PORT_EVENT = f'{USBD}/port_event.c'
 HUBS = f'{USBD}/hubs.c'
 LIBDDK = 'librt/libddk'
-REGISTER = f'{LIBDDK}/services/usb.c'
+LIBUSB = 'librt/libusb'
+REGISTER = f'{LIBUSB}/service.c'
 
 # (program, file, the exact text, its replacement, what the mutation breaks)
 MUTATIONS = [
@@ -513,10 +514,10 @@ def copy_tree(directory):
     tree = Path(directory) / 'tree'
     if tree.exists():
         shutil.rmtree(tree)
-    for part in (HUB, USBD, LIBDDK):
+    for part in (HUB, USBD, LIBDDK, LIBUSB):
         shutil.copytree(ROOT / part, tree / part)
     for part in (ROOT / 'librt').iterdir():
-        if part != ROOT / LIBDDK:
+        if part not in (ROOT / LIBDDK, ROOT / LIBUSB):
             (tree / 'librt' / part.name).symlink_to(part)
     (tree / 'testing').mkdir()
     for source, _ in PROGRAMS.values():

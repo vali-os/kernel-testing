@@ -1,7 +1,7 @@
 // Run the production core and BCM2711 backend against a W1C/mask MMIO model.
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
-#include <arch/platform.h>
+#include <arch/types.h>
 #undef MAX_SUPPORTED_INTERRUPTS
 #undef INTERRUPT_MESSAGE_BASE
 #define INTERRUPT_MESSAGE_BASE 1024

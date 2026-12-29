@@ -5,5 +5,5 @@
 #define UsbManagerChainEnumerate __UnusedManagerChainEnumerate
 #define UsbManagerProcessTransfers __UnusedManagerProcessTransfers
 #define UsbManagerClearTransfers __UnusedManagerClearTransfers
-#include "../modules/serial/usb/common/manager.c"
+#include "../librt/libddk/usb-hci/manager.c"
 #include "usb_pipe_none.inc"

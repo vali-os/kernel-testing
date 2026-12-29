@@ -6,6 +6,7 @@
 #define USER_COPY_SOURCE "../../kernel/memory/space/usercopy.c"
 #endif
 #include USER_COPY_SOURCE
+#include <arch/cpu.h>
 #include "../../kernel/api/priv.c"
 #undef __MODULE
 #ifndef SYSTEM_CALL_SOURCE
@@ -62,7 +63,7 @@ static uint8_t g_table[] = { 1, 2, 3, 4 };
 
 SystemMachine_t* GetMachine(void) { return &g_machine; }
 SystemDomain_t* GetCurrentDomain(void) { return NULL; }
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 Thread_t* ThreadCurrentForCore(uuid_t core) { (void)core; return (Thread_t*)1; }
 MemorySpace_t* ThreadMemorySpace(Thread_t* thread) { (void)thread; return &g_space; }
 
@@ -280,11 +281,17 @@ ArchMmuSyncCode(
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     _In_ void*  start,
     _In_ size_t length)
 {
     CHECK(!"a code sync does not flush translations");
+}
+
+unsigned int
+ArchProcessorGetFeatures(void)
+{
+    return 0;
 }
 
 oserr_t

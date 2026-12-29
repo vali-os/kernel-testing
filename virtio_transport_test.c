@@ -1,5 +1,5 @@
 /**
- * Run the real Virtio PCI transport (modules/virtio/common/pci.c) against a
+ * Run the real Virtio PCI transport (librt/libddk/virtio/pci.c) against a
  * model of one PCI function. The model records bus control requests, device
  * status writes and DMA context calls in order.
  *
@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef VIRTIO_PCI_SOURCE
-#define VIRTIO_PCI_SOURCE "../modules/virtio/common/pci.c"
+#define VIRTIO_PCI_SOURCE "../librt/libddk/virtio/pci.c"
 #endif
 #include VIRTIO_PCI_SOURCE
 

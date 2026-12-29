@@ -2,7 +2,7 @@
 #ifndef __GRAPHICS_TEST_PROTOCOL_H__
 #define __GRAPHICS_TEST_PROTOCOL_H__
 #include "backend.h"
-#include <graphics/protocol.h>
+#include <ddk/graphics/protocol.h>
 
 /**
  * @brief Register software commands beside an already attached common protocol.

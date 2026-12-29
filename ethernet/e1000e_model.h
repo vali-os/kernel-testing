@@ -33,7 +33,7 @@
 #include <ddk/utils.h>
 #include <ioset.h>
 #include <os/usched/job.h>
-#include "../../modules/eth/common/netadapter.h"
+#include <ddk/eth/netadapter.h>
 #include "../../modules/eth/e1000e/e1000e.h"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s (%s)\n", __LINE__, #x, __FILE__); exit(1); } } while (0)

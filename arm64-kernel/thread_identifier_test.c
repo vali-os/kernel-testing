@@ -108,7 +108,7 @@ GetProcessorCore(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }
@@ -241,6 +241,15 @@ ArchThreadDestroy(
     _In_ Thread_t* thread)
 {
     return OS_EOK;
+}
+
+void
+ArchThreadSetUserTls(
+    _In_ Thread_t* thread,
+    _In_ uintptr_t tlsAddress)
+{
+    (void)thread;
+    (void)tlsAddress;
 }
 
 void

@@ -33,7 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <controller-host.h>
+#include <ddk/platform/controller-host.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/firmware-node.h>
 #include <ddk/devices/resources.h>

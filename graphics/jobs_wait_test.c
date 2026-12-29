@@ -7,7 +7,7 @@
  * finish retry tests do, and says so where it does it.
  */
 #include "wait_fixture.h"
-#include "../../modules/graphics/common/private.h"
+#include "../../librt/libddk/graphics/private.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

@@ -9,7 +9,8 @@
 // host, as arm64-kernel/mip_test.c does: 2048 is generic AArch64, where
 // indices 256 and up live in leaves that the table allocates.
 #ifdef INTERRUPT_TEST_TABLE_SIZE
-#include <arch/platform.h>
+#include <arch/types.h>
+#include <arch/cpu.h>
 #undef MAX_SUPPORTED_INTERRUPTS
 #define MAX_SUPPORTED_INTERRUPTS INTERRUPT_TEST_TABLE_SIZE
 #endif
@@ -1378,13 +1379,13 @@ static void __TestFree(void* value)
 #define free __TestFree
 // interrupt_table_test.py also swaps in mutated copies of libddk's interrupt.c.
 #ifndef DDK_INTERRUPT_SOURCE
-#define DDK_INTERRUPT_SOURCE "../librt/libddk/interrupts/interrupt.c"
+#define DDK_INTERRUPT_SOURCE "../librt/libddk/system/interrupts/interrupt.c"
 #endif
 #include DDK_INTERRUPT_SOURCE
-#include "../librt/libddk/interrupts/pci.c"
+#include "../librt/libddk/system/interrupts/pci.c"
 #undef calloc
 #undef free
-#include "../librt/libddk/interrupts/bus.c"
+#include "../librt/libddk/system/interrupts/bus.c"
 
 // The flags of the last __ResolveLineSource.
 #define __TEST_NO_CONFORM 0xA5A5U

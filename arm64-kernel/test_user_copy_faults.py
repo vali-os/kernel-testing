@@ -80,7 +80,7 @@ MUTATIONS = [
      'status = ArchCopyFromUser(kernelBuffer, userBuffer, length, false);'),
     ('the first half of a failed read stays', 'half', COPY, '        memset(kernelBuffer, 0, length);\n', ''),
     ('the old copy of the entry stays', 'endless', COPY,
-     '        CpuInvalidateMemoryCache((void*)address, pageSize);\n        return true;\n', '        return true;\n'),
+     '        ArchMmuInvalidateTlb((void*)address, pageSize);\n        return true;\n', '        return true;\n'),
 ]
 
 

@@ -26,7 +26,10 @@
 // The boot MPIDR is the CPU the kernel runs on. It defaults to the first
 // enabled GICC entry, which is the boot CPU on the machines tested so far.
 // Exit status 1 means a table the boot path cannot do without was refused.
-#include <arch/acpi.h>
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/console.h>
+#include <arch/firmware.h>
 #include <component/cpu.h>
 #include <interrupts/controller.h>
 #include <machine.h>
@@ -86,7 +89,7 @@ GetProcessorCore(
     return id < ARM64_CPU_COUNT ? &g_cores[id] : NULL;
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     _In_ SystemCpuCore_t* core)
 {
@@ -118,13 +121,13 @@ LogFlush(void)
 }
 
 oserr_t
-SerialPortInitialize(void)
+ArchConsoleSerialInitialize(void)
 {
     return OS_EOK;
 }
 
 void
-SetMachineUmaMode(void)
+ArchPlatformSetUmaMode(void)
 {
 }
 

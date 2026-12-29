@@ -1,4 +1,4 @@
-#include <arch/output.h>
+#include <arch/console.h>
 #include <console.h>
 #include <assert.h>
 #include <stdio.h>
@@ -54,9 +54,9 @@ __CheckBootFramebuffer(void)
     OSBootVideoDescriptor_t query;
     BootTerminal_t          untouched;
 
-    assert(VideoGetTerminal()->Info.Type == OSBOOTVIDEO_NONE);
-    assert(VideoSetBootFramebuffer(&rgb, VideoGetTerminal()) == OS_EOK);
-    assert(VideoGetTerminal()->FrameBufferAddressPhysical == 0x80000000ULL);
+    assert(ArchConsoleGetTerminal()->Info.Type == OSBOOTVIDEO_NONE);
+    assert(VideoSetBootFramebuffer(&rgb, ArchConsoleGetTerminal()) == OS_EOK);
+    assert(ArchConsoleGetTerminal()->FrameBufferAddressPhysical == 0x80000000ULL);
     assert(VideoQuery(&query) == OS_EOK);
     assert(query.Type == OSBOOTVIDEO_FRAMEBUFFER && query.Width == 1280 && query.Height == 800);
     assert(query.DepthBits == 32 && query.BytesPerScanline == 5376);
@@ -66,10 +66,10 @@ __CheckBootFramebuffer(void)
     assert(query.Alpha.Position == 24 && query.Alpha.Mask == 0xff);
 
     // BGR order reaches syslogd unchanged, and the serial output stays on.
-    assert(VideoSetBootFramebuffer(&bgr, VideoGetTerminal()) == OS_EOK);
+    assert(VideoSetBootFramebuffer(&bgr, ArchConsoleGetTerminal()) == OS_EOK);
     assert(VideoQuery(&query) == OS_EOK);
     assert(query.Red.Position == 16 && query.Blue.Position == 0 && query.Green.Position == 8);
-    assert(VideoGetTerminal()->AvailableOutputs & VIDEO_UART);
+    assert(ArchConsoleGetTerminal()->AvailableOutputs & VIDEO_UART);
 
     // Without a framebuffer the terminal is left as it is.
     memset(&untouched, 0xa5, sizeof(untouched));
@@ -81,30 +81,30 @@ __CheckBootFramebuffer(void)
 
 int main(void)
 {
-    assert(SerialPortInitialize() == OS_ENOENT && !g_maps);
+    assert(ArchConsoleSerialInitialize() == OS_ENOENT && !g_maps);
 #if !defined(VALI_ARM64_GENI_CONSOLE)
     // Without the option there is no GENI backend: the UART is not mapped.
     g_arm64Platform.Uart = 0x894000;
     g_arm64Platform.UartKind = Arm64UartGeni;
-    assert(SerialPortInitialize() == OS_ENOTSUPPORTED && !g_maps && !g_uart);
+    assert(ArchConsoleSerialInitialize() == OS_ENOTSUPPORTED && !g_maps && !g_uart);
     g_arm64Platform.UartKind = Arm64UartPl011;
 #endif
     g_arm64Platform.Uart = 0x9000000;
     g_arm64Platform.UartLength = ARM64_UART_REGION_MINIMUM;
     g_fail = 1;
-    assert(SerialPortInitialize() == OS_EOOM);
+    assert(ArchConsoleSerialInitialize() == OS_EOOM);
     g_fail = 0;
-    assert(SerialPortInitialize() == OS_EOK);
-    assert(VideoGetTerminal()->AvailableOutputs & VIDEO_UART);
-    SerialPutCharacter('A');
+    assert(ArchConsoleSerialInitialize() == OS_EOK);
+    assert(ArchConsoleGetTerminal()->AvailableOutputs & VIDEO_UART);
+    ArchConsoleSerialPutChar('A');
     assert(g_registers[0] == 'A');
     g_registers[ARM64_UART_FLAGS / 4] = ARM64_UART_TX_FULL;
-    SerialPutCharacter('\n');
+    ArchConsoleSerialPutChar('\n');
     assert(g_consoleState == ConsoleStalled && g_registers[0] == 'A');
     // Clearing TXFF after a failure must not make later log bytes pay another
     // polling delay or unexpectedly restart a console disabled for this boot.
     g_registers[ARM64_UART_FLAGS / 4] = 0;
-    SerialPutCharacter('B');
+    ArchConsoleSerialPutChar('B');
     assert(g_registers[0] == 'A');
     __CheckBootFramebuffer();
     puts("PL011 bounded polling and boot framebuffer description: PASS");

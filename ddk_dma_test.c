@@ -95,14 +95,14 @@ __Free(void* pointer)
 #define malloc __Allocate
 #define calloc __Calloc
 #define free __Free
-#include "../librt/libddk/dma/resource.c"
-#include "../librt/libddk/dma/buffer.c"
-#include "../librt/libddk/dma/mapping.c"
-#include "../librt/libddk/dma/context.c"
+#include "../librt/libddk/system/dma/resource.c"
+#include "../librt/libddk/system/dma/buffer.c"
+#include "../librt/libddk/system/dma/mapping.c"
+#include "../librt/libddk/system/dma/context.c"
 #undef free
 #undef calloc
 #undef malloc
-#include "../librt/libddk/devices/device.c"
+#include "../librt/libddk/system/devices/device.c"
 
 
 static int g_releaseFailure;

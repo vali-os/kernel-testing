@@ -33,6 +33,8 @@
  *   adjacent ranges are accepted.
  */
 
+#include <arch/cpu.h>
+#include <arch/firmware.h>
 #include <os/osdefs.h>
 #include <ds/list.h>
 // The host-only libds initializer includes a trailing semicolon; use its value
@@ -154,7 +156,7 @@ __RunJanitor(void)
 }
 
 oserr_t
-ArchFirmwareClassifyMemory(uint64_t physical, size_t length, struct FirmwareMemoryClassification* classificationOut)
+ArchFirmwareClassifyMemory(uint64_t physical, size_t length, FirmwareMemoryClassification_t* classificationOut)
 {
     // Every range of this test is device registers. The RAM check has its
     // own test (deviceio_mapping_test.c).
@@ -184,7 +186,7 @@ GetCurrentMemorySpaceHandle(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }
@@ -207,7 +209,7 @@ MemorySpaceUnmap(MemorySpace_t* space, vaddr_t address, size_t length)
 }
 
 oserr_t
-SetDirectIoAccess(uuid_t coreId, MemorySpace_t* memorySpace, uint16_t port, int enable)
+ArchIoSetAccess(uuid_t coreId, MemorySpace_t* memorySpace, uint16_t port, int enable)
 {
     (void)coreId;
     (void)memorySpace;

@@ -148,10 +148,10 @@ KERNEL_REQUEST = re.compile(r'ScSystemPower: (power-off|reboot) asked by thread 
 KERNEL_HALTING = re.compile(r'ScSystemPower: \d+ other core\(s\) asked to halt, calling the platform')
 KERNEL_REFUSED = re.compile(r'ScSystemPower: the power-off asked by memory space \d+ was refused: \d+')
 CAPABILITY_MISSING = re.compile(r'CapabilityVerify missing capabilities 0x200')
-RPI_UNSUPPORTED = re.compile(r'ArchSystemPower: the Raspberry Pi cannot turn itself off without PSCI, '
+RPI_UNSUPPORTED = re.compile(r'ArchPlatformPower: the Raspberry Pi cannot turn itself off without PSCI, '
                              r'the cores halt and the power can be cut now')
 # The Raspberry Pi 4 power-off: boot partition 63 (0x555) in PM_RSTS.
-RPI_HALT_PARTITION = re.compile(r'ArchSystemPower: PM_RSTS is 0x([0-9a-f]+), the firmware halts after the watchdog reset')
+RPI_HALT_PARTITION = re.compile(r'ArchPlatformPower: PM_RSTS is 0x([0-9a-f]+), the firmware halts after the watchdog reset')
 KERNEL_FAILED = re.compile(r'ScSystemPower: the platform could not do the (power-off|reboot): (\d+), halting')
 # The kernel logs this for each VT-d unit whose translation it turned off
 # (kernel/arch/x86/iommu/vtd/unit.c).

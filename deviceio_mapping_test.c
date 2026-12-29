@@ -1,3 +1,5 @@
+#include <arch/cpu.h>
+#include <arch/firmware.h>
 #include <os/osdefs.h>
 #include <ds/list.h>
 // The host-only libds initializer includes a trailing semicolon; use its value
@@ -30,7 +32,7 @@ static uintptr_t g_unmapped;
 
 // The answer of the fake classifier, and what it was asked. A registration
 // test sets the answer, registers a range and checks the warning count.
-static struct FirmwareMemoryClassification g_classification;
+static FirmwareMemoryClassification_t g_classification;
 static oserr_t      g_classifyResult;
 static unsigned int g_classifyCalls;
 static uint64_t     g_classifyPhysical;
@@ -100,13 +102,13 @@ GetCurrentMemorySpaceHandle(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }
 
 oserr_t
-SetDirectIoAccess(uuid_t coreId, MemorySpace_t* memorySpace, uint16_t port, int enable)
+ArchIoSetAccess(uuid_t coreId, MemorySpace_t* memorySpace, uint16_t port, int enable)
 {
     // Only port windows use this, and the cases acquire memory windows.
     (void)coreId;
@@ -139,7 +141,7 @@ static int g_realClassifier;
 #endif
 
 oserr_t
-ArchFirmwareClassifyMemory(uint64_t physical, size_t length, struct FirmwareMemoryClassification* classificationOut)
+ArchFirmwareClassifyMemory(uint64_t physical, size_t length, FirmwareMemoryClassification_t* classificationOut)
 {
     g_classifyCalls++;
     g_classifyPhysical = physical;

@@ -27,7 +27,7 @@
  * runs without a module the calls of a module. handle_host_os.c gives the
  * libos calls that the session-handle library and the clients make.
  */
-#include <graphics/backend.h>
+#include <ddk/graphics/backend.h>
 
 // The security group of the graphics service in GraphicsHandleHostOps. The
 // SHM model uses the same value (GRAPHICS_SHM_HOST_SERVICE_GROUP).

@@ -3,7 +3,7 @@
 #include <stdarg.h>
 #include <cmocka.h>
 #include <string.h>
-#include "hid.h"
+#include <ddk/hid/hid.h>
 
 void OSSysLogWrite(int level, const char* format, ...)
 {

@@ -36,7 +36,7 @@
 #ifndef __DISPLAY_TEST_HANDLES_H__
 #define __DISPLAY_TEST_HANDLES_H__
 
-#include <display/backend.h>
+#include <ddk/display/backend.h>
 
 #define DISPLAY_TEST_HANDLES 32U
 

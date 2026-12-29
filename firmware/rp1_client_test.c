@@ -2,8 +2,8 @@
 #define main __RuntimeTests
 #include "rp1_runtime_test.c"
 #undef main
-#include "../../librt/libddk/interrupts/interrupt.c"
-#include "../../librt/libddk/interrupts/pci.c"
+#include "../../librt/libddk/system/interrupts/interrupt.c"
+#include "../../librt/libddk/system/interrupts/pci.c"
 #include <os/barrier.h>
 #undef mb
 #define mb() atomic_thread_fence(memory_order_seq_cst)

@@ -1,5 +1,5 @@
 // Checks the busy retry in StorageTransfer and StorageFlush
-// (librt/libddk/services/storage.c). The production source is compiled into
+// (librt/libddk/storage/transfer.c). The production source is compiled into
 // this file. Doubles replace the grant token calls, the ctt_storage transfer
 // and flush IPC, the gracht wait and the usched sleep. The sleep moves a fake
 // clock, so the total wait can be checked without waiting.
@@ -15,7 +15,7 @@
 void timespec_add(const struct timespec* a, const struct timespec* b, struct timespec* result);
 
 #ifndef DDK_STORAGE_SOURCE
-#define DDK_STORAGE_SOURCE "../librt/libddk/services/storage.c"
+#define DDK_STORAGE_SOURCE "../librt/libddk/storage/transfer.c"
 #endif
 #include DDK_STORAGE_SOURCE
 

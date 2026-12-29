@@ -52,7 +52,7 @@ __FenceFree(void* memory)
 #define free __FenceFree
 #include "../librt/libos/fence_storage.c"
 #include "../librt/libos/fence.c"
-#include "../librt/libddk/dma/fence.c"
+#include "../librt/libddk/system/dma/fence.c"
 #undef free
 #undef malloc
 

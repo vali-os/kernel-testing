@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODEL = "testing/cache_model.inc"
 
 MODEL_TEST = ("testing/cache_model_test.c",)
-MODEL_TEST_HEADER = "arch/utils.h"
+MODEL_TEST_HEADER = "arch/cache.h"
 
 # run_host_test adds kernel/memory/shm/view.c and kernel/memory/space/mapping.c
 # because the list names kernel/memory/shm/shm.c.

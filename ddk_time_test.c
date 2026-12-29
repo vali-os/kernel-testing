@@ -1,5 +1,5 @@
 // Checks the driver time helpers: DDKGetTimeUs, DDKGetTimeMs and DDKStallUs
-// (librt/libddk/utils/time.c), and usched_deadline_after_us and
+// (librt/libddk/system/utils/time.c), and usched_deadline_after_us and
 // usched_job_sleep_us (librt/libos/uthreads/deadline.c). Both production
 // sources are compiled into this file. Doubles replace OSGetTime, OSStall,
 // the spinlock, the system log, timespec_get (wrapped at link time) and
@@ -13,7 +13,7 @@
 #include <time.h>
 
 #ifndef DDK_TIME_SOURCE
-#define DDK_TIME_SOURCE "../librt/libddk/utils/time.c"
+#define DDK_TIME_SOURCE "../librt/libddk/system/utils/time.c"
 #endif
 #ifndef USCHED_DEADLINE_SOURCE
 #define USCHED_DEADLINE_SOURCE "../librt/libos/uthreads/deadline.c"

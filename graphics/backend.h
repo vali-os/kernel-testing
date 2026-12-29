@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef __GRAPHICS_TEST_BACKEND_H__
 #define __GRAPHICS_TEST_BACKEND_H__
-#include <graphics/job.h>
+#include <ddk/graphics/job.h>
 #include "handle_host.h"
 
 /** Allocation counters and failures, independent of already accepted work. */

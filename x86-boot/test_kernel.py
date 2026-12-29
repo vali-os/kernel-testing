@@ -170,10 +170,10 @@ def main():
     optional = struct.unpack_from('<I', data, 60)[0] + 24
     image_base = struct.unpack_from('<Q', data, optional + 24)[0]
     mapping = (build / 'bin/kernel.map').read_text()
-    memory_entry = image_base + symbol(mapping, 'MmuLoadKernel')
+    memory_entry = image_base + symbol(mapping, 'ArchMmuLoadKernel')
     acpi_entry = image_base + symbol(mapping, 'AcpiInitializeEarly')
     panic = image_base + symbol(mapping, 'DebugPanic')
-    # The copy of the memory map that MmuLoadKernel keeps (memory-map.c). An
+    # The copy of the memory map that ArchMmuLoadKernel keeps (memory-map.c). An
     # entry is 36 bytes: Type, PhysicalBase, VirtualBase, Length, Attributes.
     saved_count = image_base + symbol(mapping, 'g_savedEntryCount')
     saved_state = image_base + symbol(mapping, 'g_savedMapState')

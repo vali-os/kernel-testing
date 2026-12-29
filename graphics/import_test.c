@@ -36,9 +36,9 @@
  */
 #include "job_fixture.h"
 #include "shm_host.h"
-#include "../../modules/graphics/common/private.h"
-#include <graphics/client_view.h>
-#include <graphics/shm_storage.h>
+#include "../../librt/libddk/graphics/private.h"
+#include <ddk/graphics/client_view.h>
+#include <ddk/graphics/shm_storage.h>
 #include <os/grants.h>
 #include <os/memory.h>
 #include <assert.h>

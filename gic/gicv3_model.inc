@@ -1,6 +1,6 @@
 // GICv3 register and system-register model shared by the GIC host tests.
 // The including file must first include <assert.h>, <stdint.h>, <string.h>,
-// <component/cpu.h>, <machine.h>, <log.h>, <arch/utils.h>,
+// <component/cpu.h>, <machine.h>, <log.h>, <arch/cpu.h>,
 // kernel/components/cpu_private.h and kernel/arch/aarch64/common/private.h.
 // Including this file also compiles the production GICv3 backend (gicv3.c),
 // its LPI tables (gicv3-lpi.c) and the time limit of its register polls
@@ -104,7 +104,7 @@ CpuCoreCurrent(void)
     return &g_cores[g_current];
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     _In_ SystemCpuCore_t* core)
 {
@@ -231,7 +231,7 @@ __PoolSlotsTaken(void)
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -241,7 +241,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

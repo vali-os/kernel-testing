@@ -440,12 +440,12 @@ MemorySpaceCommit(
 #endif
 
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     return 64;
 }
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     uintptr_t physical,
     size_t length)
 {
@@ -454,7 +454,7 @@ CpuDataCacheClean(
     abort();
 }
 void
-CpuDataCacheInvalidate(
+ArchDataCacheInvalidate(
     uintptr_t physical,
     size_t length)
 {
@@ -463,7 +463,7 @@ CpuDataCacheInvalidate(
     abort();
 }
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     uintptr_t physical,
     size_t length)
 {

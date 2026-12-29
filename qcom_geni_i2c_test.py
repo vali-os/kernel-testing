@@ -10,7 +10,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "modules/serial/i2c/qcom-geni"
 # The shared I2C library, which serves the contract for the driver.
-LIBRARY = ROOT / "modules/serial/i2c/common"
+LIBRARY = ROOT / "librt/libddk/i2c"
 # Driver sources linked into the test, main.c for the answer to deviced's
 # protocol request.
 TEST_SOURCES = ("controller.c", "engine.c", "interrupt.c", "main.c", "timing.c")
@@ -18,7 +18,7 @@ LIBRARY_SOURCES = ("i2c-controller.c", "i2c-service.c")
 # Sources that must also build for every Vali target.
 TARGET_SOURCES = TEST_SOURCES
 HEADERS = ("engine.h", "geni-i2c.h", "interrupt.h", "registers.h")
-LIBRARY_HEADERS = ("i2c-controller.h",)
+LIBRARY_HEADERS = ("include/ddk/i2c/i2c-controller.h",)
 
 # Each mutation must make an assertion in qcom_geni_i2c_test.c fail.
 MUTATIONS = (
@@ -121,15 +121,15 @@ MUTATIONS = (
     # The places are an array of I2C_WAITING_LIMIT entries, so a removed
     # check would write past it, which the sanitizer reports first. A limit
     # far above what the case fills stands for no limit.
-    ("no queue bound", "common/i2c-controller.h",
+    ("no queue bound", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_LIMIT      8U", "#define I2C_WAITING_LIMIT      64U"),
-    ("queue bound one too high", "common/i2c-controller.h",
+    ("queue bound one too high", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_LIMIT      8U", "#define I2C_WAITING_LIMIT      9U"),
     ("no bound per caller", "common/i2c-controller.c",
      "        __CountWaiting(controller, transfer->Caller) >= I2C_WAITING_PER_CALLER) {", "        0) {"),
-    ("bound per caller one too high", "common/i2c-controller.h",
+    ("bound per caller one too high", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_PER_CALLER 4U", "#define I2C_WAITING_PER_CALLER 5U"),
-    ("bound per caller one too low", "common/i2c-controller.h",
+    ("bound per caller one too low", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_PER_CALLER 4U", "#define I2C_WAITING_PER_CALLER 3U"),
     ("callers without credentials not counted", "common/i2c-controller.c",
      "        __CountWaiting(controller, transfer->Caller) >= I2C_WAITING_PER_CALLER) {",
@@ -305,7 +305,7 @@ def check_headers(flags, output):
         probe = output / "header_probe.c"
         include = '#include "' + str(header) + '"\n'
         probe.write_text(include + include + "int main(void) { return 0; }\n")
-        subprocess.run(flags + ["-I" + str(LIBRARY), "-fsyntax-only", str(probe)], check=True)
+        subprocess.run(flags + ["-I" + str(LIBRARY / "include"), "-fsyntax-only", str(probe)], check=True)
         print("Header compiles alone and twice:", header.name, flush=True)
 
 
@@ -324,7 +324,7 @@ def cross_compile(output, generated):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-isystem", str(generated), "-I" + str(LIBRARY)]
+    includes = ["-isystem", str(generated), "-I" + str(LIBRARY / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -348,17 +348,17 @@ def cross_compile(output, generated):
 def run_test(flags, tree, generated, binary, environment):
     sources = [str(ROOT / "testing/qcom_geni_i2c_test.c")]
     sources += [str(tree / "qcom-geni" / source) for source in TEST_SOURCES]
-    sources += [str(tree / "common" / source) for source in LIBRARY_SOURCES]
+    sources += [str((LIBRARY if tree == DRIVER.parent else tree / "common") / source) for source in LIBRARY_SOURCES]
     sources.append(str(ROOT / "librt/libds/list.c"))
     # The builders and readers of the CLKD evaluation, used by the driver and
     # by the test's answer.
-    sources.append(str(ROOT / "librt/libddk/devices/acpi-evaluate.c"))
+    sources.append(str(ROOT / "librt/libddk/system/devices/acpi-evaluate.c"))
     # The generated bindings are not held to the driver's warning rules.
     for name in ("ctt_i2c_service_client", "ctt_i2c_service_server", "ctt_driver_service_server"):
         objectFile = binary.parent / (name + ".o")
         subprocess.run(flags + ["-w", "-c", str(generated / (name + ".c")), "-o", str(objectFile)], check=True)
         sources.append(str(objectFile))
-    includes = ["-I" + str(tree / "qcom-geni"), "-I" + str(tree / "common")]
+    includes = ["-I" + str(tree / "qcom-geni"), "-I" + str(LIBRARY / "include" if tree == DRIVER.parent else tree / "common/include")]
     subprocess.run(flags + includes + sources + ["-o", str(binary)], check=True)
     # Core files of a crashing test go to the temporary directory, if any.
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=300,

@@ -2,9 +2,9 @@
 #include "v3d_double.h"
 #include "transport.h"
 #include "test_protocol.h"
-#include <graphics/protocol_v3d.h>
+#include <ddk/graphics/protocol_v3d.h>
 #include <graphics/v3d_protocol.h>
-#include <graphics/wait.h>
+#include <ddk/graphics/wait.h>
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_v3d_service_client.h>
 #include <aio.h>

@@ -9,9 +9,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 STORAGE = ROOT / "modules/storage"
-# Sources linked into the test, relative to modules/storage. The time
-# helpers of ddk/time.h and usched are replaced by the fake clock in
-# sdhci_fake_host.inc.
+SD_DIRECTORY = ROOT / "librt/libddk/sd"
+# Sources linked into the test, relative to modules/storage (with sd/ resolved
+# to librt/libddk/sd). The time helpers of ddk/time.h and usched are replaced
+# by the fake clock in sdhci_fake_host.inc.
 TEST_SOURCES = ("sdhci/platform.c", "sd/firmware.c", "sdhci/variants/bcm2711.c", "sdhci/variants/bcm2712.c",
                 "sdhci/variants/standard.c", "sdhci/pci.c",
                 "sdhci/controller.c", "sdhci/access.c", "sdhci/bus.c", "sdhci/capabilities.c", "sdhci/dma.c",
@@ -224,9 +225,16 @@ def host_flags():
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "testing/include", "librt/libos/include", "librt/libddk/include")]
+              ("modules/storage", "librt/libddk/sd/include", "testing/include", "librt/libos/include", "librt/libddk/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
+
+
+def resolve_path(source_root, relative):
+    if source_root == STORAGE and relative.startswith("sd/"):
+        name = relative[len("sd/"):]
+        return SD_DIRECTORY / ("include/ddk/sd/" + name if name.endswith(".h") else name)
+    return source_root / relative
 
 
 def check_headers(output):
@@ -235,7 +243,7 @@ def check_headers(output):
     flags = host_flags()
     for header in HEADERS:
         probe = output / "header_probe.c"
-        include = '#include "' + str(STORAGE / header) + '"\n'
+        include = '#include "' + str(resolve_path(STORAGE, header)) + '"\n'
         probe.write_text(include + include + "int main(void) { return 0; }\n")
         subprocess.run(flags + ["-fsyntax-only", str(probe)], check=True)
         print("Header compiles alone and twice:", header, flush=True)
@@ -247,7 +255,7 @@ def cross_compile(output):
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
     includes = ["-I" + str(ROOT / path) for path in (
-        "modules/storage", "librt/libc/include", "librt/libos/include",
+        "modules/storage", "librt/libddk/sd/include", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -256,20 +264,20 @@ def cross_compile(output):
         if arch == "aarch64":
             target_flags += ["-march=armv8-a", "-mno-outline-atomics"]
         for source in TARGET_SOURCES:
-            subprocess.run(target_flags + includes + ["-c", str(STORAGE / source),
+            subprocess.run(target_flags + includes + ["-c", str(resolve_path(STORAGE, source)),
                            "-o", str(output / "target.o")], check=True)
         for header in HEADERS:
             probe = output / "header_probe.c"
-            probe.write_text('#include "' + str(STORAGE / header) + '"\n')
+            probe.write_text('#include "' + str(resolve_path(STORAGE, header)) + '"\n')
             subprocess.run(target_flags + includes + ["-fsyntax-only", str(probe)], check=True)
         print("SDHCI platform production compilation:", arch, "passed", flush=True)
 
 
 def run_test(flags, source_root, binary, environment):
     test_source = str(ROOT / "testing/sdhci_platform_test.c")
-    sources = [str(source_root / source) for source in TEST_SOURCES]
+    sources = [str(resolve_path(source_root, source)) for source in TEST_SOURCES]
     # The firmware node wrapper is real, only the device request below it is faked.
-    sources.append(str(ROOT / "librt/libddk/devices/firmware-node.c"))
+    sources.append(str(ROOT / "librt/libddk/system/devices/firmware-node.c"))
     # The shared fakes carry helpers for a PCI host (__DefaultHost, __Prepare)
     # that this test does not use.
     subprocess.run(flags + ["-Wno-unused-function", test_source] + sources + ["-o", str(binary)], check=True)
@@ -303,8 +311,8 @@ def main():
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            for directory_name in ("sd", "sdhci"):
-                shutil.copytree(STORAGE / directory_name, mutant_root / directory_name)
+            shutil.copytree(SD_DIRECTORY, mutant_root / "sd")
+            shutil.copytree(STORAGE / "sdhci", mutant_root / "sdhci")
             target = mutant_root / file_name
             original = target.read_text()
             assert original.count(before) == 1, name

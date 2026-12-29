@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for DMAMapSHMChunk. The real librt/libddk/dma/chunk.c is linked
+ * Host test for DMAMapSHMChunk. The real librt/libddk/system/dma/chunk.c is linked
  * against scripted fakes of DMAMapSHMDirect and DMAMapSHM. Each fake records
  * its arguments and returns the next scripted status, so the test can check
  * the exact sequence of map calls and the values the caller gets back.

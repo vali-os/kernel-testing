@@ -58,7 +58,7 @@ include_directories(${VALI_ROOT}/testing/include ${VALI_ROOT}/librt/libos/includ
 # DISPLAY_COMMON_DIR may point at a copy of the library's sources, so the
 # mutation check of display_test.py can change the copy and leave the tree
 # alone.
-set(DISPLAY_COMMON_DIR ${VALI_ROOT}/modules/graphics/display-common CACHE PATH "Sources of display-common")
+set(DISPLAY_COMMON_DIR ${VALI_ROOT}/librt/libddk/display CACHE PATH "Sources of ddk-display")
 add_subdirectory(${DISPLAY_COMMON_DIR} ${CMAKE_CURRENT_BINARY_DIR}/display-common)
 
 add_library(display-clients STATIC ${DISPLAY_GENERATED_DIR}/ctt_display_service_client.c)
@@ -71,7 +71,7 @@ target_link_libraries(display-clients PUBLIC gracht_static Threads::Threads)
 # The test backend, the fake session handles, the module lock, the host transport and
 # the client side of the tests.
 add_library(display-test-fixture STATIC backend.c handles.c lock.c transport.c fixture.c log.c)
-target_link_libraries(display-test-fixture PUBLIC display-common display-clients)
+target_link_libraries(display-test-fixture PUBLIC ddk-display display-clients)
 # The lock is checked where an answer leaves (lock.c).
 target_link_options(display-test-fixture INTERFACE -Wl,--wrap=gracht_server_respond)
 
@@ -129,7 +129,7 @@ add_test(NAME display-mesa-client COMMAND display-mesa-client-test)
 set_tests_properties(display-mesa-client PROPERTIES TIMEOUT 60)
 list(APPEND DISPLAY_TARGETS display-mesa-client-test)
 
-foreach(TARGET display-common display-test-fixture display-mesa-client ${DISPLAY_TARGETS})
+foreach(TARGET ddk-display display-test-fixture display-mesa-client ${DISPLAY_TARGETS})
     target_compile_options(${TARGET} PRIVATE -Wall -Wextra -Werror)
 endforeach()
 # The tests check with assert, so Release builds must keep the assertions.

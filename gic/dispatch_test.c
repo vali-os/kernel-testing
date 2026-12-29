@@ -21,8 +21,8 @@
 #include <log.h>
 #include <spinlock.h>
 #include <debug.h>
+#include <arch/cpu.h>
 #include <arch/interrupts.h>
-#include <arch/utils.h>
 #include <interrupts/controller.h>
 #include "../../kernel/components/cpu_private.h"
 #include <arm64/cpu.h>
@@ -153,7 +153,7 @@ _assert_panic(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return g_current;
 }

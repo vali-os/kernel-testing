@@ -114,7 +114,7 @@ DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'eve
 # values with the readers of libddk. The libddk file also sends requests, so
 # device_ioctl_stub.c stands in for OSDeviceIOCtl. acpi_bus_test.py tests the
 # evaluation.
-EVALUATE_SOURCES = ['librt/libddk/devices/acpi-evaluate.c', 'testing/acpi/device_ioctl_stub.c']
+EVALUATE_SOURCES = ['librt/libddk/system/devices/acpi-evaluate.c', 'testing/acpi/device_ioctl_stub.c']
 # sci-event.c waits on a real I/O set, so sci_fake.c takes its place, and
 # that of the device interrupt calls and the job of the SCI.
 SCI_FAKE = 'testing/acpi/sci_fake.c'

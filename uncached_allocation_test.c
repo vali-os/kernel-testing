@@ -24,7 +24,7 @@
  * returns is a host window, cacheable or non-cacheable as the mapping flags
  * ask. So the writes of the test reach the model as writes through those
  * mappings. The kernel zeroes pages before it maps them (ArchMmuZeroFrame).
- * The fake CpuDataCache* functions apply cache maintenance to the model.
+ * The fake ArchDataCache* functions apply cache maintenance to the model.
  *
  * The main scenario is page reuse. A previous owner writes pages through an
  * ordinary (cached) mapping and frees them. Its writes are still dirty lines in
@@ -44,8 +44,8 @@
  * then appear, so the test can see a missing handover at all.
  */
 
+#include <arch/cache.h>
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <ds/streambuffer.h>
 #include <futex.h>
 #include <handles/global.h>
@@ -158,7 +158,7 @@ struct __Handle {
 };
 
 /**
- * @brief One recorded CpuDataCacheCleanInvalidate call.
+ * @brief One recorded ArchDataCacheCleanInvalidate call.
  */
 struct __CacheCall {
     uintptr_t Physical;
@@ -725,13 +725,13 @@ ArchMmuSyncCode(
 }
 
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     return CACHE_MODEL_LINE_SIZE;
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -741,7 +741,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheInvalidate(
+ArchDataCacheInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -751,7 +751,7 @@ CpuDataCacheInvalidate(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

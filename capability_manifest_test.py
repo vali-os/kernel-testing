@@ -114,7 +114,7 @@ def main():
             "testing/capability_manifest_test.c",
             "services/processd/services/parser.c",
             "services/deviced/core/configparser.c",
-            "librt/libddk/system/capabilities.c",
+            "librt/libddk/system/core/capabilities.c",
             "librt/libds/list.c",
             "librt/libds/mstring/core/mstr_new.c",
             "librt/libds/mstring/core/mstr_delete.c",
@@ -185,12 +185,12 @@ def main():
             subprocess.run(service_command[:service_command.index("-c") + 1]
                            + [str(ROOT / "services/processd/services/parser.c")]
                            + service_command[service_command.index("-c") + 2:], check=True)
-            source = (ROOT / "librt/libddk/system/capabilities.c").read_text()
+            source = (ROOT / "librt/libddk/system/core/capabilities.c").read_text()
             entry = '    { "power-control",           CAPABILITY_POWER_CONTROL },\n'
             assert source.count(entry) == 1
             mutant = out / "capabilities-mutant.c"
             mutant.write_text(source.replace(entry, ""))
-            index = sources.index("librt/libddk/system/capabilities.c")
+            index = sources.index("librt/libddk/system/core/capabilities.c")
             command = flags + ["-c", str(mutant), "-o", objects[index]]
             subprocess.run(command, check=True)
             subprocess.run(link, check=True)

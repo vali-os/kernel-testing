@@ -7,7 +7,7 @@
 // FsClose), records.c, bucket_map.c and utilities.c, and the libds mstring
 // code. Doubles replace:
 // - FSStorageRead, FSStorageWrite and FSStorageFlush
-//   (modules/filesystems/common/storage.c).
+//   (librt/libddk/fs/storage.c).
 //   They copy sectors between the transfer buffer (or the caller's buffer of
 //   a file read or write) and an in-memory partition image. From a chosen
 //   write on, every read and write fails with OS_ENOENT
@@ -31,7 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ddk/utils.h>
-#include <fs/common.h>
+#include <ddk/fs/common.h>
 #include <os/shm.h>
 #include <os/types/file.h>
 #include "../modules/filesystems/mfs/mfs.h"

@@ -99,7 +99,7 @@ void IdtInstall(void) { Step('i'); }
 oserr_t CpuInitializeFeatures(void) { Step('f'); return g_features; }
 void ApicInitializeForApplicationCore(void) { Step('a'); }
 oserr_t CpuSmepEnable(void) { Step('m'); return g_smep; }
-uuid_t ArchGetProcessorCoreId(void) { return 3; }
+uuid_t ArchProcessorCoreId(void) { return 3; }
 void CpuCoreStart(void) { Step('s'); }
 // A non-maskable interrupt ends a halt, so the first two return. The third ends the test case.
 void ArchProcessorHalt(void) { if (++g_halts == 3) __builtin_longjmp(g_powerOff, 1); }
@@ -199,10 +199,10 @@ int main(void) {
         CHECK(MappedPages() == 0 && g_poolLength == 0);
     }
     Reset(); g_failMap = 1;
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_jumpSpace == 0 && g_freed == 1 && MappedPages() == 0 && g_poolLength == 0 && g_sipis == 0);
     g_failMap = 0; g_zeroingPages = 0;
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_jumpSpace == g_page && g_sipis == 1 && g_ipis == 1);
     uint64_t* parameters = (uint64_t*)(g_pageCopy + __GlbTramplineCode_length);
     CHECK(parameters[-1] == (uintptr_t)SmpApplicationCoreEntry);
@@ -210,19 +210,19 @@ int main(void) {
     CHECK(parameters[-3] == POOL_BLOCK + 0x5000);
     CHECK(g_pageCopy[0] == (char)0xFA && __GlbTramplineCode[63] == 0);
     Reset(); g_runningAfter = 15;
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_sipis == 2 && g_stalls == 15);
     Reset(); g_runningAfter = 2000;
     memset(g_steps, 0, sizeof(g_steps));
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_sipis == 2 && g_stalls == 1011 && g_jumpSpace == g_page && MappedPages() == 12);
     CHECK(strstr(g_error, "core 3 did not complete startup") != NULL);
     Reset(); g_failZeroing = 1; memset(g_steps, 0, sizeof(g_steps));
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_ipis == 0 && g_sipis == 0 && g_maps == 0);
     CHECK(strstr(g_error, "failed to prepare core 3 for zeroing pages") != NULL);
     Reset(); g_failSipi = 1;
-    StartApplicationCore((SystemCpuCore_t*)1);
+    ArchProcessorStartCore((SystemCpuCore_t*)1);
     CHECK(g_sipis == 1 && g_stalls == 1 && MappedPages() == 12);
     Reset();
     puts("SMP start stacks: 2, 17, 18, 64 and 256 cores, claimed at the same moment, with a page below each");

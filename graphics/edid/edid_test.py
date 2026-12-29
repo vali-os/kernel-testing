@@ -19,7 +19,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-EDID_DIR = ROOT / 'modules/graphics/edid'
+EDID_DIR = ROOT / 'librt/libddk/edid'
 HARDWARE_DIR = ROOT / 'modules/graphics/bcm-display/hardware'
 
 # The source directories a mutation can change ('tree'), edid unless it names
@@ -364,7 +364,7 @@ def include_flags(trees: dict[str, Path]) -> list[str]:
     return [
         f'-I{ROOT}/testing/include',
         f'-I{ROOT}/librt/libos/include',
-        f'-I{ROOT}/modules/graphics/display-common/include',
+        f'-I{ROOT}/librt/libddk/display/include',
         f'-I{trees["edid"]}/include',
         f'-I{trees["edid"]}',
         f'-I{trees["hardware"]}/include',

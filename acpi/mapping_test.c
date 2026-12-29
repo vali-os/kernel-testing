@@ -9,6 +9,7 @@
 // does. ArchFirmwareClassifyMemory reads it for ranges that the page tables
 // do not hold as RAM.
 #include <acpi.h>
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <machine.h>
 #include <memoryspace.h>
@@ -139,7 +140,7 @@ static struct VBootMemoryEntry g_mapEntries[] = {
 // Asks the hook about the pages of a range, as FirmwareMemoryMap does: the
 // range is widened to whole pages first.
 static oserr_t
-__Classify(uint64_t address, size_t length, struct FirmwareMemoryClassification* classificationOut)
+__Classify(uint64_t address, size_t length, FirmwareMemoryClassification_t* classificationOut)
 {
     uint64_t first = address & ~4095ULL;
     uint64_t end = (address + length + 4095) & ~4095ULL;
@@ -153,7 +154,7 @@ __Classify(uint64_t address, size_t length, struct FirmwareMemoryClassification*
 static void
 __CheckMapped(uint64_t address, size_t length, unsigned int cacheFlags)
 {
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
     unsigned int                        warnings = g_mapWarningsLogged;
 
     assert(__Classify(address, length, &classification) == OS_EOK);
@@ -166,7 +167,7 @@ __CheckMapped(uint64_t address, size_t length, unsigned int cacheFlags)
 static void
 __CheckRefused(uint64_t address, size_t length, unsigned int warnings)
 {
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
     unsigned int                        before = g_mapWarningsLogged;
 
     assert(__Classify(address, length, &classification) != OS_EOK);

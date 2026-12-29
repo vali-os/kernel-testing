@@ -221,7 +221,7 @@ int __TestJobSleep(const struct timespec* until);
 #define timespec_get __TestTimespecGet
 #define usched_job_sleep __TestJobSleep
 #ifndef REQUEST_WAIT_SOURCE
-#define REQUEST_WAIT_SOURCE "../../librt/libddk/ipc/request-wait.c"
+#define REQUEST_WAIT_SOURCE "../../librt/libddk/system/ipc/request-wait.c"
 #endif
 #include REQUEST_WAIT_SOURCE
 #ifndef CONTROLLER_CALLS_SOURCE
@@ -242,33 +242,33 @@ int __TestJobSleep(const struct timespec* until);
 #include CONSUMER_GPIO_LINE_SOURCE
 #undef timespec_get
 #undef usched_job_sleep
-#include "../../librt/libddk/devices/controller.c"
-#include "../../librt/libddk/devices/supply.c"
+#include "../../librt/libddk/system/devices/controller.c"
+#include "../../librt/libddk/system/devices/supply.c"
 #ifndef DDK_CLOCK_SOURCE
-#define DDK_CLOCK_SOURCE "../../librt/libddk/devices/clock.c"
+#define DDK_CLOCK_SOURCE "../../librt/libddk/system/devices/clock.c"
 #endif
 #include DDK_CLOCK_SOURCE
 #ifndef DDK_RESOURCES_SOURCE
-#define DDK_RESOURCES_SOURCE "../../librt/libddk/devices/resources.c"
+#define DDK_RESOURCES_SOURCE "../../librt/libddk/system/devices/resources.c"
 #endif
 #include DDK_RESOURCES_SOURCE
 #ifndef DDK_DISPLAY_SOURCE
-#define DDK_DISPLAY_SOURCE "../../librt/libddk/devices/display.c"
+#define DDK_DISPLAY_SOURCE "../../librt/libddk/system/devices/display.c"
 #endif
 #include DDK_DISPLAY_SOURCE
 #ifndef DDK_FIRMWARE_NODE_SOURCE
-#define DDK_FIRMWARE_NODE_SOURCE "../../librt/libddk/devices/firmware-node.c"
+#define DDK_FIRMWARE_NODE_SOURCE "../../librt/libddk/system/devices/firmware-node.c"
 #endif
 #include DDK_FIRMWARE_NODE_SOURCE
 #ifndef DDK_GPIO_LINE_SOURCE
-#define DDK_GPIO_LINE_SOURCE "../../librt/libddk/devices/gpio-line.c"
+#define DDK_GPIO_LINE_SOURCE "../../librt/libddk/system/devices/gpio-line.c"
 #endif
 #include DDK_GPIO_LINE_SOURCE
 #ifndef DDK_CONNECTIONS_SOURCE
-#define DDK_CONNECTIONS_SOURCE "../../librt/libddk/devices/connections.c"
+#define DDK_CONNECTIONS_SOURCE "../../librt/libddk/system/devices/connections.c"
 #endif
 #include DDK_CONNECTIONS_SOURCE
-#include "../../modules/storage/sd/firmware.c"
+#include "../../librt/libddk/sd/firmware.c"
 #include "../../librt/libds/list.c"
 #undef realloc
 #undef malloc

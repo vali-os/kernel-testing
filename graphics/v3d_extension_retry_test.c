@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "v3d_fixture.h"
 #include "wait_fixture.h"
-#include "../../modules/graphics/common/private.h"
+#include "../../librt/libddk/graphics/private.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

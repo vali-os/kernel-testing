@@ -142,7 +142,7 @@ def build(directory, name, source):
                     'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include', 'librt/libyaml/include'):
         flags.append('-I' + str(ROOT / include))
-    sources = ('testing/driver_manifest_test.c', 'librt/libddk/system/capabilities.c', 'librt/libds/list.c')
+    sources = ('testing/driver_manifest_test.c', 'librt/libddk/system/core/capabilities.c', 'librt/libds/list.c')
     subprocess.run(flags + [str(ROOT / path) for path in sources] + ['-lyaml', '-o', str(binary)], check=True)
     return binary
 

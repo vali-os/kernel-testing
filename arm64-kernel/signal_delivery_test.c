@@ -124,7 +124,7 @@ GetMachine(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }

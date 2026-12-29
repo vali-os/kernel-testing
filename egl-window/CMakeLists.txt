@@ -103,7 +103,7 @@ add_library(egl-window-machine STATIC machine.c dri_frontend.c
 set_source_files_properties(${DISPLAY_HARNESS}/mesa_transport.c PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/machine_clock.h")
 target_include_directories(egl-window-machine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${DISPLAY_HARNESS}
-    ${VALI_ROOT}/modules/graphics/display-common)
+    ${VALI_ROOT}/librt/libddk/display)
 target_link_libraries(egl-window-machine PUBLIC display-test-fixture egl-vali)
 foreach(FUNCTION gracht_control_subscribe_invocation gracht_control_unsubscribe_invocation
         gracht_server_send_event DisplayProtocolDisconnected ctt_display_event_released_single

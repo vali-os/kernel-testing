@@ -30,8 +30,8 @@
  *
  * Each rule has a name. A broken rule prints one line, "FAIL <name>: ...".
  */
+#include <x86/layout.h>
 #include <arch/thread.h>
-#include <arch/utils.h>
 #include <arch/x86/arch.h>
 #include <x86/memory.h>
 #include <x86/usercopy.h>
@@ -148,10 +148,10 @@ oserr_t ArchThreadContextDump(Context_t* context) { (void)context; return OS_EOK
 
 // Never used for a page fault.
 MemorySpace_t* ThreadMemorySpace(Thread_t* thread) { static MemorySpace_t space; (void)thread; return &space; }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
 oserr_t DebugSingleStep(Context_t* context) { (void)context; abort(); }
 oserr_t DebugBreakpoint(Context_t* context) { (void)context; abort(); }
-bool TssUpdateOnFault(Context_t* context, PlatformCpuCoreBlock_t* block, const uint8_t* ioMap)
+bool TssUpdateOnFault(Context_t* context, ArchCpuCoreBlock_t* block, const uint8_t* ioMap)
 { (void)context; (void)block; (void)ioMap; return false; } // the fault has another cause than a port
 
 void
@@ -253,7 +253,7 @@ X86UserCopyHandleFault(
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     void*  start,
     size_t length)
 {

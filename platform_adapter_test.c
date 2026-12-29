@@ -45,7 +45,7 @@
 #include <string.h>
 #include <time.h>
 
-#include <controller-module.h>
+#include <ddk/platform/controller-module.h>
 #include <ctt_clock_service_server.h>
 #include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>

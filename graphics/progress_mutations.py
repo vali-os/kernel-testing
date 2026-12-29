@@ -2,7 +2,7 @@
 import per token (stage 2 of docs/display-render-wait-design.md), of the
 wake of the readers (stage 5), and of the late replies of waits.
 
-The graphics core (modules/graphics/common) makes a progress record for each
+The graphics core (librt/libddk/graphics) makes a progress record for each
 session just before its first import (GraphicsProgressRecordMake in
 progress_record.c), stores the newest accepted request ID before it answers a
 submit (__RecordJob in admission.c) and the request ID up to which every job
@@ -136,7 +136,7 @@ TESTS = {
     'graphics-protocol-waits': 'graphics-protocol-waits-test',
 }
 
-COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'modules/graphics/common'}
+COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'librt/libddk/graphics'}
 BCM_MODULE = {'option': 'BCM_DISPLAY_MODULE_DIR', 'directory': 'modules/graphics/bcm-display/module'}
 RECORD = 'graphics-progress-record'
 WAITS = 'graphics-protocol-waits'

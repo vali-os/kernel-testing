@@ -35,7 +35,7 @@ foreach ($arch in @('i386', 'x86_64', 'aarch64')) {
         'kernel/interrupts/core/fast_table.c',
         'kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',
         'kernel/interrupts/group/reap.c', 'kernel/api/priv.c', 'kernel/api/entry.c',
-        'librt/libddk/interrupts/interrupt.c', 'librt/libddk/interrupts/pci.c', 'librt/libddk/interrupts/bus.c',
+        'librt/libddk/system/interrupts/interrupt.c', 'librt/libddk/system/interrupts/pci.c', 'librt/libddk/system/interrupts/bus.c',
         'testing/interrupt_contract_compile.c')) {
         $sourceFlags = @()
         if ($source.StartsWith('kernel/')) {

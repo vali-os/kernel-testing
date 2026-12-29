@@ -2,7 +2,7 @@
 #ifndef __GRAPHICS_WAIT_FIXTURE_H__
 #define __GRAPHICS_WAIT_FIXTURE_H__
 #include "job_fixture.h"
-#include <graphics/wait.h>
+#include <ddk/graphics/wait.h>
 
 /**
  * @brief Submit a fill that overwrites a whole buffer in context 0.

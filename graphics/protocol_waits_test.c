@@ -11,7 +11,7 @@
 #include "transport.h"
 #include "test_protocol.h"
 #include "wait_fixture.h"
-#include "../../modules/graphics/common/protocol_private.h"
+#include "../../librt/libddk/graphics/protocol_private.h"
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_test_service_client.h>
 #include <aio.h>

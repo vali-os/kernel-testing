@@ -19,7 +19,7 @@
  *
  * The model keeps two copies of each modelled physical page: the bytes in RAM,
  * and the bytes held by the CPU data cache. The cache is split into 64-byte
- * lines, the size CpuDataCacheLineSize reports in the fixtures. A line is
+ * lines, the size ArchDataCacheLineSize reports in the fixtures. A line is
  * absent, clean (a copy of RAM from when it was filled) or dirty (it holds a
  * value that RAM does not have yet).
  *
@@ -90,7 +90,7 @@
  * The including file must first include <assert.h>, <stdint.h>, <stddef.h>
  * and <string.h>. Only one source file of a test may include the model. Its
  * CacheModel* functions are not static, so a test need not use all of them.
- * The model does not define the CpuDataCache* functions. The including file
+ * The model does not define the ArchDataCache* functions. The including file
  * defines them and calls CacheModelClean, CacheModelInvalidate and
  * CacheModelCleanInvalidate, so it can also record the calls.
  */

@@ -1,6 +1,6 @@
 """Check ACCESS_PLATFORM negotiation and the bus mastering order of the Virtio PCI transport.
 
-Compiles the real modules/virtio/common/pci.c against a model of one PCI
+Compiles the real librt/libddk/virtio/pci.c against a model of one PCI
 function and runs it on the host. With --mutation-check, each mutation of pci.c
 must be rejected by a failed test check. A compile error, a sanitizer report or
 a crash does not count as a rejection.
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "modules/virtio/common/pci.c"
+SOURCE = ROOT / "librt/libddk/virtio/pci.c"
 
 # Bus mastering is requested in VirtioPciFinishInitialization. The mutations
 # below move or drop that request, or change the ACCESS_PLATFORM rules.
@@ -89,7 +89,7 @@ def main():
              "-Wno-sign-compare", "-Wno-macro-redefined",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in (
-        "testing/include", "modules/virtio/common/include", "librt/libos/include",
+        "testing/include", "librt/libddk/virtio/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
     # pci.c reaches Vali-only headers such as <os/device.h> through the C
     # library include path. It goes last, so host headers win.

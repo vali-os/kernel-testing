@@ -1,4 +1,4 @@
-// Host test of the Ethernet firmware reader (modules/eth/common/firmware.c).
+// Host test of the Ethernet firmware reader (librt/libddk/eth/firmware.c).
 //
 // The node sets are packed by deviced's own code (firmware/tree/node.c)
 // from real device trees, and read back with libddk's reader, as a driver
@@ -21,8 +21,8 @@
 #include "firmware/tree/tree.c"
 #include "firmware/tree/resources.c"
 #include "firmware/tree/node.c"
-#include "libddk/devices/firmware-node.c"
-#include "eth/common/firmware.c"
+#include "libddk/system/devices/firmware-node.c"
+#include "libddk/eth/firmware.c"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 

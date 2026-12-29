@@ -91,7 +91,7 @@ SystemWallClockRegister(
 }
 
 oserr_t
-ReadDirectIo(
+ArchIoRead(
     _In_  DeviceIoType_t type,
     _In_  uintptr_t      address,
     _In_  size_t         width,
@@ -109,7 +109,7 @@ ReadDirectIo(
 }
 
 oserr_t
-WriteDirectIo(
+ArchIoWrite(
     _In_ DeviceIoType_t type,
     _In_ uintptr_t      address,
     _In_ size_t         width,

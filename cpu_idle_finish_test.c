@@ -93,7 +93,7 @@ __Point(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     __Point();
     return 1;

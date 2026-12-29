@@ -4,7 +4,7 @@
 // the I/O space they register. Built with NDEBUG, so the argument checks are
 // tested instead of the asserts in front of them.
 #ifndef DDK_DEVICEIO_SOURCE
-#define DDK_DEVICEIO_SOURCE "../librt/libddk/io/deviceio.c"
+#define DDK_DEVICEIO_SOURCE "../librt/libddk/system/io/deviceio.c"
 #endif
 #include DDK_DEVICEIO_SOURCE
 #include <stdarg.h>

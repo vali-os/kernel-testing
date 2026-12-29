@@ -9,9 +9,9 @@
 // is OS_EBUSY, so the doubles below must never run.
 void timespec_add(const struct timespec* a, const struct timespec* b, struct timespec* result);
 
-#include "../librt/libddk/services/storage.c"
+#include "../librt/libddk/storage/transfer.c"
 #ifndef FS_STORAGE_SOURCE
-#define FS_STORAGE_SOURCE "../modules/filesystems/common/storage.c"
+#define FS_STORAGE_SOURCE "../librt/libddk/fs/storage.c"
 #endif
 #include FS_STORAGE_SOURCE
 

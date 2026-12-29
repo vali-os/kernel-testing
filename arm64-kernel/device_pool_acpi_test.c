@@ -18,7 +18,7 @@
  * below 4 GiB, else the free RAM entry with the lowest address that fits.
  * Runs the production device-pool.c, boot-memory.c, the generic platform's
  * device-pool-size.c and the shared memory_region.c on built memory maps, and
- * reads what MmuGetDevicePool logs.
+ * reads what ArchMmuGetDevicePool logs.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -70,7 +70,7 @@ __Add(
 // Runs selection the way Arm64BootMemoryInitialize does: the map is
 // validated, then the pool is chosen. Validation rejects RAM above the
 // identity limit, so every map here lies below it. Returns what
-// MmuGetDevicePool logs.
+// ArchMmuGetDevicePool logs.
 static char*
 __Select(
     oserr_t               expected,
@@ -99,7 +99,7 @@ __Select(
     stdout = open_memstream(&output, &length);
     stderr = stdout;
     assert(stdout != NULL);
-    assert(MmuGetDevicePool(poolOut) == expected);
+    assert(ArchMmuGetDevicePool(poolOut) == expected);
     assert(fclose(stdout) == 0);
     stdout = realOutput;
     stderr = realError;

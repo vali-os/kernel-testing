@@ -15,7 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
  * Host test for SD sector I/O and the SD storage adapter. The real
- * modules/storage/sd/sequence.c, sd_registers.c, sectors.c and the adapter
+ * librt/libddk/sd/sequence.c, sd_registers.c, sectors.c and the adapter
  * files (storage.c, storage_identity.c and storage_registration.c) run
  * against fakes:
  *
@@ -53,9 +53,9 @@
 #include <os/shm.h>
 #include <ctt_storage_service_server.h>
 #include <sys_storage_service_client.h>
-#include "sd/sd_commands.h"
-#include "sd/sectors.h"
-#include "sd/storage.h"
+#include <ddk/sd/sd_commands.h>
+#include <ddk/sd/sectors.h>
+#include <ddk/sd/storage.h>
 
 #define MAX_EVENTS   8192
 #define EVENT_LENGTH 160

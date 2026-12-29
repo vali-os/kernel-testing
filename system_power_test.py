@@ -63,8 +63,8 @@ MUTATIONS = (
      '    DMAIOMMUBootUnitsStop();\n', '',
      'the IOMMU units are left translating'),
     (POWER_SOURCE, 'POWER_SOURCE',
-     '    DMAIOMMUBootUnitsStop();\n\n    oserr = ArchSystemPower(kind);\n',
-     '    oserr = ArchSystemPower(kind);\n    DMAIOMMUBootUnitsStop();\n',
+     '    DMAIOMMUBootUnitsStop();\n\n    oserr = ArchPlatformPower(kind);\n',
+     '    oserr = ArchPlatformPower(kind);\n    DMAIOMMUBootUnitsStop();\n',
      'the IOMMU units are turned off after the platform step'),
     (POWER_SOURCE, 'POWER_SOURCE',
      '    halting = ProcessorHaltOthers();\n',
@@ -149,10 +149,10 @@ MUTATIONS = (
      '    __PmWrite(__PM_RSTS, status);\n    DEBUG(', '    DEBUG(',
      'the power-off resets without the halt partition'),
     (RPI_SOURCE, 'HOOK_SOURCE',
-     '    __PmWrite(__PM_RSTS, status);\n    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
+     '    __PmWrite(__PM_RSTS, status);\n    DEBUG("ArchPlatformPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
      '          "and the board stays off until its power is cycled", status);\n    return __WatchdogReset();',
      '    (void)__WatchdogReset();\n    __PmWrite(__PM_RSTS, status);\n'
-     '    DEBUG("ArchSystemPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
+     '    DEBUG("ArchPlatformPower: PM_RSTS is 0x%x, the firmware halts after the watchdog reset "\n'
      '          "and the board stays off until its power is cycled", status);\n    return OS_ETIMEOUT;',
      'the halt partition is written after the reset'),
     (RPI_SOURCE, 'HOOK_SOURCE',
@@ -168,7 +168,7 @@ MUTATIONS = (
      '        if (kind == OSSYSTEMPOWER_OFF || g_pmRegisters == 0) {', '        if (g_pmRegisters == 0) {',
      'a failed PSCI power-off resets the machine'),
     (RPI_SOURCE, 'HOOK_SOURCE',
-     '        WARNING("ArchSystemPower: the PSCI reset returned (%u), trying the watchdog", oserr);\n'
+     '        WARNING("ArchPlatformPower: the PSCI reset returned (%u), trying the watchdog", oserr);\n'
      '        return __WatchdogReset();',
      '        return oserr;',
      'a failed PSCI reset does not try the watchdog'),
@@ -177,15 +177,15 @@ MUTATIONS = (
      '    if (0) {\n        if (g_pmRegisters != 0',
      'a power-off without PSCI resets the machine'),
     (RPI_SOURCE, 'HOOK_SOURCE',
-     '    if (g_pmRegisters == 0) {\n        ERROR("ArchSystemPower: no power management block',
-     '    if (0) {\n        ERROR("ArchSystemPower: no power management block',
+     '    if (g_pmRegisters == 0) {\n        ERROR("ArchPlatformPower: no power management block',
+     '    if (0) {\n        ERROR("ArchPlatformPower: no power management block',
      'a reset without a block writes to no registers'),
     (X86_SOURCE, 'HOOK_SOURCE',
      '        oserr = AcpiResetRegisterWrite();', '        oserr = OS_ENOENT;',
      'the ACPI reset register is never tried'),
     (X86_SOURCE, 'HOOK_SOURCE',
-     '        } else if (oserr != OS_EOK) {\n            WARNING("ArchSystemPower: the ACPI reset failed',
-     '        } else if (0) {\n            WARNING("ArchSystemPower: the ACPI reset failed',
+     '        } else if (oserr != OS_EOK) {\n            WARNING("ArchPlatformPower: the ACPI reset failed',
+     '        } else if (0) {\n            WARNING("ArchPlatformPower: the ACPI reset failed',
      'a failed ACPI reset is taken as written'),
     (X86_SOURCE, 'HOOK_SOURCE',
      '    oserr = AcpiSleepValuesGet(ACPI_STATE_S5, &sleepTypeA, &sleepTypeB);\n    if (oserr != OS_EOK) {',

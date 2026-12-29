@@ -19,6 +19,7 @@
 // Every lookup receives an exactly sized allocation, released before queries.
 // Fixture builders use wire offsets directly so a wrong production structure
 // size cannot silently produce matching test input. Sizes are bytes.
+#include <arch/iommu.h>
 #include <arm64/smmu-discovery.h>
 #include <arm64/acpi.h>
 #include <arm64/iort.h>

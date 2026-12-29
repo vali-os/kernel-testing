@@ -36,8 +36,8 @@ SOURCES = {
 LINE_HEADER = x86_modules.source('interrupt-lock', 'interrupt_lines.h')
 
 PIC_EOI = '        if (line != INTERRUPT_NONE && line < PIC_LINE_COUNT) {\n            PicSendEoi(line);\n'
-SECOND_EOI = '    if (Irq >= 8) {\n        WriteDirectIo(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);\n    }\n'
-FIRST_EOI = '    WriteDirectIo(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);\n}'
+SECOND_EOI = '    if (Irq >= 8) {\n        ArchIoWrite(DeviceIoPortBased, PIC_PORT_SECONDARY, 1, 0x20);\n    }\n'
+FIRST_EOI = '    ArchIoWrite(DeviceIoPortBased, PIC_PORT_PRIMARY, 1, 0x20);\n}'
 LEVEL_CHECK = '        (triggerFlags == (APIC_LEVEL_TRIGGER | APIC_ACTIVE_LOW) && PicIsElcrPresent())) {'
 ELCR_WRITE = '    PicConfigureLine(resource->Line, 1, (triggerFlags & APIC_LEVEL_TRIGGER) ? 1 : 0);'
 OVERRIDE_MODE = '    if (GetApicInterruptMode() == InterruptMode_PIC) {\n        return NULL;'

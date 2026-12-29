@@ -11,7 +11,7 @@
 #include "view_client.h"
 #include <ctt_graphics_service_client.h>
 #include <ctt_graphics_test_service_client.h>
-#include <graphics/shm_storage.h>
+#include <ddk/graphics/shm_storage.h>
 #include <os/convert/grants.h>
 #include <os/grants.h>
 #include <os/memory.h>

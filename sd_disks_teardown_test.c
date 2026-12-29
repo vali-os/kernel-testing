@@ -14,8 +14,8 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the SD disk list (modules/storage/sd/disks.c) and the slot
- * teardown (modules/storage/sd/teardown.c). Both run against fakes:
+ * Host test for the SD disk list (librt/libddk/sd/disks.c) and the slot
+ * teardown (librt/libddk/sd/teardown.c). Both run against fakes:
  *
  * - usched mutexes are real pthread mutexes, so a handler and a removal can
  *   race on two threads. The fake records which thread holds each mutex.
@@ -43,8 +43,8 @@
 #include <time.h>
 #include <ctt_storage_service_server.h>
 #include <ddk/utils.h>
-#include "sd/disks.h"
-#include "sd/teardown.h"
+#include <ddk/sd/disks.h>
+#include <ddk/sd/teardown.h>
 
 #define MAX_LOGS       512
 #define LOG_LENGTH     192

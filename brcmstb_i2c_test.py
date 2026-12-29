@@ -12,9 +12,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/serial/i2c/brcmstb"
-COMMON = ROOT / "modules/platform/common"
+COMMON = ROOT / "librt/libddk/platform"
 # The shared I2C library, which serves the contract for the driver.
-LIBRARY = ROOT / "modules/serial/i2c/common"
+LIBRARY = ROOT / "librt/libddk/i2c"
 SOURCES = ("device.c", "engine.c")
 COMMON_SOURCES = ("controller-host.c", "controller-module.c")
 LIBRARY_SOURCES = ("i2c-controller.c", "i2c-service.c")
@@ -179,9 +179,9 @@ MUTATIONS = (
     ("address of the first message for the whole list", "device.c",
      "        messages[i].Address = transfer->Messages[i].Address;",
      "        messages[i].Address = transfer->Messages[0].Address;"),
-    ("a ninth waiting call", "common/i2c-controller.h",
+    ("a ninth waiting call", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_LIMIT      8U", "#define I2C_WAITING_LIMIT      9U"),
-    ("a fifth waiting call of one caller", "common/i2c-controller.h",
+    ("a fifth waiting call of one caller", "common/include/ddk/i2c/i2c-controller.h",
      "#define I2C_WAITING_PER_CALLER 4U", "#define I2C_WAITING_PER_CALLER 5U"),
     ("longer wait for the bus", "common/i2c-controller.c",
      "#define __BUS_WAIT_LIMIT_US 4000000U", "#define __BUS_WAIT_LIMIT_US 5000000U"),
@@ -208,7 +208,7 @@ def host_flags(output, tree):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-isystem", str(output), "-I" + str(tree / "brcmstb"), "-I" + str(tree / "common"), "-I" + str(COMMON)]
+             "-isystem", str(output), "-I" + str(tree / "brcmstb"), "-I" + str(LIBRARY / "include" if tree == MODULE.parent else tree / "common/include"), "-I" + str(COMMON / "include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -230,7 +230,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-isystem", str(output), "-I" + str(MODULE), "-I" + str(LIBRARY), "-I" + str(COMMON)]
+    includes = ["-isystem", str(output), "-I" + str(MODULE), "-I" + str(LIBRARY / "include"), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -249,11 +249,11 @@ def cross_compile(output):
 def run_test(output, tree, binary, environment, extra=()):
     flags = host_flags(output, tree) + list(extra)
     sources = [str(tree / "brcmstb" / source) for source in SOURCES]
-    sources += [str(tree / "common" / source) for source in LIBRARY_SOURCES]
+    sources += [str((LIBRARY if tree == MODULE.parent else tree / "common") / source) for source in LIBRARY_SOURCES]
     sources += [str(COMMON / source) for source in COMMON_SOURCES]
     sources += [str(ROOT / "testing/brcmstb_i2c_test.c"),
                 str(ROOT / "librt/libds/list.c"),
-                str(ROOT / "librt/libddk/devices/firmware-node.c")]
+                str(ROOT / "librt/libddk/system/devices/firmware-node.c")]
     # The generated bindings are not held to the driver's warning rules.
     for name in ("ctt_i2c_service_client", "ctt_i2c_service_server"):
         object_file = output / (name + ".o")

@@ -491,7 +491,7 @@ def host_flags():
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "testing/include", "librt/libos/include", "librt/libddk/include")]
+              ("modules/storage", "librt/libddk/sd/include", "testing/include", "librt/libos/include", "librt/libddk/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -514,7 +514,7 @@ def cross_compile(output):
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
     includes = ["-I" + str(ROOT / path) for path in (
-        "modules/storage", "librt/libc/include", "librt/libos/include",
+        "modules/storage", "librt/libddk/sd/include", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -566,8 +566,7 @@ def main():
             mutant_root = output / "mutant"
             if mutant_root.exists():
                 shutil.rmtree(mutant_root)
-            for directory_name in ("sd", "sdhci"):
-                shutil.copytree(STORAGE / directory_name, mutant_root / directory_name)
+            shutil.copytree(STORAGE / "sdhci", mutant_root / "sdhci")
             target = mutant_root / file_name
             original = target.read_text()
             assert original.count(before) == 1, name

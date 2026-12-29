@@ -40,10 +40,10 @@ __TestFree(
 }
 #define calloc __TestCalloc
 #define free __TestFree
-#include "../modules/serial/usb/common/transfer/bounce.c"
+#include "../librt/libddk/usb-hci/transfer/bounce.c"
 #undef calloc
 #undef free
-#include "../modules/serial/usb/common/transfer/dma.c"
+#include "../librt/libddk/usb-hci/transfer/dma.c"
 #undef __TRACE
 #include "../modules/serial/usb/uhci/transfer.c"
 #include "../librt/libds/list.c"

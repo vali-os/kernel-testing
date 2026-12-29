@@ -65,7 +65,7 @@ import time
 import sdhci_card
 
 # The card layer's names of the bus timings (SDCardTimingText in
-# modules/storage/sd/card.h) that an SD card or an eMMC device on this host
+# librt/libddk/sd/include/ddk/sd/card.h) that an SD card or an eMMC device on this host
 # can end up at.
 TIMING_NAMES = ('default speed', 'high speed', 'UHS SDR12', 'UHS SDR25', 'UHS SDR50', 'UHS DDR50', 'UHS SDR104')
 TIMING_PATTERN = '|'.join(re.escape(name) for name in TIMING_NAMES)
@@ -95,7 +95,7 @@ HOST_REGISTERS = re.compile(
 HOST_READY = re.compile(
     r'SDHCI (\d+): host ready, (\w+) slot, card clock (\d+) to (\d+) Hz, '
     r'ADMA2 (32|64)-bit with (\d+) entries, (\S+) interrupt')
-# The card layer's lines (modules/storage/sd): the card that setup found, and
+# The card layer's lines (librt/libddk/sd): the card that setup found, and
 # what the slot saw on its card detect line when it started.
 # An eMMC device gets the same line with another start, from the MMC setup.
 CARD_READY = re.compile(

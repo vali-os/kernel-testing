@@ -10,8 +10,8 @@
  * fail. They say so where they do it.
  */
 #include "wait_fixture.h"
-#include "../../modules/graphics/common/private.h"
-#include <graphics/cpu_access.h>
+#include "../../librt/libddk/graphics/private.h"
+#include <ddk/graphics/cpu_access.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

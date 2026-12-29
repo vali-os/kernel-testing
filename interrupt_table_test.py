@@ -734,7 +734,7 @@ PRIV_MUTATIONS = tuple(
 )
 
 # Mutations of libddk's interrupt.c: the flag and DeviceInterruptAcknowledge.
-DDK_SOURCE = ROOT / "librt/libddk/interrupts/interrupt.c"
+DDK_SOURCE = ROOT / "librt/libddk/system/interrupts/interrupt.c"
 DDK_MUTATIONS = (
     ("libddk refuses the one-shot flag", "    if (interrupt->Flags & ~(INTERRUPT_EXCLUSIVE | INTERRUPT_ONESHOT)) {",
      "    if (interrupt->Flags & ~INTERRUPT_EXCLUSIVE) {"),

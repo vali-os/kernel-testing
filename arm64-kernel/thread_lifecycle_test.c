@@ -100,6 +100,15 @@ ArchThreadLeave(
 }
 
 void
+ArchThreadSetUserTls(
+    _In_ Thread_t* thread,
+    _In_ uintptr_t tlsAddress)
+{
+    (void)thread;
+    (void)tlsAddress;
+}
+
+void
 ArchThreadEnter(
     _In_ SystemCpuCore_t* core,
     _In_ Thread_t*        thread)

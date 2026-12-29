@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "modules/input/hid-i2c"
-CORE = ROOT / "modules/input/hid-common"
+CORE = ROOT / "librt/libddk/hid"
 # Driver sources linked into the test. main.c only forwards to device.c.
 TEST_SOURCES = ("bus.c", "device.c", "events.c", "interrupt.c", "protocol.c")
 # Sources that must also build for every Vali target.
@@ -246,7 +246,7 @@ def host_flags(output, generated):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(shims), "-isystem", str(generated)]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libos/include", "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+              ("librt/libos/include", "librt/libddk/include", "librt/libddk/hid/include", "librt/libds/include", "librt/libgracht/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -282,7 +282,7 @@ def cross_compile(output, generated, mutation_check):
     mutants = handler_mutants(output) if mutation_check else []
     includes = ["-isystem", str(generated)]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/include", "librt/libddk/hid/include",
         "librt/libds/include", "librt/libgracht/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -358,7 +358,7 @@ def core_flags():
              "-Werror=implicit-function-declaration",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include")]
+              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include", "librt/libddk/hid/include")]
     return flags
 
 
@@ -368,7 +368,7 @@ def run_test(flags, driver, core, generated, binary, environment):
     sources.append(str(ROOT / "librt/libds/list.c"))
     # The builders and readers of the _DSM evaluation, used by the driver and
     # by the test's answer.
-    sources.append(str(ROOT / "librt/libddk/devices/acpi-evaluate.c"))
+    sources.append(str(ROOT / "librt/libddk/system/devices/acpi-evaluate.c"))
     for source in CORE_SOURCES:
         objectFile = binary.parent / ("core_" + source + ".o")
         subprocess.run(core_flags() + ["-c", str(core / source), "-o", str(objectFile)], check=True)

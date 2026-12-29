@@ -177,10 +177,10 @@ def measure(build):
     results = {}
     chain = ['SmpApplicationCoreEntry', 'CpuCoreStart', 'CpuCoreIdleStep', 'ArchProcessorIdle', '__sti_hlt']
     frames = [depths.frames[depths.binary.address_of(name)[0]] + 8 for name in chain]
-    start, others = depths.of(chain[0]), depths.of('StartApplicationCore')
+    start, others = depths.of(chain[0]), depths.of('ArchProcessorStartCore')
     for part, below, (found, bound), function in (
             (CORE_START, START_CODE, start, chain[0]),
-            (CORE_STARTS_OTHERS, START_CODE + sum(frames[:2]), others, 'StartApplicationCore'),
+            (CORE_STARTS_OTHERS, START_CODE + sum(frames[:2]), others, 'ArchProcessorStartCore'),
             (CORE_IDLE, START_CODE + sum(frames) - 8, (0, 0), chain[-1])):
         results[part] = (below + found, below + bound, function)
     for part, names, caller in ((SYSTEM_CALL, calls, 'SyscallHandle'), (PAGE_FAULT, ['__HandlePageFault'], 'ExceptionEntry'),

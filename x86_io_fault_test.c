@@ -61,7 +61,7 @@ MemorySpace_t* GetCurrentMemorySpace(void) { abort(); }
 #define TEST_PORT 0x80
 
 static TssDescriptor_t        g_tss;
-static PlatformCpuCoreBlock_t g_coreBlock = { .Tss = &g_tss };
+static ArchCpuCoreBlock_t g_coreBlock = { .Tss = &g_tss };
 static uint8_t                g_spaceMap[GDT_IOMAP_SIZE];
 static int                    g_failures;
 

@@ -12,7 +12,7 @@
 #include "../../services/deviced/bus/rp1/runtime.c"
 #include "../../services/deviced/bus/rp1/runtime-pci.c"
 #include "../../services/deviced/bus/rp1/runtime-source.c"
-#include "../../librt/libddk/interrupts/bus.c"
+#include "../../librt/libddk/system/interrupts/bus.c"
 #include <bus/pci/host-private.h>
 #include <stdio.h>
 

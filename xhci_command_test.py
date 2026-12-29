@@ -407,7 +407,7 @@ def flags(directory):
               '-Wno-macro-redefined', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
               '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g', '-I' + str(directory)]
     for include in ('librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/include', 'librt/libddk/usb-hci/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include', 'services/deviced',
                     'services/deviced/include', 'librt/libusb/include'):
         result.append('-I' + str(ROOT / include))
@@ -427,17 +427,14 @@ def build(directory, sources, output, tree=None):
 
 def mutated_tree(directory, name, before, after):
     """A copy of the driver directory and of the test sources, at the same
-    relative places, with one driver file changed. The common USB code and
-    librt are linked from the working tree."""
+    relative places, with one driver file changed. librt (including
+    libddk/usb-hci) is linked from the working tree."""
     tree = Path(directory) / 'tree'
     driver = tree / 'modules/serial/usb/xhci'
     driver.mkdir(parents=True, exist_ok=True)
     for path in DRIVER.iterdir():
         if path.is_file():
             (driver / path.name).write_text(path.read_text())
-    common = tree / 'modules/serial/usb/common'
-    if not common.exists():
-        common.symlink_to(ROOT / 'modules/serial/usb/common')
     librt = tree / 'librt'
     if not librt.exists():
         librt.symlink_to(ROOT / 'librt')

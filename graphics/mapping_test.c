@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "backend.h"
-#include "../../modules/graphics/common/private.h"
-#include <graphics/mapping.h>
+#include "../../librt/libddk/graphics/private.h"
+#include <ddk/graphics/mapping.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

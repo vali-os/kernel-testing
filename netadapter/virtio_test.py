@@ -8,7 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 DRIVER = "modules/virtio/net/"
-COMMON = "modules/eth/common/"
+COMMON = "librt/libddk/eth/"
 
 # Name, source file, text to replace, new text, and the check that must fail. The check
 # belongs to the rule that the mutation breaks.
@@ -220,14 +220,14 @@ def main():
                         "--service", str(ROOT / "protocols/process.gr"),
                         "--out", directory, "--lang-c"], check=True)
         includes = ["testing/netadapter/include", "testing/include", "testing", "services/netd/adapters/session",
-                    "services/netd", "modules/virtio/net", "modules/virtio/common/include", "modules/eth/common",
+                    "services/netd", "modules/virtio/net", "librt/libddk/virtio/include", "librt/libddk/eth/include", "librt/libddk/eth",
                     "librt/libos/include", "librt/libgracht/include", "librt/libddk/include", "librt/libds/include"]
         sources = ["testing/netadapter/virtio_test.c", "testing/net_shm_mock.c"]
         if not args.sessions_only:
             sources += [f"services/netd/adapters/session/{name}.c" for name in
                         ("buffers", "session", "leases", "batches", "rx", "tx", "request-scheduler", "events")]
         sources += [f"modules/virtio/net/{name}.c" for name in ("device", "queue")]
-        sources += [f"modules/eth/common/{name}.c" for name in ("netadapter", "session", "pools", "requests", "events")]
+        sources += [f"librt/libddk/eth/{name}.c" for name in ("netadapter", "session", "pools", "requests", "events")]
         sources += ["librt/libds/list.c"]
         command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-DVALI", "-DMOLLENOS", "-DTESTING",
                    "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions", "-Wall", "-Wextra", "-Werror",

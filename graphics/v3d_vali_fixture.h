@@ -33,7 +33,7 @@
 #include "v3d_double.h"
 #include "v3d_model.h"
 #include <graphics/v3d_backend.h>
-#include <graphics/protocol.h>
+#include <ddk/graphics/protocol.h>
 #include <gracht/client.h>
 #include <gracht/server.h>
 #include <ctt_graphics_v3d_service.h>

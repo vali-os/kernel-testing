@@ -66,7 +66,7 @@ def main():
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
                         "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
-                        "librt/libusb/include", "modules/filesystems/common/include",
+                        "librt/libusb/include", "librt/libddk/fs/include",
                         "tools/rd/libvafs/include"):
             flags += ["-I", str(ROOT / include)]
         flags += ["-I", directory]
@@ -89,7 +89,7 @@ def main():
                 if subprocess.run([binary], capture_output=True, env=environment, timeout=60).returncode == 0:
                     raise RuntimeError("Undetected mutation: " + reason)
                 print("Rejected mutation: " + reason, flush=True)
-        for source in ("modules/filesystems/common/requests.c", "modules/filesystems/common/storage.c",
+        for source in ("librt/libddk/fs/requests.c", "librt/libddk/fs/storage.c",
                        "modules/filesystems/mfs/main.c", "modules/filesystems/valifs/main.c",
                        "modules/filesystems/mfs/directory_operations.c"):
             subprocess.run(flags + ["-Wno-unused-command-line-argument", "-fsyntax-only", str(ROOT / source)], check=True)

@@ -13,7 +13,7 @@
 static bool g_failPool;
 oserr_t __RealPoolCreate(void* buffer, long length, struct bytepool** pool);
 #define bpool __RealPoolCreate
-#include "../librt/libddk/third_party/bget/bytepool.c"
+#include "../librt/libddk/system/third_party/bget/bytepool.c"
 #undef bpool
 
 oserr_t
@@ -25,7 +25,7 @@ bpool(
     return g_failPool ? OS_EOOM : __RealPoolCreate(buffer, length, pool);
 }
 
-#include "../librt/libddk/utils/bufferpool.c"
+#include "../librt/libddk/system/utils/bufferpool.c"
 #ifndef USB_SOURCE
 #define USB_SOURCE "../librt/libusb/functions.c"
 #endif

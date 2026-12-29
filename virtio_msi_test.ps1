@@ -9,7 +9,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path $output) | Out-Null
 $flags = @("--target=$Target", '-fuse-ld=lld', '-std=c11', '-fms-extensions',
     '-DMOLLENOS', '-DVALI', '-D__time64_t=int64_t', '-DNDEBUG', '-Wno-macro-redefined',
     '-ffunction-sections', '-fdata-sections', '-Wl,/opt:ref', '-llegacy_stdio_definitions')
-foreach ($include in @('modules/virtio/common/include', 'librt/libc/include',
+foreach ($include in @('librt/libddk/virtio/include', 'librt/libc/include',
     'librt/libos/include', 'librt/libddk/include', 'librt/libds/include')) {
     $flags += @('-I', (Join-Path $root $include))
 }

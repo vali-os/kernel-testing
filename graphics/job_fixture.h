@@ -2,7 +2,7 @@
 #ifndef __GRAPHICS_JOB_FIXTURE_H__
 #define __GRAPHICS_JOB_FIXTURE_H__
 #include "backend.h"
-#include <graphics/mapping.h>
+#include <ddk/graphics/mapping.h>
 
 // Room in a test job's lists. Larger than the test limits, so tests can also
 // build requests that go over them.

@@ -83,7 +83,8 @@ import sdtransfer_image  # noqa: E402  Building a test program and its ramdisk.
 import usb_replug  # noqa: E402  Pulling and plugging the USB adapter.
 
 ROOT = Path(__file__).resolve().parents[2]
-PROGRAM = sdtransfer_image.Program('netdriverend', ('interface_query.c', 'netdriverend.c'))
+PROGRAM = sdtransfer_image.Program('netdriverend', ('interface_query.c', 'netdriverend.c'),
+                                   protocol_sources=('sys_netconfig_service_client.c',))
 
 # The sources that go into the driver, and the define of --keep-driver.
 DRIVER_SOURCES = ('interface_query.c', 'driver_end.c')

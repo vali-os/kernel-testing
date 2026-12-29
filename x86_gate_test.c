@@ -28,6 +28,7 @@
  *
  * Each rule has a name. A broken rule prints one line, "FAIL <name>: ...".
  */
+#include <x86/layout.h>
 #include <arch/x86/arch.h>
 #include <x86/gdt.h>
 #include <x86/idt.h>

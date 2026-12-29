@@ -22,7 +22,7 @@ import tempfile
 import x86_modules
 
 ROOT = Path(__file__).resolve().parents[1]
-UTILS_HEADER = 'kernel/include/arch/utils.h'
+CPU_HEADER = 'kernel/include/arch/cpu.h'
 INTERRUPTS_HEADER = 'kernel/include/arch/interrupts.h'
 X86_CPU = x86_modules.source('cpu', 'cpu.c')
 X86_API = x86_modules.source('interrupts', 'api.c')
@@ -78,10 +78,10 @@ MUTATIONS = [
      '    if (ApicIsX2Apic()) {',
      '    if (0) {',
      'x86 rejects valid x2APIC IDs above 0xFE'),
-    (UTILS_HEADER,
-     'KERNELAPI void KERNELABI\nArchProcessorIdle(void);',
-     'KERNELAPI oserr_t KERNELABI\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId);\n\nKERNELAPI void KERNELABI\nArchProcessorIdle(void);',
-     'declaration left in arch/utils.h'),
+    (INTERRUPTS_HEADER,
+     'KERNELAPI oserr_t KERNELABI\nArchInterruptInitialize(void);',
+     'KERNELAPI oserr_t KERNELABI\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId);\n\nKERNELAPI oserr_t KERNELABI\nArchInterruptInitialize(void);',
+     'declaration left in arch/interrupts.h'),
     (X86_CPU,
      'oserr_t\nCpuInitializeFeatures(void)',
      'oserr_t\nArchProcessorSendInterrupt(\n    _In_ uuid_t coreId,\n    _In_ uuid_t interruptId)\n{\n    return OS_EOK;\n}\n\noserr_t\nCpuInitializeFeatures(void)',
@@ -119,10 +119,10 @@ def function_body(text, name):
 
 
 def check_sources(read):
-    if 'ArchProcessorSendInterrupt' not in read(INTERRUPTS_HEADER):
-        return f'{INTERRUPTS_HEADER}: missing ArchProcessorSendInterrupt declaration'
-    if 'ArchProcessorSendInterrupt' in read(UTILS_HEADER):
-        return f'{UTILS_HEADER}: unexpected ArchProcessorSendInterrupt declaration'
+    if 'ArchProcessorSendInterrupt' not in read(CPU_HEADER):
+        return f'{CPU_HEADER}: missing ArchProcessorSendInterrupt declaration'
+    if 'ArchProcessorSendInterrupt' in read(INTERRUPTS_HEADER):
+        return f'{INTERRUPTS_HEADER}: unexpected ArchProcessorSendInterrupt declaration'
     if 'ArchProcessorSendInterrupt' in read(X86_CPU):
         return f'{X86_CPU}: unexpected ArchProcessorSendInterrupt definition'
     for path in (X86_API, ARM64_INTERRUPTS):

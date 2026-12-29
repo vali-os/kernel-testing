@@ -1,7 +1,7 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef __GRAPHICS_HOST_TRANSPORT_H__
 #define __GRAPHICS_HOST_TRANSPORT_H__
-#include <graphics/protocol.h>
+#include <ddk/graphics/protocol.h>
 #include <gracht/client.h>
 
 /**

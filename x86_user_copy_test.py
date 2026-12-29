@@ -52,7 +52,7 @@ READ_ONLY = '''    if (isWrite && (attributes & MAPPING_READONLY)) {
 
     // The page is there'''
 OLD_ENTRY = '''    if (attributes & MAPPING_COMMIT) {
-        CpuInvalidateMemoryCache((void*)address, pageSize);
+        ArchMmuInvalidateTlb((void*)address, pageSize);
         return true;
     }
 '''
@@ -116,7 +116,7 @@ MUTATIONS = [
     ('a write to a read-only page is repeated', 'endless', shared(COPY, READ_ONLY, '    // The page is there')),
     ('a page with an old copy ends the copy', 'result', shared(COPY, OLD_ENTRY, OLD_ENTRY.replace('return true', 'return false'))),
     ('the old copy of the entry stays', 'endless', shared(COPY, OLD_ENTRY, OLD_ENTRY.replace(
-        '        CpuInvalidateMemoryCache((void*)address, pageSize);\n', ''))),
+        '        ArchMmuInvalidateTlb((void*)address, pageSize);\n', ''))),
     ('a page of the kernel is repeated', 'result', shared(
         COPY, 'if (status != OS_EOK || !(attributes & MAPPING_USERSPACE)) {\n        return false;', 'if (status != OS_EOK) {\n        return false;')),
     ('a page that cannot be filled is repeated', 'endless', shared(

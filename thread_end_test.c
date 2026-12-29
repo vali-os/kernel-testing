@@ -283,7 +283,7 @@ __WakeAddress(
 SystemMachine_t* GetMachine(void) { return &g_machine; }
 SystemCpuCore_t* CpuCoreCurrent(void) { return g_core; }
 SystemCpuCore_t* GetProcessorCore(uuid_t coreId) { return g_core; }
-uuid_t ArchGetProcessorCoreId(void) { return g_core == &g_cores[0] ? 0 : 1; }
+uuid_t ArchProcessorCoreId(void) { return g_core == &g_cores[0] ? 0 : 1; }
 Thread_t* CpuCoreCurrentThread(SystemCpuCore_t* core) { return core->CurrentThread; }
 Thread_t* CpuCoreIdleThread(SystemCpuCore_t* core) { return &core->IdleThread; }
 Context_t* CpuCoreInterruptContext(SystemCpuCore_t* core) { return core->InterruptRegisters; }
@@ -292,6 +292,7 @@ void CpuCoreSetCurrentThread(SystemCpuCore_t* core, Thread_t* thread) { core->Cu
 oserr_t AreMemorySpacesRelated(MemorySpace_t* first, MemorySpace_t* second) { return OS_EOK; }
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { }
 void ArchThreadYield(void) { __Switch(KERNEL_IP, 0); }
+void ArchThreadSetUserTls(Thread_t* thread, uintptr_t tlsAddress) { (void)thread; (void)tlsAddress; }
 
 irqstate_t
 ArchIrqStateDisable(void)

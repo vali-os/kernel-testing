@@ -26,7 +26,7 @@ static int                  g_copiesTo;
 
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)level; (void)format; }
 void DebugPanic(int scope, Context_t* context, const char* message, ...) { abort(); }
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 Thread_t* ThreadCurrentForCore(uuid_t coreId) { return NULL; }
 UInteger64_t* ThreadStartTime(Thread_t* thread) { abort(); }
 void SystemTimerGetClockTick(UInteger64_t* tick) { tick->QuadPart = 0; }

@@ -8,13 +8,15 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SD_DIRECTORY = ROOT / "modules/storage/sd"
+SD_DIRECTORY = ROOT / "librt/libddk/sd"
 # disks.c is replaced by a fake in sd_slot_test.c, and has its own suite
 # (sd_disks_teardown_test.py).
 SOURCES = ("sequence.c", "sd_registers.c", "setup.c", "sd_setup.c", "card_identity.c", "mmc_registers.c", "mmc_setup.c",
            "sectors.c", "storage.c", "storage_identity.c", "storage_registration.c", "slot.c", "slot_leaving.c",
            "slot_recovery.c")
-HEADERS = ("card.h", "storage.h", "slot.h", "slot_private.h")
+HEADERS = ("include/ddk/sd/card.h", "include/ddk/sd/storage.h", "include/ddk/sd/slot.h", "slot_private.h")
+PUBLIC_HEADERS = ("card.h", "disks.h", "firmware.h", "host.h", "mmc_commands.h", "mmc_registers.h",
+                  "sd_commands.h", "sd_registers.h", "sectors.h", "sequence.h", "slot.h", "storage.h", "teardown.h")
 # Protocols whose generated headers the adapter files include, directly or
 # through the DDK storage helper.
 PROTOCOLS = ("process", "storage", "contracts/storage")
@@ -268,7 +270,7 @@ def host_flags(protocols):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / "testing/sd_storage_include")]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "testing/include", "librt/libos/include", "librt/libddk/include",
+              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libgracht/include", "librt/libds/include")]
     flags += ["-isystem", str(protocols), "-idirafter", str(ROOT / "librt/libc/include")]
     return flags
@@ -299,7 +301,7 @@ def cross_compile(protocols, output):
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
     includes = ["-I" + str(ROOT / path) for path in (
-        "modules/storage", "librt/libc/include", "librt/libos/include",
+        "librt/libddk/sd/include", "librt/libddk/sd", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
     includes += ["-isystem", str(protocols)]
     for arch in ("i386", "amd64", "aarch64"):
@@ -317,7 +319,8 @@ def cross_compile(protocols, output):
 def run_test(flags, source_directory, binary, environment):
     test_source = str(ROOT / "testing/sd_slot_test.c")
     sources = [str(source_directory / source) for source in SOURCES]
-    subprocess.run(flags + [test_source] + sources + ["-o", str(binary)], check=True)
+    include = ["-I" + str(source_directory / "include"), "-I" + str(source_directory)]
+    subprocess.run(flags[:1] + include + flags[1:] + [test_source] + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=300)
 
 
@@ -350,7 +353,7 @@ def main():
             if mutant_directory.exists():
                 shutil.rmtree(mutant_directory)
             shutil.copytree(SD_DIRECTORY, mutant_directory)
-            target = mutant_directory / file_name
+            target = mutant_directory / ("include/ddk/sd/" + file_name if file_name in PUBLIC_HEADERS else file_name)
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))

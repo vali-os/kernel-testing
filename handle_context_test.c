@@ -4,6 +4,7 @@
 #include "handle_set_stubs.h"
 #undef CreateGlobalHandle
 #include "../kernel/memory/space/private.h"
+#include <x86/layout.h>
 #include <x86/memory.h>
 #include <machine.h>
 #include <stdio.h>
@@ -232,7 +233,7 @@ MSCloneSourceRelease(
 }
 
 oserr_t
-MmuCloneVirtualSpace(
+ArchMmuCloneVirtualSpace(
     _In_ MemorySpace_t* parent,
     _In_ MemorySpace_t* child,
     _In_ int            inherit)
@@ -244,7 +245,7 @@ MmuCloneVirtualSpace(
 }
 
 oserr_t
-MmuDestroyVirtualSpace(
+ArchMmuDestroyVirtualSpace(
     _In_ MemorySpace_t* memorySpace)
 {
     (void)memorySpace;

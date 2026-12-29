@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "hid.h"
+#include <ddk/hid/hid.h>
 
 #define CHECK(condition) do { \
     if (!(condition)) { \

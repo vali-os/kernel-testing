@@ -26,7 +26,7 @@ flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=200809L
        -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
        -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/ethernet/include testing/netadapter/include testing/include librt/libos/include \
-               librt/libgracht/include librt/libddk/include librt/libds/include librt/libusb/include; do
+               librt/libgracht/include librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done
 flags+=(-isystem "$temporary" -idirafter "$root/librt/libc/include")
@@ -47,7 +47,7 @@ build() {
         "$driver/family-pch.c" "$driver/family-pch-phy.c" \
         "$driver/interrupt.c" "$driver/link.c" "$driver/mac.c" "$driver/main.c" "$driver/mdio.c" \
         "$driver/process.c" "$driver/queues.c" "$driver/transfer.c" \
-        "$eth/common/mdio.c" "$eth/common/phy.c" "$eth/common/phy-broadcom.c" "$root/librt/libds/list.c" \
+        "$root/librt/libddk/eth/mdio.c" "$root/librt/libddk/eth/phy.c" "$root/librt/libddk/eth/phy-broadcom.c" "$root/librt/libds/list.c" \
         -Wl,--gc-sections -Wl,--wrap=calloc -Wl,--wrap=ioctl -Wl,--wrap=read -Wl,--wrap=close \
         -o "$temporary/e1000e" > "$temporary/output" 2>&1
 }
@@ -102,6 +102,7 @@ check_fast_handler() {
         for include in libc libos libddk libds libgracht; do
             target+=(-I "$root/librt/$include/include")
         done
+        target+=(-I "$root/librt/libddk/eth/include")
         "$compiler" "${target[@]}" -c "$1/interrupt.c" -o "$object"
         body=$(llvm-objdump -d -r --disassemble-symbols="$symbol" "$object" | sed "1,/<$symbol>:/d")
         size=$(printf '%s\n' "$body" | grep -cE '^ *[0-9a-f]+:.*[0-9a-f]{2}' || true)
@@ -3161,7 +3162,7 @@ mutant="$temporary/mutant"
 make_mutant() {
     rm -rf "$mutant"
     mkdir -p "$mutant/modules/eth" "$mutant/testing/ethernet"
-    cp -r "$root/modules/eth/common" "$root/modules/eth/e1000e" "$mutant/modules/eth/"
+    cp -r "$root/modules/eth/e1000e" "$mutant/modules/eth/"
     cp "$root"/testing/ethernet/e1000e_* "$mutant/testing/ethernet/"
     MUTANT_FILE="$mutant/modules/eth/e1000e/$1" BEFORE="$2" AFTER="$3" python3 -c '
 import os

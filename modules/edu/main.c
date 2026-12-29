@@ -37,7 +37,7 @@
 // the kernel handle of the allocation through libddk's own private structure,
 // so a change to it breaks this build instead of the test.
 #include <internal/_syscalls.h>
-#include "../../../librt/libddk/interrupts/private.h"
+#include "../../../librt/libddk/system/interrupts/private.h"
 
 // Offset of the MSI capability in EDU's configuration space, the first
 // register after the 64-byte standard header.

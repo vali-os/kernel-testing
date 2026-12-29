@@ -261,7 +261,7 @@ DebugPageFault(
 }
 
 void
-CpuInvalidateMemoryCache(
+ArchMmuInvalidateTlb(
     void*  start,
     size_t length)
 {

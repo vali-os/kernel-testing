@@ -52,7 +52,7 @@ FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
          '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections', '-g']
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'librt/libacpi/source/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
-FLAGS += x86_modules.include_flags('interrupt-lock', 'apic', 'interrupts')
+FLAGS += x86_modules.include_flags('cpu', 'interrupt-lock', 'apic', 'interrupts')
 for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 

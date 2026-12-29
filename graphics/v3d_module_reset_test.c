@@ -15,7 +15,7 @@
  */
 #include "v3d_module_fixture.h"
 #include "../../modules/graphics/v3d/hardware/private.h"
-#include <graphics/wait.h>
+#include <ddk/graphics/wait.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

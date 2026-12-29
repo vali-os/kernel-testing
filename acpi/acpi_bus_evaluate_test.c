@@ -4,7 +4,7 @@
 // they print.
 //
 // The fake OSDeviceIOCtl below passes a request of libddk
-// (librt/libddk/devices/acpi-evaluate.c) to the bus operations of the
+// (librt/libddk/system/devices/acpi-evaluate.c) to the bus operations of the
 // device, as the device manager does for the bound driver, so the libddk
 // calls run end to end. Each request prints one line:
 //   eval <label> <status> <result>

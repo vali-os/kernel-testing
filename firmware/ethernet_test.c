@@ -57,8 +57,8 @@ int DmRegulatorDrivesLine(uint32_t controller, uint32_t line) { (void)controller
 #include "../../services/deviced/bus/rp1/runtime-source.c"
 #include "../../services/deviced/bus/rp1/child-resources.c"
 #include "../../services/deviced/bus/rp1/waiting.c"
-#include "../../librt/libddk/devices/clock.c"
-#include "../../librt/libddk/devices/firmware-node.c"
+#include "../../librt/libddk/system/devices/clock.c"
+#include "../../librt/libddk/system/devices/firmware-node.c"
 // The GEM driver decodes its AXI settings from the node deviced hands out.
 // Decoding the real Pi 5 node checks both sides together.
 #include "../../modules/eth/rp1-gem/axi.c"

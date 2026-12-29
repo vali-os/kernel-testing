@@ -32,6 +32,8 @@
  * the __wrap functions below, which choose between the model and a window.
  */
 
+#include <arch/firmware.h>
+#include <arch/iommu.h>
 #include "model.h"
 #include <x86/memory-map.h>
 #include <firmware/acpi/tables.h>

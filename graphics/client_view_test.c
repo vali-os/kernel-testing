@@ -6,10 +6,10 @@
  */
 #include "job_fixture.h"
 #include "view_client.h"
-#include "../../modules/graphics/common/private.h"
-#include <graphics/cpu_access.h>
-#include <graphics/shm_storage.h>
-#include <graphics/client_view.h>
+#include "../../librt/libddk/graphics/private.h"
+#include <ddk/graphics/cpu_access.h>
+#include <ddk/graphics/shm_storage.h>
+#include <ddk/graphics/client_view.h>
 #include <os/memory.h>
 #include <assert.h>
 #include <stdio.h>

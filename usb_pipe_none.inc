@@ -1,5 +1,5 @@
 // The common USB manager hands the slot transfers of a pipe to
-// modules/serial/usb/common/transfer/pipe.c. A test that builds the manager
+// librt/libddk/usb-hci/transfer/pipe.c. A test that builds the manager
 // without pipes includes this file: its controllers never have a pipe, so
 // none of these is ever reached with one.
 void

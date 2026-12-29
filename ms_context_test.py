@@ -11,7 +11,7 @@ from shm_device_test import ROOT, run_host_test
 STRUCT_SOURCE = "kernel/memory/space/struct.c"
 RELEASE_CALL = ("    if (memorySpace->ParentHandle == UUID_INVALID && memorySpace->GroupGlobalHandleID != UUID_INVALID) {\n"
                 "        InterruptReleaseProcess(memorySpace->GroupGlobalHandleID);\n    }\n")
-DESTROY_CALL = "    MmuDestroyVirtualSpace(memorySpace);\n"
+DESTROY_CALL = "    ArchMmuDestroyVirtualSpace(memorySpace);\n"
 MUTATIONS = (
     ("interrupts not released", RELEASE_CALL, ""),
     ("interrupts released after the page tables", RELEASE_CALL + "\n    DynamicMemoryPoolDestroy(&memorySpace->ThreadMemory);\n"

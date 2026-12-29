@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULE = ROOT / "modules/platform/rp1"
-COMMON = ROOT / "modules/platform/common"
+COMMON = ROOT / "librt/libddk/platform"
 TEST_SOURCES = ("clocks.c", "gpio.c", "steps.c")
 TARGET_SOURCES = TEST_SOURCES + ("device.c",)
 # The shared host, the module and the adapters of the contracts the module
@@ -118,7 +118,7 @@ def host_flags(output, module_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-fms-extensions",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(output), "-I" + str(module_root), "-I" + str(module_root.parent / "common")]
+             "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON / "include" if module_root == MODULE else module_root.parent / "common/include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -141,7 +141,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON)]
+    includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]
@@ -161,10 +161,10 @@ def run_test(output, module_root, binary, environment):
     flags = host_flags(output, module_root)
     flags.append('-DRP1_DEVICE_SOURCE="' + str(module_root / "device.c") + '"')
     sources = [str(module_root / source) for source in TEST_SOURCES]
-    sources += [str(module_root.parent / "common" / source) for source in COMMON_SOURCES]
+    sources += [str((COMMON if module_root == MODULE else module_root.parent / "common") / source) for source in COMMON_SOURCES]
     sources += [str(ROOT / "testing/rp1_gpio_pins_test.c"),
                 str(ROOT / "librt/libds/list.c"),
-                str(ROOT / "librt/libddk/devices/firmware-node.c")]
+                str(ROOT / "librt/libddk/system/devices/firmware-node.c")]
     subprocess.run(flags + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=60)
 

@@ -29,7 +29,6 @@
  */
 
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <capabilities.h>
 #include <handles/global.h>
 #include <handles/handle.h>

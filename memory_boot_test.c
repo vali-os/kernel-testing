@@ -121,7 +121,7 @@ SystemMemoryInitializeDeviceRegion(
 }
 
 oserr_t
-MmuGetDevicePool(
+ArchMmuGetDevicePool(
     _Out_ PlatformDevicePool_t* poolOut)
 {
     if (g_poolStatus != OS_EOK) {

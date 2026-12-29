@@ -33,7 +33,7 @@ void SpinlockReleaseIrq(Spinlock_t* lock) {
     atomic_store(&lock->Current, 0);
     ArchIrqStateRestore(old);
 }
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return (SystemCpuCore_t*)1; }
 Thread_t* CpuCoreCurrentThread(SystemCpuCore_t* core) { (void)core; return (Thread_t*)1; }
 SchedulerObject_t* ThreadSchedulerHandle(Thread_t* thread) { (void)thread; return (SchedulerObject_t*)&g_waiter; }

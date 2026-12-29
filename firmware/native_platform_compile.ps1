@@ -22,7 +22,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
     foreach ($source in @('kernel/interrupts/group/group.c', 'kernel/interrupts/group/bus.c',
         'kernel/interrupts/group/reap.c', 'kernel/interrupts/controller/line.c',
         'kernel/interrupts/controller/message.c', 'kernel/interrupts/controller/routing.c', 'kernel/api/priv.c',
-        'librt/libddk/interrupts/interrupt.c', 'librt/libddk/interrupts/pci.c', 'librt/libddk/interrupts/bus.c',
+        'librt/libddk/system/interrupts/interrupt.c', 'librt/libddk/system/interrupts/pci.c', 'librt/libddk/system/interrupts/bus.c',
         'services/deviced/firmware/bindings/dependencies.c', 'services/deviced/firmware/tree/decode-log.c',
         'services/deviced/firmware/tree/reader.c', 'services/deviced/firmware/tree/tree.c',
         'services/deviced/firmware/bindings/pci.c', 'services/deviced/firmware/boards/bcm.c', 'services/deviced/firmware/bindings/board-dma.c',
@@ -41,7 +41,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         'services/deviced/bus/rp1/child.c',
         'services/deviced/bus/rp1/publish.c',
         'services/deviced/bus/pci/device.c', 'services/deviced/bus/pci/publish.c',
-        'librt/libddk/devices/resources.c',
+        'librt/libddk/system/devices/resources.c',
         'services/deviced/core/io.c', 'services/deviced/core/interrupt-leases.c', 'services/deviced/main.c',
         'services/deviced/bus/pci/discovery.c', 'services/deviced/bus/pci/discovery-acpi.c',
         'services/deviced/bus/pci/discovery-dt.c', 'services/deviced/bus/pci/discovery-ecam.c',
@@ -53,7 +53,7 @@ foreach ($arch in @('i386', 'amd64', 'aarch64')) {
         'services/deviced/bus/pci/hosts/broadcom/bcm2711.c',
         'services/deviced/bus/pci/hosts/broadcom/bcm2712.c',
         'services/deviced/core/devices.c', 'services/deviced/core/dma-device.c', 'services/deviced/core/dma.c', 'services/deviced/core/dma-recovery.c',
-        'services/deviced/core/requests.c', 'librt/libddk/dma/context.c', 'librt/libddk/devices/device.c',
+        'services/deviced/core/requests.c', 'librt/libddk/system/dma/context.c', 'librt/libddk/system/devices/device.c',
         'testing/interrupt_contract_compile.c')) {
         & $Compiler @flags @includes -fsyntax-only (Join-Path $root $source)
         if ($LASTEXITCODE -ne 0) { throw "Compilation failed: $arch $source" }

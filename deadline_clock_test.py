@@ -46,7 +46,7 @@ ALLOWED = {
     'librt/libc/time/time.c': 'time() returns the date',
     'librt/libc/time/timespec_get.c': 'maps TIME_UTC and TIME_TAI to the wall clock',
     'librt/libc/threads/timed.c': 'turns the TIME_UTC deadline of the C11 timed waits into a monotonic one',
-    'librt/libddk/utils/time.c': 'sizes its table with the last OSTimeSource value',
+    'librt/libddk/system/utils/time.c': 'sizes its table with the last OSTimeSource value',
     'librt/libgracht/include/thread_api.h': 'gracht deadlines are TIME_UTC on platforms other than Vali',
     'services/filed/vfs/vfs.c': 'file times are dates',
     'services/filed/vfs/memfs.c': 'file times are dates',

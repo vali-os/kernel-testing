@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Host test of the Ethernet firmware reader and the PHY reset pulse of the
-# Ethernet drivers (modules/eth/common/firmware.c, firmware-reset.c, and
+# Ethernet drivers (librt/libddk/eth/firmware.c, firmware-reset.c, and
 # their callers in modules/eth/genet/controller.c and
 # modules/eth/rp1-gem/controller.c). Runs firmware_test.c on the bundled
 # Raspberry Pi 4, Pi 5 and Compute Module 5 trees and on the MACs of
@@ -37,7 +37,7 @@ driver_flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=20080
               -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
               -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/netadapter/include testing/include librt/libos/include librt/libgracht/include \
-               librt/libddk/include librt/libds/include librt/libusb/include; do
+               librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     driver_flags+=(-I "$root/$include")
 done
 driver_flags+=(-isystem "$temporary" -idirafter "$root/librt/libc/include")
@@ -52,16 +52,16 @@ build_and_run() {
 
     : > "$temporary/output"
     rm -f "$temporary/reader" "$temporary/lifecycle" "$temporary/rp1-gem"
-    clang -I "$modules" "${reader_flags[@]}" "$root/testing/ethernet/firmware_test.c" \
+    clang -I "$1/librt" -I "$1/librt/libddk/eth/include" -I "$modules" "${reader_flags[@]}" "$root/testing/ethernet/firmware_test.c" \
         "$root/librt/libfdt/parser.c" -o "$temporary/reader" >> "$temporary/output" 2>&1 || return 1
     clang "${driver_flags[@]}" "$root/testing/ethernet/lifecycle_test.c" \
-        "$modules/eth/genet/controller.c" "$modules/eth/common/firmware-reset.c" \
+        "$modules/eth/genet/controller.c" "$1/librt/libddk/eth/firmware-reset.c" \
         "$root/testing/ethernet/reset_fake.c" \
         -Wl,--gc-sections -o "$temporary/lifecycle" >> "$temporary/output" 2>&1 || return 1
     clang "${driver_flags[@]}" "$root/testing/ethernet/rp1_gem_test.c" "$root/testing/ethernet/logging.c" \
-        "$modules/eth/common/mdio.c" "$gem/axi.c" "$gem/controller.c" "$gem/diagnostics.c" "$gem/link.c" \
+        "$1/librt/libddk/eth/mdio.c" "$gem/axi.c" "$gem/controller.c" "$gem/diagnostics.c" "$gem/link.c" \
         "$gem/mac.c" "$gem/mdio.c" "$gem/process.c" "$gem/queues.c" "$gem/transfer.c" \
-        "$modules/eth/common/firmware-reset.c" "$root/testing/ethernet/reset_fake.c" \
+        "$1/librt/libddk/eth/firmware-reset.c" "$root/testing/ethernet/reset_fake.c" \
         -Wl,--gc-sections -o "$temporary/rp1-gem" >> "$temporary/output" 2>&1 || return 1
     "$temporary/reader" "$temporary/ethernet.dtb" "$trees/bcm2711-rpi-4-b.dtb" "$trees/bcm2712-rpi-5-b.dtb" \
         "$trees/bcm2712-rpi-cm5-cm5io.dtb" >> "$temporary/output" 2>&1 || return $?
@@ -356,9 +356,16 @@ for ((i = 0; i < ${#mutations[@]}; i += 4)); do
     name=${mutations[i]}
     mutant="$temporary/mutant"
     rm -rf "$mutant"
-    mkdir -p "$mutant/modules"
+    mkdir -p "$mutant/modules" "$mutant/librt/libddk"
     cp -r "$root/modules/eth" "$mutant/modules/"
-    MUTANT_FILE="$mutant/modules/eth/${mutations[i + 1]}" BEFORE="${mutations[i + 2]}" AFTER="${mutations[i + 3]}" \
+    cp -r "$root/librt/libddk/eth" "$mutant/librt/libddk/"
+    rel=${mutations[i + 1]}
+    if [[ $rel == common/* ]]; then
+        mutant_file="$mutant/librt/libddk/eth/${rel#common/}"
+    else
+        mutant_file="$mutant/modules/eth/$rel"
+    fi
+    MUTANT_FILE="$mutant_file" BEFORE="${mutations[i + 2]}" AFTER="${mutations[i + 3]}" \
         python3 -c '
 import os
 path = os.environ["MUTANT_FILE"]

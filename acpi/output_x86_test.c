@@ -1,7 +1,7 @@
 // Check the x86 boot terminal: the framebuffer goes through the shared
 // translation in kernel/output/console.c, and the legacy text mode and the
 // headless case stay as before. The production x86 output.c runs unchanged.
-#include <arch/output.h>
+#include <arch/console.h>
 #include <console.h>
 #include <machine.h>
 #include <assert.h>
@@ -18,7 +18,7 @@ GetMachine(void)
 }
 
 oserr_t
-ReadDirectIo(
+ArchIoRead(
     _In_  DeviceIoType_t type,
     _In_  uintptr_t      address,
     _In_  size_t         width,
@@ -32,7 +32,7 @@ ReadDirectIo(
 }
 
 oserr_t
-WriteDirectIo(
+ArchIoWrite(
     _In_ DeviceIoType_t type,
     _In_ uintptr_t      address,
     _In_ size_t         width,
@@ -52,17 +52,17 @@ main(void)
 
     // Headless: no framebuffer and no text mode.
     OutputInitialize();
-    assert(VideoGetTerminal()->Info.Type == OSBOOTVIDEO_NONE && !VideoGetTerminal()->FrameBufferAddressPhysical);
+    assert(ArchConsoleGetTerminal()->Info.Type == OSBOOTVIDEO_NONE && !ArchConsoleGetTerminal()->FrameBufferAddressPhysical);
 
     // Legacy text mode: the loader gives no framebuffer, but a pitch.
     video->Width = 80;
     video->Height = 25;
     video->Pitch = 160;
     OutputInitialize();
-    assert(VideoGetTerminal()->Info.Type == OSBOOTVIDEO_TTY);
-    assert(VideoGetTerminal()->Info.Width == 80 && VideoGetTerminal()->Info.Height == 25);
-    assert(VideoGetTerminal()->Info.DepthBits == 16 && VideoGetTerminal()->Info.BytesPerScanline == 160);
-    assert(VideoGetTerminal()->FrameBufferAddressPhysical == STD_VIDEO_MEMORY);
+    assert(ArchConsoleGetTerminal()->Info.Type == OSBOOTVIDEO_TTY);
+    assert(ArchConsoleGetTerminal()->Info.Width == 80 && ArchConsoleGetTerminal()->Info.Height == 25);
+    assert(ArchConsoleGetTerminal()->Info.DepthBits == 16 && ArchConsoleGetTerminal()->Info.BytesPerScanline == 160);
+    assert(ArchConsoleGetTerminal()->FrameBufferAddressPhysical == STD_VIDEO_MEMORY);
 
     // A framebuffer is described by the shared translation.
     *video = (struct VBootVideo) {
@@ -72,10 +72,10 @@ main(void)
         .ReservedPosition = 24, .ReservedMask = 0xff
     };
     OutputInitialize();
-    assert(VideoGetTerminal()->Info.Type == OSBOOTVIDEO_FRAMEBUFFER);
-    assert(VideoGetTerminal()->FrameBufferAddressPhysical == 0xfd000000ULL);
-    assert(VideoGetTerminal()->Info.BytesPerScanline == 4096 && VideoGetTerminal()->Info.DepthBits == 32);
-    assert(VideoGetTerminal()->Info.Red.Position == 16 && VideoGetTerminal()->Info.Blue.Position == 0);
+    assert(ArchConsoleGetTerminal()->Info.Type == OSBOOTVIDEO_FRAMEBUFFER);
+    assert(ArchConsoleGetTerminal()->FrameBufferAddressPhysical == 0xfd000000ULL);
+    assert(ArchConsoleGetTerminal()->Info.BytesPerScanline == 4096 && ArchConsoleGetTerminal()->Info.DepthBits == 32);
+    assert(ArchConsoleGetTerminal()->Info.Red.Position == 16 && ArchConsoleGetTerminal()->Info.Blue.Position == 0);
     puts("x86 boot terminal: framebuffer, text mode and headless: PASS");
     return 0;
 }

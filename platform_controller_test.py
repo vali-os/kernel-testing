@@ -12,8 +12,8 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMON = ROOT / "modules/platform/common"
-HEADERS = ("controller-host.h",)
+COMMON = ROOT / "librt/libddk/platform"
+HEADERS = ("include/ddk/platform/controller-host.h",)
 CHECK_EXIT = 1
 SANITIZER_EXIT = 86
 
@@ -168,7 +168,7 @@ def host_flags(common_root):
              "-DSERVICEAPI=static inline", "-DSERVICEABI=",
              "-fms-extensions", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
-             "-I" + str(common_root)]
+             "-I" + str(common_root / "include")]
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "librt/libos/include", "librt/libddk/include",
                "librt/libds/include", "librt/libgracht/include")]
@@ -191,7 +191,7 @@ def cross_compile(output):
     if not Path(compiler).exists():
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
-    includes = ["-I" + str(COMMON)]
+    includes = ["-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
         "librt/libc/include", "librt/libos/include", "librt/libddk/include",
         "librt/libds/include", "librt/libgracht/include")]

@@ -12,8 +12,8 @@
  */
 #include "job_fixture.h"
 #include "view_client.h"
-#include <graphics/client_view.h>
-#include <graphics/shm_storage.h>
+#include <ddk/graphics/client_view.h>
+#include <ddk/graphics/shm_storage.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

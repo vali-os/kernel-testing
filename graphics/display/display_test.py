@@ -1,4 +1,4 @@
-"""Check display-common (modules/graphics/display-common) and the display
+"""Check ddk-display (librt/libddk/display) and the display
 client of Mesa (librt/mesa/src/vali) on a Linux host.
 
 The harness in this directory builds display-common, the real Gracht runtime
@@ -36,7 +36,7 @@ import tempfile
 
 HARNESS = Path(__file__).resolve().parent
 ROOT = HARNESS.parents[2]
-LIBRARY = ROOT / 'modules/graphics/display-common'
+LIBRARY = ROOT / 'librt/libddk/display'
 # The display client of Mesa. A fault with 'source': 'vali' goes into a copy
 # of this directory, which the harness option VALI_DIR points at.
 VALI = ROOT / 'librt/mesa/src/vali'

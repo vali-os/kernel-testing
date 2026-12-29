@@ -153,7 +153,7 @@ MUTATIONS = {
          'GITS_BASE_VALID | GITS_CBASER_ADDRESS_MASK'),
         # Table memory.
         ('table not zeroed', 'memset((void*)Arm64RamKernelAddress(memory->PhysicalBase), 0, memory->Length);', ';'),
-        ('cached table kept in the cache', 'CpuDataCacheCleanInvalidate(memory->PhysicalBase, memory->Length);', ';'),
+        ('cached table kept in the cache', 'ArchDataCacheCleanInvalidate(memory->PhysicalBase, memory->Length);', ';'),
         ('device table allocation failure ignored',
          '    status = Arm64ItsAllocateTable(unit, "device table", table->TableSize, pageSize, &table->Memory);\n'
          '    if (status != OS_EOK) {',
@@ -290,7 +290,7 @@ MUTATIONS = {
         ('page 4 KiB', '"device table page", table->PageSize, table->PageSize,',
          '"device table page", 0x1000, table->PageSize,'),
         ('first level entry kept in the cache',
-         'CpuDataCacheClean(table->Memory.PhysicalBase + index * GITS_LEVEL1_ENTRY_SIZE, GITS_LEVEL1_ENTRY_SIZE);', ';'),
+         'ArchDataCacheClean(table->Memory.PhysicalBase + index * GITS_LEVEL1_ENTRY_SIZE, GITS_LEVEL1_ENTRY_SIZE);', ';'),
     ],
     COMMANDS: [
         ('command not cleared', 'memset(command, 0, sizeof(*command));', ';'),
@@ -331,7 +331,7 @@ MUTATIONS = {
         ('INT number', '__StartCommand(command, ITS_COMMAND_INT);', '__StartCommand(command, ITS_COMMAND_SYNC);'),
         # The queue.
         ('command not copied', 'memcpy(slots + offset, &commands[i], ITS_COMMAND_SIZE);', ';'),
-        ('cached command not written back', 'CpuDataCacheClean(queue->PhysicalBase + offset, ITS_COMMAND_SIZE);', ';'),
+        ('cached command not written back', 'ArchDataCacheClean(queue->PhysicalBase + offset, ITS_COMMAND_SIZE);', ';'),
         ('queue does not wrap', 'offset = (offset + ITS_COMMAND_SIZE) % ARM64_ITS_COMMAND_QUEUE_SIZE;',
          'offset = offset + ITS_COMMAND_SIZE;'),
         ('no barrier before GITS_CWRITER', '    ITS_BARRIER();\n    __ItsWrite64(unit->Registers, GITS_CWRITER, writeOffset);',

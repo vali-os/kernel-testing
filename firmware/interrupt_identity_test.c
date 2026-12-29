@@ -1,5 +1,5 @@
-#include "../../librt/libddk/interrupts/interrupt.c"
-#include "../../librt/libddk/interrupts/pci.c"
+#include "../../librt/libddk/system/interrupts/interrupt.c"
+#include "../../librt/libddk/system/interrupts/pci.c"
 #include <stdio.h>
 #include <stdlib.h>
 

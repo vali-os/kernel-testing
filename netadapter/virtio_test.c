@@ -11,7 +11,7 @@
  * stand-ins for interrupt.c.
  */
 #include "virtio-net.h"
-#include "../../modules/eth/common/netadapter-private.h"
+#include "../../librt/libddk/eth/netadapter-private.h"
 #include <ddk/utils.h>
 #include <os/usched/mutex.h>
 #include "fake.h"

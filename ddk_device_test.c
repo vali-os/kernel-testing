@@ -3,7 +3,7 @@
 // call there, must not run the later steps, and must leave the id of the
 // device unchanged.
 #ifndef DDK_DEVICE_SOURCE
-#define DDK_DEVICE_SOURCE "../librt/libddk/devices/device.c"
+#define DDK_DEVICE_SOURCE "../librt/libddk/system/devices/device.c"
 #endif
 #include DDK_DEVICE_SOURCE
 #include <stdarg.h>

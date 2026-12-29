@@ -20,7 +20,10 @@
 // steps are visible.
 #include <firmware/acpi/acpi.h>
 #include <firmware/acpi/tables.h>
-#include <arch/acpi.h>
+#include <arch/types.h>
+#include <arch/platform.h>
+#include <arch/console.h>
+#include <arch/firmware.h>
 #if !defined(__aarch64__)
 #include <x86/apic.h>
 #endif
@@ -151,13 +154,13 @@ AcpiTableCheckRootPointer(
 #include <arm64/acpi.h>
 struct Arm64Platform g_arm64Platform;
 oserr_t Arm64AcpiReadConsole(struct Arm64Platform* platform) { (void)platform; return OS_ENOENT; }
-oserr_t SerialPortInitialize(void) { return OS_ENOENT; }
+oserr_t ArchConsoleSerialInitialize(void) { return OS_ENOENT; }
 void LogFlush(void) {}
 bool ArmIortIsInitialized(void) { return true; }
 oserr_t ArmIortInitialize(const ACPI_TABLE_HEADER* table, oserr_t tableStatus) { (void)table; (void)tableStatus; return OS_ENOENT; }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { (void)core; return NULL; }
 SystemCpuCore_t* GetProcessorCore(uuid_t id) { (void)id; return NULL; }
-void SetMachineUmaMode(void) {}
+void ArchPlatformSetUmaMode(void) {}
 #endif
 
 #if defined(TEST_SHARED_HOOK)

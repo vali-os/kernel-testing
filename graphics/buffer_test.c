@@ -1,6 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "backend.h"
-#include <graphics/cpu_access.h>
+#include <ddk/graphics/cpu_access.h>
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>

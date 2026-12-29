@@ -35,7 +35,7 @@ build_and_run() {
         '-DSERVICEAPI=static inline' -DSERVICEABI= -fms-extensions \
         -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter \
         -Wno-sign-compare -ffunction-sections -fdata-sections -fsanitize=address,undefined -g \
-        "-I$1/modules/virtio/net" "-I$1/modules/virtio/common/include" \
+        "-I$1/modules/virtio/net" "-I$root/librt/libddk/virtio/include" "-I$root/librt/libddk/eth/include" \
         "${flags[@]}" -isystem "$directory" -idirafter "$root/librt/libc/include" \
         "$root/testing/netadapter/virtio_registry_test.c" "$1/modules/virtio/net/interrupt.c" \
         "$root/librt/libds/list.c" \
@@ -122,9 +122,8 @@ for ((i = 0; i < ${#mutations[@]}; i += 5)); do
     name=${mutations[i]}
     mutant="$directory/mutant"
     rm -rf "$mutant"
-    mkdir -p "$mutant/modules/virtio" "$mutant/modules/eth"
-    cp -r "$root/modules/virtio/net" "$root/modules/virtio/common" "$mutant/modules/virtio/"
-    cp -r "$root/modules/eth/common" "$mutant/modules/eth/"
+    mkdir -p "$mutant/modules/virtio"
+    cp -r "$root/modules/virtio/net" "$mutant/modules/virtio/"
     MUTANT_FILE="$mutant/modules/virtio/net/${mutations[i + 1]}" BEFORE="${mutations[i + 2]}" AFTER="${mutations[i + 3]}" \
         python3 -c '
 import os

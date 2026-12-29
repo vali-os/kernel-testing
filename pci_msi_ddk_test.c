@@ -5,8 +5,8 @@
  */
 #include <ddk/interrupts/pci.h>
 #include <os/types/interrupt_group.h>
-#include "../librt/libddk/interrupts/interrupt.c"
-#include "../librt/libddk/interrupts/pci.c"
+#include "../librt/libddk/system/interrupts/interrupt.c"
+#include "../librt/libddk/system/interrupts/pci.c"
 #include "../services/deviced/bus/pci/msi.c"
 #include <stdio.h>
 

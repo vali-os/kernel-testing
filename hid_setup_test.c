@@ -2,9 +2,9 @@
 // descriptor only in the configuration, as QEMU and physical devices may do.
 #include "../modules/input/hid-usb/functions.c"
 #include "../modules/input/hid-usb/hid.c"
-#include "../modules/input/hid-common/hid.c"
-#include "../modules/input/hid-common/report_parser.c"
-#include "../modules/input/hid-common/report_handler.c"
+#include "../librt/libddk/hid/hid.c"
+#include "../librt/libddk/hid/report_parser.c"
+#include "../librt/libddk/hid/report_handler.c"
 #include <stdarg.h>
 #include <stdio.h>
 

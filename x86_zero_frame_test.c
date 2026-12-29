@@ -59,7 +59,7 @@ uintptr_t g_kernelpd = 0x5000;
 
 static SystemMachine_t  g_machine;
 static SystemCpuCore_t* g_cores[CORES] = { (SystemCpuCore_t*)0x100, (SystemCpuCore_t*)0x200 };
-static PlatformCpuCoreBlock_t g_blocks[CORES];
+static ArchCpuCoreBlock_t g_blocks[CORES];
 static PageTable_t      g_table __attribute__((aligned(4096)));
 static int              g_hasTable = 1;
 static int              g_addressesLeft = CORES;
@@ -81,7 +81,7 @@ static const char*      g_case = "start";
 
 SystemMachine_t* GetMachine(void) { return &g_machine; }
 uuid_t CpuCoreId(SystemCpuCore_t* core) { return core == g_cores[1]; }
-PlatformCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { return &g_blocks[core == g_cores[1]]; }
+ArchCpuCoreBlock_t* CpuCorePlatformBlock(SystemCpuCore_t* core) { return &g_blocks[core == g_cores[1]]; }
 void LogAppendMessage(enum OSSysLogLevel level, const char* format, ...) { (void)format; g_errors += level == OSSYSLOGLEVEL_ERROR; }
 
 // Interrupts are on after this, so another thread runs, and this one goes on at the other core.

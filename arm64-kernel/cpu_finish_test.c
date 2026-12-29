@@ -39,7 +39,7 @@ _assert_panic(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 1;
 }

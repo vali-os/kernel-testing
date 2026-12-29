@@ -13,7 +13,7 @@ Three programs are built:
             asks for the removal of an adapter in every wait of the other
             jobs of the driver.
   session   testing/ethernet/session_test.c with the shared Ethernet code
-            (modules/eth/common), which testing/ethernet/test.sh builds as
+            (librt/libddk/eth), which testing/ethernet/test.sh builds as
             well. It covers what this driver added there: the BatchEnd
             callback and the pool and packet accessors.
 
@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ('contracts/netadapter', 'contracts/driver', 'device', 'file', 'process', 'storage',
              'contracts/filesystem', 'contracts/usbhost', 'contracts/usbhub', 'contracts/storage')
 INCLUDES = ('testing/ethernet/include', 'testing/netadapter/include', 'testing/include', 'librt/libos/include',
-            'librt/libgracht/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libusb/include')
+            'librt/libgracht/include', 'librt/libddk/include', 'librt/libddk/eth/include', 'librt/libds/include', 'librt/libusb/include')
 FLAGS = ['-std=c11', '-fms-extensions', '-DVALI', '-DMOLLENOS', '-D_POSIX_C_SOURCE=200809L',
          '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-ignored-attributes',
@@ -47,7 +47,7 @@ FLAGS = ['-std=c11', '-fms-extensions', '-DVALI', '-DMOLLENOS', '-D_POSIX_C_SOUR
          '-ffunction-sections', '-fdata-sections', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
 
 DRIVER = 'modules/eth/usb-cdc'
-COMMON = 'modules/eth/common'
+COMMON = 'librt/libddk/eth'
 # The libusb calls the driver makes. The test has a fake for each of them.
 WRAPPED = ('UsbInitialize', 'UsbCleanup', 'UsbRetrievePool', 'UsbTransferQueuePeriodic', 'UsbTransferResetPeriodic',
            'UsbTransferDequeuePeriodic', 'UsbPipeOpen', 'UsbPipeSubmit', 'UsbPipeFlush', 'UsbPipeClose',
@@ -474,7 +474,13 @@ def copy_tree(directory):
         shutil.rmtree(tree)
     for part in (DRIVER, COMMON):
         shutil.copytree(ROOT / part, tree / part)
-    (tree / 'librt').symlink_to(ROOT / 'librt')
+    (tree / 'librt/libddk').mkdir(parents=True, exist_ok=True)
+    for part in (ROOT / 'librt').iterdir():
+        if part.name != 'libddk':
+            (tree / 'librt' / part.name).symlink_to(part)
+    for part in (ROOT / 'librt/libddk').iterdir():
+        if part.name != 'eth':
+            (tree / 'librt/libddk' / part.name).symlink_to(part)
     testing = tree / 'testing'
     (testing / 'ethernet').mkdir(parents=True)
     for name in ('usb_cdc_test.c', 'usb_cdc_removal_test.c', 'usb_cdc_cases.inc', 'ethernet/session_test.c', 'ethernet/logging.c'):

@@ -1,4 +1,4 @@
-"""Check the driver time helpers in librt/libddk/utils/time.c and the usched delay helpers in
+"""Check the driver time helpers in librt/libddk/system/utils/time.c and the usched delay helpers in
 librt/libos/uthreads/deadline.c on a POSIX host with ASan/UBSan."""
 import argparse
 import os
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-TIME_SOURCE = ROOT / 'librt/libddk/utils/time.c'
+TIME_SOURCE = ROOT / 'librt/libddk/system/utils/time.c'
 DEADLINE_SOURCE = ROOT / 'librt/libos/uthreads/deadline.c'
 
 # Each mutation must make an assertion in ddk_time_test.c fail, or make the

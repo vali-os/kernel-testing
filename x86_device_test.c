@@ -28,6 +28,8 @@
  *   is flushed once, in order, between two fences.
  */
 
+#include <arch/cache.h>
+#include <arch/firmware.h>
 #include <arch/mmu.h>
 #include <x86/device.h>
 #include <x86/memory-map.h>
@@ -134,13 +136,13 @@ oserr_t
 __real_ArchFirmwareClassifyMemory(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut);
+    _Out_ FirmwareMemoryClassification_t* classificationOut);
 
 oserr_t
 __wrap_ArchFirmwareClassifyMemory(
     _In_  uint64_t                             physical,
     _In_  size_t                               length,
-    _Out_ struct FirmwareMemoryClassification* classificationOut)
+    _Out_ FirmwareMemoryClassification_t* classificationOut)
 {
     g_classifyCalls++;
     g_classifyPhysical = physical;
@@ -152,7 +154,7 @@ __wrap_ArchFirmwareClassifyMemory(
 }
 
 size_t
-CpuDataCacheLineSize(void)
+ArchDataCacheLineSize(void)
 {
     return g_lineSize;
 }

@@ -1,6 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "test_protocol.h"
-#include "../../modules/graphics/common/protocol_private.h"
+#include "../../librt/libddk/graphics/protocol_private.h"
 #include <ctt_graphics_test_service_server.h>
 #include <string.h>
 

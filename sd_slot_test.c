@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Host test for the SD slot. The real modules/storage/sd/sequence.c,
+ * Host test for the SD slot. The real librt/libddk/sd/sequence.c,
  * sd_registers.c, sd_setup.c, card_identity.c, sectors.c, the storage adapter
  * files and the slot files run against fakes, and the test drives the slot
  * only through the host contract and the module callbacks:
@@ -55,10 +55,10 @@
 #include <os/shm.h>
 #include <ctt_storage_service_server.h>
 #include <sys_storage_service_client.h>
-#include "sd/sd_commands.h"
-#include "sd/mmc_commands.h"
-#include "sd/disks.h"
-#include "sd/slot.h"
+#include <ddk/sd/sd_commands.h>
+#include <ddk/sd/mmc_commands.h>
+#include <ddk/sd/disks.h>
+#include <ddk/sd/slot.h>
 
 #define MAX_EVENTS   16384
 #define EVENT_LENGTH 128

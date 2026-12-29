@@ -160,7 +160,7 @@ struct V3dTestObject {
 
 // Buffers one run can hold. The many-buffers test (session.h) maps one
 // buffer more than a job may name in any graphics service: 64 accesses,
-// GRAPHICS_MAX_JOB_ACCESSES in modules/graphics/common/include/graphics/types.h.
+// GRAPHICS_MAX_JOB_ACCESSES in librt/libddk/graphics/include/ddk/graphics/types.h.
 // The other tests need far fewer: a recorded triangle job has 15 buffers at
 // most (V3D_TRIANGLE_MAX_BUFFERS in triangle_load.h). triangle.c checks at
 // compile time that this is enough for it.

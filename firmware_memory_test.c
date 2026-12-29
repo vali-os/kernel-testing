@@ -10,6 +10,9 @@
 // saved copy of the memory map. It is fed a UEFI-style map, a BIOS-style map
 // and maps with more entries than the kernel keeps. The x86 build also runs
 // as a 32-bit program (-m32) for i386.
+#include <arch/cpu.h>
+#include <arch/firmware.h>
+#include <arch/iommu.h>
 #include <arch/mmu.h>
 #include <capabilities.h>
 #include <machine.h>
@@ -78,7 +81,7 @@ static int g_userSpace;
 MemorySpace_t* GetCurrentMemorySpace(void) { return (MemorySpace_t*)&g_userSpace; }
 size_t GetMemorySpacePageSize(void) { return 4096; }
 uuid_t GetCurrentMemorySpaceHandle(void) { return 12; }
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 Thread_t* ThreadCurrentForCore(uuid_t coreId) { (void)coreId; return NULL; }
 const char* ThreadName(Thread_t* thread) { (void)thread; return "deviced"; }
 uuid_t ThreadHandle(Thread_t* thread) { (void)thread; return 34; }
@@ -232,7 +235,7 @@ static void
 __CheckClass(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClass, unsigned int flags,
              enum FirmwareMemoryVisibility listing, uint64_t entryAddress, unsigned int entryType)
 {
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
 
     memset(&classification, 0xA5, sizeof(classification));
     assert(ArchFirmwareClassifyMemory(physical, length, &classification) == OS_EOK);
@@ -250,7 +253,7 @@ __CheckClass(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryCl
 static void
 __CheckRefusedClass(uint64_t physical, size_t length, enum FirmwareMemoryVisibility listing, uint64_t entryAddress)
 {
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
 
     memset(&classification, 0xA5, sizeof(classification));
     assert(ArchFirmwareClassifyMemory(physical, length, &classification) != OS_EOK);
@@ -638,7 +641,7 @@ static struct VBootMemoryEntry g_biosMap[] = {
 // Room for the maps with more entries than the kernel keeps.
 static struct VBootMemoryEntry g_largeMap[X86_MEMORY_MAP_CAPACITY + 16];
 
-// Saves a map the way MmuLoadKernel does, and checks the result and the log.
+// Saves a map the way ArchMmuLoadKernel does, and checks the result and the log.
 static void
 __SaveX86Map(struct VBootMemoryEntry* entries, unsigned int count, unsigned int entrySize)
 {
@@ -657,7 +660,7 @@ __CheckX86(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClas
            enum FirmwareMemoryVisibility listing, uint64_t entryAddress, unsigned int entryType,
            uint64_t entryAttributes)
 {
-    struct FirmwareMemoryClassification classification;
+    FirmwareMemoryClassification_t classification;
 
     memset(&classification, 0xA5, sizeof(classification));
     assert(ArchFirmwareClassifyMemory(physical, length, &classification) == OS_EOK);
@@ -684,7 +687,7 @@ __CheckX86(uint64_t physical, size_t length, enum FirmwareMemoryClass memoryClas
 #define FIRMWARE_RAM FirmwareMemoryClassFirmwareRam
 #define DEVICE       FirmwareMemoryClassDevice
 
-// Before MmuLoadKernel saves the map nothing is known, so every range is
+// Before ArchMmuLoadKernel saves the map nothing is known, so every range is
 // kernel RAM, and FirmwareMemoryMap refuses it.
 static void
 __TestX86BeforeSave(void)

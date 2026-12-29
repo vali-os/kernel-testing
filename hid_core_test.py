@@ -12,11 +12,12 @@ import argparse
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE = ROOT / 'modules/input/hid-common'
+CORE = ROOT / 'librt/libddk/hid'
 SOURCES = ('hid.c', 'report_parser.c', 'report_handler.c')
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
@@ -24,7 +25,7 @@ parser.add_argument('--cmocka-dir', type=Path,
                     help='cmocka installation (include/ and lib/libcmocka.a) for hid_parser_test.c')
 args = parser.parse_args()
 
-for path in sorted(CORE.glob('*.[ch]')):
+for path in sorted(CORE.rglob('*.[ch]')):
     text = path.read_text()
     for pattern in (r'(?i)usb', r'ctt_', r'\bgracht'):
         if re.search(pattern, text):
@@ -40,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
             '-D__time64_t=int64_t', '-fms-extensions', '-Wno-macro-redefined',
             '-Werror=implicit-function-declaration', '-I' + str(poison)]
     base += ['-I' + str(ROOT / path) for path in
-             ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/include')]
+             ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/include', 'librt/libddk/hid/include')]
     for source in SOURCES:
         subprocess.run(base + ['-c', str(CORE / source), '-o', str(Path(directory) / (source + '.o'))],
                        check=True)
@@ -55,9 +56,10 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
         not end stop the runner."""
         copy = Path(tempfile.mkdtemp(prefix='core-', dir=directory))
         binary = str(copy / 'hid_core_test')
-        for path in CORE.iterdir():
-            (copy / path.name).write_text(sources.get(path.name, path.read_text()))
-        subprocess.run(flags + ['-I' + str(copy), str(ROOT / 'testing/hid_core_test.c')] +
+        shutil.copytree(CORE, copy, dirs_exist_ok=True)
+        for name, content in sources.items():
+            (copy / name).write_text(content)
+        subprocess.run(flags + ['-I' + str(copy / 'include'), '-I' + str(copy), str(ROOT / 'testing/hid_core_test.c')] +
                        [str(copy / source) for source in SOURCES] + ['-o', binary], check=True)
         return subprocess.run([binary], capture_output=True, text=True, timeout=300)
 
@@ -69,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
 
     if args.cmocka_dir is not None:
         parser_binary = str(Path(directory) / 'hid_parser_test')
-        subprocess.run(base + ['-fsanitize=address,undefined', '-g', '-I' + str(CORE),
+        subprocess.run(base + ['-fsanitize=address,undefined', '-g', '-I' + str(CORE / 'include'), '-I' + str(CORE),
                                '-I' + str(args.cmocka_dir / 'include'),
                                str(ROOT / 'testing/hid_parser_test.c')] +
                        [str(CORE / source) for source in SOURCES] +

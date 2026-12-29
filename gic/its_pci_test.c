@@ -27,7 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <arch/utils.h>
+#include <arch/iommu.h>
 #include <component/cpu.h>
 #include <machine.h>
 #include <log.h>

@@ -166,6 +166,14 @@ add_subdirectory(its)
         tree_root / "kernel/include/arch/x86/arch.h",
         "#pragma once\n",
     )
+    write_file(
+        tree_root / "kernel/include/arch/aarch64/arch.h",
+        "#pragma once\n",
+    )
+    write_file(
+        tree_root / "kernel/include/arch/cpu.h",
+        "KERNELAPI void KERNELABI\nArchProcessorHalt(void);\n",
+    )
     x86 = tree_root / "kernel/arch/x86"
     write_file(
         x86 / "CMakeLists.txt",
@@ -236,7 +244,7 @@ add_x86_module(vali-x86-interrupts LAYER 6
     )
     write_file(
         tree_root / "kernel/interrupts/resources/resources.c",
-        "#include <interrupts_resources/resources.h>\nint res_stub(void) { return 0; }\n",
+        "#include <interrupts/resources.h>\nint res_stub(void) { return 0; }\n",
     )
     write_file(
         tree_root / "kernel/interrupts/bus_handler/bus_handler.c",
@@ -434,7 +442,7 @@ def mutate_resources_includes_core(tree_root: Path) -> None:
 def mutate_controller_includes_resources(tree_root: Path) -> None:
     write_file(
         tree_root / "kernel/interrupts/controller/controller.c",
-        "#include <interrupts_resources/resources.h>\nint ic_stub(void) { return 0; }\n",
+        "#include <interrupts/resources.h>\nint ic_stub(void) { return 0; }\n",
     )
 
 
@@ -447,6 +455,17 @@ def mutate_bus_handler_includes_interrupts(tree_root: Path) -> None:
 
 def mutate_x86_leaked_kernel_header(tree_root: Path) -> None:
     write_file(tree_root / "kernel/include/arch/x86/cpu.h", "#pragma once\n")
+
+
+def mutate_aarch64_leaked_kernel_header(tree_root: Path) -> None:
+    write_file(tree_root / "kernel/include/arch/aarch64/cache.h", "#pragma once\n")
+
+
+def mutate_non_arch_glue_symbol(tree_root: Path) -> None:
+    write_file(
+        tree_root / "kernel/include/arch/cpu.h",
+        "KERNELAPI void KERNELABI\nFooBar(void);\n",
+    )
 
 
 def mutate_x86_quoted_include_dotdot(tree_root: Path) -> None:
@@ -552,6 +571,8 @@ MUTATIONS = [
     ("controller-includes-resources", mutate_controller_includes_resources, False),
     ("bus-handler-includes-interrupts", mutate_bus_handler_includes_interrupts, False),
     ("x86-leaked-kernel-header", mutate_x86_leaked_kernel_header, False),
+    ("aarch64-leaked-kernel-header", mutate_aarch64_leaked_kernel_header, False),
+    ("non-arch-glue-symbol", mutate_non_arch_glue_symbol, False),
     ("x86-quoted-include-dotdot", mutate_x86_quoted_include_dotdot, False),
     ("x86-missing-cmakelists", mutate_x86_missing_cmakelists, False),
     ("x86-cmake-source-outside", mutate_x86_cmake_source_outside, False),

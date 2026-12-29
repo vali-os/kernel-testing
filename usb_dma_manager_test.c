@@ -1,4 +1,4 @@
-#include "../modules/serial/usb/common/manager.c"
+#include "../librt/libddk/usb-hci/manager.c"
 #include "usb_pipe_none.inc"
 #include "../librt/libds/list.c"
 #include <stdio.h>

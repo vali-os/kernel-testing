@@ -9,7 +9,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
 with tempfile.TemporaryDirectory(prefix='virtio-dma-') as directory:
-    includes = ['testing/netadapter/include', 'testing/include', 'testing', 'modules/virtio/common/include',
+    includes = ['testing/netadapter/include', 'testing/include', 'testing', 'librt/libddk/virtio/include',
                 'librt/libos/include', 'librt/libgracht/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libusb/include',
                 ]
     for service in ("device", "storage", "process", "file", "contracts/filesystem", "contracts/usbhost", "contracts/driver", "contracts/storage"):
@@ -33,9 +33,9 @@ with tempfile.TemporaryDirectory(prefix='virtio-dma-') as directory:
     if args.mutation_check:
         # The include path has other headers with the name queue.h, so a copy names its own.
         header = '#include "queue.h"'
-        queue_source = (ROOT / 'modules/virtio/common/queue.c').read_text()
+        queue_source = (ROOT / 'librt/libddk/virtio/queue.c').read_text()
         assert queue_source.count(header) == 1
-        queue_source = queue_source.replace(header, f'#include "{ROOT / "modules/virtio/common/queue.h"}"')
+        queue_source = queue_source.replace(header, f'#include "{ROOT / "librt/libddk/virtio/queue.h"}"')
         barrier = '    dma_mb();\n'
         flag_read = '    ReadVolatileMemory(&queue->Used->Flags, &flags, sizeof(flags));\n'
         event_read = '        ReadVolatileMemory(queue->AvailableEvent, &eventIndex, sizeof(eventIndex));\n'

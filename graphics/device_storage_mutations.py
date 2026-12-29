@@ -136,7 +136,7 @@ MUTATIONS = {
     },
     'release-before-unmap': {
         'option': 'GRAPHICS_COMMON_DIR',
-        'directory': 'modules/graphics/common',
+        'directory': 'librt/libddk/graphics',
         'file': 'collection.c',
         'old': 'if (buffer->Public || buffer->PendingJobs != 0 || buffer->BoundMappings != 0) {',
         'new': 'if (buffer->Public || buffer->PendingJobs != 0) {',
@@ -188,7 +188,7 @@ MUTATIONS = {
     },
     'unbind-during-session-job': {
         'option': 'GRAPHICS_COMMON_DIR',
-        'directory': 'modules/graphics/common',
+        'directory': 'librt/libddk/graphics',
         'file': 'mapping.c',
         'old': 'if (mapping->PendingJobs != 0 || GraphicsMappingSessionUses(session, mapping) != 0) {',
         'new': '(void)session;\n    if (mapping->PendingJobs != 0) {',
@@ -268,7 +268,7 @@ MUTATIONS = {
     },
     'views-bit-on-plain-shm': {
         'option': 'GRAPHICS_SHM_DIR',
-        'directory': 'modules/graphics/shm',
+        'directory': 'librt/libddk/graphics-shm',
         'file': 'storage.c',
         'old': '.ClientViewAccessCalls = GraphicsClientViewAccessCallsNeeded',
         'new': '.ClientViewAccessCalls = GraphicsClientViewAccessCallsNotNeeded',
@@ -284,7 +284,7 @@ MUTATIONS = {
     },
     'views-bit-not-reported': {
         'option': 'GRAPHICS_COMMON_DIR',
-        'directory': 'modules/graphics/common',
+        'directory': 'librt/libddk/graphics',
         'file': 'service.c',
         'old': 'features |= GRAPHICS_FEATURE_CLIENT_VIEWS_ANY_TIME;',
         'new': '',

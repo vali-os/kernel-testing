@@ -95,7 +95,7 @@ static Thread_t g_thread;
 static unsigned int g_signals;
 static unsigned int g_called;
 static size_t g_expectedArguments[5];
-static unsigned int ArchGetProcessorCoreId(void) { return 0; }
+static unsigned int ArchProcessorCoreId(void) { return 0; }
 static Thread_t* ThreadCurrentForCore(unsigned int core) { return &g_thread; }
 static int ThreadFlags(Thread_t* thread) { return 0; }
 static OSAsyncContext_t* ThreadSyscallContext(Thread_t* thread) { assert(0); return NULL; }

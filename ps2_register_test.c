@@ -221,7 +221,7 @@ __DevicedSendPort(
 }
 
 // The two calls of libddk that set up which interrupt a port uses, as
-// librt/libddk/interrupts/interrupt.c does them for a device that is no
+// librt/libddk/system/interrupts/interrupt.c does them for a device that is no
 // BusDevice_t. Nothing is allocated before DeviceInterruptAllocate.
 void
 DeviceInterruptInitialize(

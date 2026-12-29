@@ -19,7 +19,7 @@
 // A controller that is not listed must never be mapped.
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
-#include <arch/platform.h>
+#include <arch/types.h>
 #undef MAX_SUPPORTED_INTERRUPTS
 #undef INTERRUPT_MESSAGE_BASE
 #undef INTERRUPT_CASCADE_BASE

@@ -80,14 +80,14 @@ for arch in i386 amd64 aarch64; do
         "$compiler" "${flags[@]}" "${includes[@]}" -DLIBC_KERNEL -D__LIBDS_KERNEL__ \
             -c "$root/$source" -o "$temporary/$arch-${source//\//_}.o"
     done
-    "$compiler" "${flags[@]}" "${includes[@]}" -c "$root/librt/libddk/interrupts/interrupt.c" \
+    "$compiler" "${flags[@]}" "${includes[@]}" -c "$root/librt/libddk/system/interrupts/interrupt.c" \
         -o "$temporary/$arch-ddk.o"
-    "$compiler" "${flags[@]}" "${includes[@]}" -c "$root/librt/libddk/interrupts/pci.c" \
+    "$compiler" "${flags[@]}" "${includes[@]}" -c "$root/librt/libddk/system/interrupts/pci.c" \
         -o "$temporary/$arch-ddk-pci.o"
     "$compiler" "${flags[@]}" "${includes[@]}" -c "$root/testing/interrupt_contract_compile.c" \
         -o "$temporary/$arch-contract.o"
     for source in services/deviced/bus/pci/msi.c services/deviced/bus/pci/msix.c \
-                  services/deviced/bus/pci/msix-device.c librt/libddk/io/deviceio.c; do
+                  services/deviced/bus/pci/msix-device.c librt/libddk/system/io/deviceio.c; do
         "$compiler" "${flags[@]}" "${includes[@]}" -I "$root/services/deviced" \
             -I "$root/services/deviced/include" -I "$root/librt/libusb/include" \
             -c "$root/$source" -o "$temporary/$arch-${source//\//_}.o"

@@ -1,7 +1,7 @@
 // Real byte allocator and DMA pool: active hub buffers must not share cache lines.
 #define __need_minmax
-#include "../librt/libddk/third_party/bget/bytepool.c"
-#include "../librt/libddk/utils/bufferpool.c"
+#include "../librt/libddk/system/third_party/bget/bytepool.c"
+#include "../librt/libddk/system/utils/bufferpool.c"
 #include <stdio.h>
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 

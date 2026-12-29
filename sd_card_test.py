@@ -8,9 +8,13 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SD_DIRECTORY = ROOT / "modules/storage/sd"
+SD_DIRECTORY = ROOT / "librt/libddk/sd"
 SOURCES = ("sequence.c", "sd_registers.c", "mmc_registers.c", "setup.c", "sd_setup.c")
-HEADERS = ("sd_commands.h", "host.h", "csd_layout.h", "sd_registers.h", "sequence.h", "card.h", "sd_setup.h", "setup.h")
+HEADERS = ("include/ddk/sd/sd_commands.h", "include/ddk/sd/host.h", "csd_layout.h",
+           "include/ddk/sd/sd_registers.h", "include/ddk/sd/sequence.h", "include/ddk/sd/card.h",
+           "sd_setup.h", "setup.h")
+PUBLIC_HEADERS = ("card.h", "disks.h", "firmware.h", "host.h", "mmc_commands.h", "mmc_registers.h",
+                  "sd_commands.h", "sd_registers.h", "sectors.h", "sequence.h", "slot.h", "storage.h", "teardown.h")
 
 # Each mutation must make an assertion in sd_card_test.c fail. The whole sd
 # directory is copied and the named file is changed in the copy.
@@ -352,7 +356,7 @@ def host_flags():
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "testing/include", "librt/libos/include", "librt/libddk/include")]
+              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -375,7 +379,7 @@ def cross_compile(output):
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
     includes = ["-I" + str(ROOT / path) for path in (
-        "modules/storage", "librt/libc/include", "librt/libos/include",
+        "librt/libddk/sd/include", "librt/libddk/sd", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -396,7 +400,8 @@ def cross_compile(output):
 def run_test(flags, source_directory, binary, environment):
     test_source = str(ROOT / "testing/sd_card_test.c")
     sources = [str(source_directory / source) for source in SOURCES]
-    subprocess.run(flags + [test_source] + sources + ["-o", str(binary)], check=True)
+    include = ["-I" + str(source_directory / "include"), "-I" + str(source_directory)]
+    subprocess.run(flags[:1] + include + flags[1:] + [test_source] + sources + ["-o", str(binary)], check=True)
     return subprocess.run([str(binary)], capture_output=True, env=environment, timeout=60)
 
 
@@ -428,7 +433,7 @@ def main():
             if mutant_directory.exists():
                 shutil.rmtree(mutant_directory)
             shutil.copytree(SD_DIRECTORY, mutant_directory)
-            target = mutant_directory / file_name
+            target = mutant_directory / ("include/ddk/sd/" + file_name if file_name in PUBLIC_HEADERS else file_name)
             original = target.read_text()
             assert original.count(before) == 1, name
             target.write_text(original.replace(before, after))

@@ -3,7 +3,7 @@
 #include "transport.h"
 #include "test_protocol.h"
 #include "shm_host.h"
-#include <graphics/shm_storage.h>
+#include <ddk/graphics/shm_storage.h>
 #include <string.h>
 #include <aio.h>
 #include <errno.h>

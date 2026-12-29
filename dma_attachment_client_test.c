@@ -163,7 +163,7 @@ __RegisterTranslated(
 // The mutation check of dma_attachment_test.py builds this test against
 // changed copies of the DDK source.
 #ifndef DMA_ATTACHMENT_CLIENT_SOURCE
-#define DMA_ATTACHMENT_CLIENT_SOURCE "../librt/libddk/dma/attachment.c"
+#define DMA_ATTACHMENT_CLIENT_SOURCE "../librt/libddk/system/dma/attachment.c"
 #endif
 #include DMA_ATTACHMENT_CLIENT_SOURCE
 

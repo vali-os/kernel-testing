@@ -308,7 +308,7 @@ def test_source():
                  'displaytest: FAIL looking for the %s device',
                  'displaytest: color-bars-end: ending without close, the log should come back to the screen'):
         check(text in source, f'the program has this line: {text}')
-    service = (runner.SOURCE.parents[3] / 'modules/graphics/display-common/service.c').read_text()
+    service = (runner.SOURCE.parents[3] / 'librt/libddk/display/service.c').read_text()
     check('display: session %u ends, its client closed the session handle' in service, 'the line of display-common')
 
 

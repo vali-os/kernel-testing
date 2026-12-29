@@ -41,8 +41,8 @@
  *     allocation record, and refuses it when one of its pages was freed.
  */
 
+#include <arch/cpu.h>
 #include <arch/mmu.h>
-#include <arch/utils.h>
 #include <capabilities.h>
 #include <debug.h>
 #include <handles/global.h>
@@ -430,7 +430,7 @@ GetCurrentDomain(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 0;
 }

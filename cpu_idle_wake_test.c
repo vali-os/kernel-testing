@@ -120,7 +120,7 @@ __TestSetReserved(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return 1;
 }
@@ -264,7 +264,7 @@ ArchProcessorHalt(void)
 }
 
 void
-StartApplicationCore(
+ArchProcessorStartCore(
     _In_ SystemCpuCore_t* core)
 {
     abort();

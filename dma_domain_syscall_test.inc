@@ -22,6 +22,7 @@
 // windows of the PCI root come in the request, as deviced passes them. Included
 // by dma_iommu_bound_test.c.
 
+#include <arch/iommu.h>
 #include <dma/iommu.h>
 #include "../kernel/memory/dma/domain_layout.h"
 

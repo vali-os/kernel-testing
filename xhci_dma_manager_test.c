@@ -4,13 +4,13 @@
 #include "xhci_dma_test.c"
 #undef main
 #define UsbManagerGetController __UnusedManagerGetController
-#include "../modules/serial/usb/common/manager.c"
+#include "../librt/libddk/usb-hci/manager.c"
 #undef UsbManagerGetController
 // The pipes send their results through the module's server. The tests take
 // the events in xhci_pipe_test.inc.
 static gracht_server_t* __PipeTestServer(void) { return (gracht_server_t*)0x5E; }
 #define __crt_get_module_server __PipeTestServer
-#include "../modules/serial/usb/common/transfer/pipe.c"
+#include "../librt/libddk/usb-hci/transfer/pipe.c"
 #undef __crt_get_module_server
 
 static unsigned int g_notifications;

@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "modules/storage/sdhci/adma.c"
-HEADERS = ("modules/storage/sd/host.h", "modules/storage/sdhci/registers.h",
+HEADERS = ("librt/libddk/sd/include/ddk/sd/host.h", "modules/storage/sdhci/registers.h",
            "modules/storage/sdhci/adma.h")
 
 # Each mutation must make an assertion in sdhci_adma_test.c fail. The file
@@ -38,7 +38,7 @@ def host_flags():
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "testing/include", "librt/libos/include")]
+              ("modules/storage", "librt/libddk/sd/include", "testing/include", "librt/libos/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -61,7 +61,7 @@ def cross_compile(output):
         print("Vali compiler not found, cross-compilation skipped:", compiler, flush=True)
         return
     includes = ["-I" + str(ROOT / path) for path in (
-        "modules/storage", "librt/libc/include", "librt/libos/include",
+        "modules/storage", "librt/libddk/sd/include", "librt/libc/include", "librt/libos/include",
         "librt/libddk/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

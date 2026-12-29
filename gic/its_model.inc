@@ -2,7 +2,7 @@
 // The including file must first define ARM64_BOOT_IDENTITY_LIMIT above every
 // host address and include <assert.h>, <stdarg.h>, <stdint.h>, <stdio.h>,
 // <stdlib.h>, <string.h>, <component/cpu.h>, <machine.h>, <log.h>,
-// <arch/utils.h>, kernel/components/cpu_private.h and
+// <arch/cpu.h>, <arch/cache.h>, kernel/components/cpu_private.h and
 // kernel/arch/aarch64/common/private.h.
 // Including this file compiles the production ITS code (its.c,
 // its-commands.c, its-device.c), the platform hook that calls it
@@ -314,7 +314,7 @@ CpuCoreCurrent(void)
     return &g_cores[0];
 }
 
-PlatformCpuCoreBlock_t*
+ArchCpuCoreBlock_t*
 CpuCorePlatformBlock(
     _In_ SystemCpuCore_t* core)
 {
@@ -590,7 +590,7 @@ __RecordCacheCall(
 }
 
 void
-CpuDataCacheClean(
+ArchDataCacheClean(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {
@@ -598,7 +598,7 @@ CpuDataCacheClean(
 }
 
 void
-CpuDataCacheCleanInvalidate(
+ArchDataCacheCleanInvalidate(
     _In_ uintptr_t physical,
     _In_ size_t    length)
 {

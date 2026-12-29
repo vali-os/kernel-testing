@@ -123,7 +123,7 @@ ApicTimerStart(
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     __CheckLocalAccess();
     return 1;
@@ -231,7 +231,7 @@ __LvtByMadt(
     CHECK(__LvtByMadt((const uint8_t[64]) { __VA_ARGS__ }, (length), (lvt)) == (expected))
 
 // An NMI entry names a processor by its ACPI ID. The core that asks has APIC ID 1
-// (ArchGetProcessorCoreId).
+// (ArchProcessorCoreId).
 static void
 __TestNmiLookup(void)
 {

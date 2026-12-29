@@ -283,7 +283,7 @@ GetCurrentDomain(void)
 }
 
 uuid_t
-ArchGetProcessorCoreId(void)
+ArchProcessorCoreId(void)
 {
     return g_currentCore;
 }

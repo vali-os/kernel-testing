@@ -3,11 +3,11 @@
  * a synthetic fixture (supply_fixtures.py).
  *
  * The SD decoder is the SD layer's decoder of the mmc-controller binding
- * (modules/storage/sd/firmware.c). The register ranges ("reg-names") and the
+ * (librt/libddk/sd/firmware.c). The register ranges ("reg-names") and the
  * width of a host without "bus-width" belong to the SDHCI module's
  * platform.c and are tested by testing/sdhci_platform_test.c. The decoder
  * reads each host node the way the driver does: deviced's packed node description (firmware/tree/node.c), read in chunks
- * through the libddk wrapper (librt/libddk/devices/firmware-node.c), whose request is
+ * through the libddk wrapper (librt/libddk/system/devices/firmware-node.c), whose request is
  * answered here straight from the tree.
  *
  * bundled <dtb>: prints what every enabled regulator and SD host decodes to,
@@ -37,9 +37,9 @@
 #include "../../services/deviced/firmware/bindings/controllers.c"
 #include "../../services/deviced/firmware/bindings/gpio.c"
 #include "../../services/deviced/firmware/tree/node.c"
-#include "../../librt/libddk/devices/firmware-node.c"
+#include "../../librt/libddk/system/devices/firmware-node.c"
 #ifndef BINDING_SOURCE
-#define BINDING_SOURCE "../../modules/storage/sd/firmware.c"
+#define BINDING_SOURCE "../../librt/libddk/sd/firmware.c"
 #endif
 #include BINDING_SOURCE
 #ifndef REGULATORS_SOURCE

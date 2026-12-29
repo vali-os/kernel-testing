@@ -21,7 +21,7 @@ void SpinlockConstruct(Spinlock_t* l) { memset(l, 0, sizeof(*l)); }
 void SpinlockAcquireIrq(Spinlock_t* l) { l->IrqState = ArchIrqStateDisable(); }
 void SpinlockReleaseIrq(Spinlock_t* l) { ArchIrqStateRestore(l->IrqState); }
 SystemMachine_t* GetMachine(void) { return &machine; }
-uuid_t ArchGetProcessorCoreId(void) { return 0; }
+uuid_t ArchProcessorCoreId(void) { return 0; }
 size_t GetMemorySpacePageSize(void) { return 4096; }
 MemorySpace_t* GetCurrentMemorySpace(void) { return NULL; }
 oserr_t MemorySpaceMap(MemorySpace_t* ms, struct MemorySpaceMapOptions* o, vaddr_t* out) { return OS_EOOM; }

@@ -13,7 +13,7 @@ flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=200809L
        -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
        -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/netadapter/include testing/include librt/libos/include librt/libgracht/include \
-               librt/libddk/include librt/libds/include librt/libusb/include; do
+               librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done
 if [[ ${ETHERNET_DIAGNOSTICS:-0} == 1 ]]; then
@@ -22,9 +22,9 @@ fi
 flags+=(-isystem "$temporary" -idirafter "$root/librt/libc/include")
 driver="$root/modules/eth/rp1-gem"
 clang "${flags[@]}" "$root/testing/ethernet/rp1_gem_test.c" "$root/testing/ethernet/logging.c" \
-    "$root/modules/eth/common/mdio.c" "$driver/axi.c" "$driver/controller.c" "$driver/diagnostics.c" "$driver/link.c" \
+    "$root/librt/libddk/eth/mdio.c" "$driver/axi.c" "$driver/controller.c" "$driver/diagnostics.c" "$driver/link.c" \
     "$driver/mac.c" "$driver/mdio.c" "$driver/process.c" "$driver/queues.c" "$driver/transfer.c" \
-    "$root/modules/eth/common/firmware-reset.c" "$root/testing/ethernet/reset_fake.c" \
+    "$root/librt/libddk/eth/firmware-reset.c" "$root/testing/ethernet/reset_fake.c" \
     -Wl,--gc-sections -o "$temporary/rp1-gem"
 "$temporary/rp1-gem"
 # The interrupt code reads the real I/O set and descriptor headers, which the

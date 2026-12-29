@@ -44,7 +44,7 @@ static size_t g_pageSize;
 static unsigned int g_posts;
 static size_t __Handler(void* a, void* b, void* c, void* d, void* e) { return 37; }
 static struct SystemCallDescriptor g_systemCallsTable[] = { { __Handler, "test" } };
-static unsigned int ArchGetProcessorCoreId(void) { return 0; }
+static unsigned int ArchProcessorCoreId(void) { return 0; }
 static Thread_t* ThreadCurrentForCore(unsigned int core) { return &g_thread; }
 static int ThreadFlags(Thread_t* thread) { return THREADING_FORKED; }
 static OSAsyncContext_t* ThreadSyscallContext(Thread_t* thread) { return g_async; }

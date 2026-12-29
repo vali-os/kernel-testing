@@ -22,7 +22,7 @@ if __name__ == "__main__":
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("modules/storage/sata", "kernel/include", "boot/include", "librt/libc/include",
                         "librt/libos/include", "librt/libddk/include", "librt/libds/include",
-                        "librt/libgracht/include", "librt/libusb/include", "modules/filesystems/common/include"):
+                        "librt/libgracht/include", "librt/libusb/include", "librt/libddk/fs/include"):
             flags += ["-I", str(ROOT / include)]
         flags += ["-I", directory]
         environment = dict(os.environ)

@@ -2,9 +2,9 @@
 session handles of the graphics service, and of the board test program that
 uses them (displaytest).
 
-The graphics core (modules/graphics/common) attaches a grant token of
+The graphics core (librt/libddk/graphics) attaches a grant token of
 another process as a buffer of a session (GraphicsBufferImport in buffer.c),
-and the SHM storage library (modules/graphics/shm) attaches and maps the
+and the SHM storage library (librt/libddk/graphics-shm) attaches and maps the
 token (__Import in storage.c). The host tests graphics-import,
 graphics-client-views, graphics-protocol-client-views and
 graphics-v3d-hardware-storage check the rules. Mesa's V3D device layer
@@ -429,8 +429,8 @@ TESTS = {
     'graphics-displaytest-graphics-end': 'graphics-displaytest-graphics-end-test',
 }
 
-COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'modules/graphics/common'}
-SHM = {'option': 'GRAPHICS_SHM_DIR', 'directory': 'modules/graphics/shm'}
+COMMON = {'option': 'GRAPHICS_COMMON_DIR', 'directory': 'librt/libddk/graphics'}
+SHM = {'option': 'GRAPHICS_SHM_DIR', 'directory': 'librt/libddk/graphics-shm'}
 DISPLAY_TEST = {'option': 'DISPLAY_TEST_DIR', 'directory': 'testing/target/displaytest'}
 V3D_TEST = {'option': 'V3D_TEST_DIR', 'directory': 'testing/target/v3dtest'}
 V3D_MODULE = {'option': 'V3D_MODULE_DIR', 'directory': 'modules/graphics/v3d/module'}
