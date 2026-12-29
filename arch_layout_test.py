@@ -400,7 +400,7 @@ def mutate_x86_apic_includes_pic(tree_root: Path) -> None:
 def mutate_controller_includes_core(tree_root: Path) -> None:
     write_file(
         tree_root / "kernel/interrupts/controller/controller.c",
-        "#include <interrupts_core/core.h>\nint ic_stub(void) { return 0; }\n",
+        "#include <interrupts/core.h>\nint ic_stub(void) { return 0; }\n",
     )
 
 
@@ -435,7 +435,7 @@ def mutate_x86_apic_includes_pic_driver(tree_root: Path) -> None:
 def mutate_resources_includes_core(tree_root: Path) -> None:
     write_file(
         tree_root / "kernel/interrupts/resources/resources.c",
-        "#include <interrupts_core/core.h>\nint res_stub(void) { return 0; }\n",
+        "#include <interrupts/core.h>\nint res_stub(void) { return 0; }\n",
     )
 
 
