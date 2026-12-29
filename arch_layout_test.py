@@ -248,7 +248,7 @@ add_x86_module(vali-x86-interrupts LAYER 6
     )
     write_file(
         tree_root / "kernel/interrupts/bus_handler/bus_handler.c",
-        "#include <interrupts_bus_handler/bus_handler.h>\nint bus_handler_stub(void) { return 0; }\n",
+        "#include <interrupts/bus_handler.h>\nint bus_handler_stub(void) { return 0; }\n",
     )
 
 
