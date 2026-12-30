@@ -357,10 +357,10 @@ __TestInvalidService(void)
 
     // Every kind of hardware the contract names is accepted, and no other number.
     handleCalls = DisplayTestHandleCalls(&handles);
-    for (uint32_t kind = 0; kind <= CTT_DISPLAYBACKEND_FIRMWARE + 1U; kind++) {
+    for (uint32_t kind = 0; kind <= CTT_DISPLAYBACKEND_VIRTIO_GPU + 1U; kind++) {
         info.Backend = (enum DisplayBackendKind)kind;
         status = DisplayServiceCreate(&info, &calls, &check, &handleCalls, DisplayProtocolEvents(), &service);
-        if (kind < CTT_DISPLAYBACKEND_TEST || kind > CTT_DISPLAYBACKEND_FIRMWARE) {
+        if (kind < CTT_DISPLAYBACKEND_TEST || kind > CTT_DISPLAYBACKEND_VIRTIO_GPU) {
             assert(status == OS_EINVALPARAMS && service == NULL);
             continue;
         }
@@ -368,6 +368,27 @@ __TestInvalidService(void)
         service = NULL;
     }
     info.Backend = DisplayBackendTest;
+
+    // SetCursor and MoveCursor must be supplied together or both left NULL.
+    {
+        struct DisplayBackend    partialCalls;
+        struct DisplayBackendOps partialOps = *calls.Ops;
+        struct DisplayBackend    fullCursor = DisplayTestCursorBackendCalls(&backend);
+
+        partialCalls = calls;
+        partialCalls.Ops = &partialOps;
+        partialOps.SetCursor = fullCursor.Ops->SetCursor;
+        partialOps.MoveCursor = NULL;
+        assert(DisplayServiceCreate(&info, &partialCalls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+               OS_EINVALPARAMS);
+        assert(service == NULL);
+
+        partialOps.SetCursor = NULL;
+        partialOps.MoveCursor = fullCursor.Ops->MoveCursor;
+        assert(DisplayServiceCreate(&info, &partialCalls, &check, &handleCalls, DisplayProtocolEvents(), &service) ==
+               OS_EINVALPARAMS);
+        assert(service == NULL);
+    }
 
     // With both calls the same arguments make a service.
     handleCalls = DisplayTestHandleCalls(&handles);

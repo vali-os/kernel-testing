@@ -164,6 +164,21 @@ struct DisplayTestRows {
 };
 
 /**
+ * Hardware cursor state recorded by the test backend.
+ */
+struct DisplayTestCursor {
+    uint32_t                   SetCalls;
+    uint32_t                   MoveCalls;
+    uint32_t                   Visible;
+    uint32_t                   Output;
+    struct DisplayTestStorage* Storage;
+    int32_t                    X;
+    int32_t                    Y;
+    uint32_t                   HotX;
+    uint32_t                   HotY;
+};
+
+/**
  * Fail*: When not OS_EOK, the next call of that kind returns this error and
  *        the value goes back to OS_EOK.
  * FailSwitch: As the Fail values, for the next Apply that shows an image. The
@@ -216,6 +231,10 @@ struct DisplayTestBackend {
     struct DisplayTestRows            Rows;
     void                              (*OnUpdateRows)(const struct DisplayTestRows* rows);
     struct DisplayBackendOps          CopyingOps;
+    struct DisplayTestCursor          Cursor;
+    oserr_t                           FailSetCursor;
+    oserr_t                           FailMoveCursor;
+    struct DisplayBackendOps          CursorOps;
 };
 
 /**
@@ -254,6 +273,14 @@ DisplayTestBackendCalls(
  */
 struct DisplayBackend
 DisplayTestCopyingBackendCalls(
+    _In_ struct DisplayTestBackend* backend);
+
+/**
+ * @brief The backend calls of a display with a hardware cursor plane: with
+ * SetCursor and MoveCursor.
+ */
+struct DisplayBackend
+DisplayTestCursorBackendCalls(
     _In_ struct DisplayTestBackend* backend);
 
 /**

@@ -75,7 +75,7 @@ target_link_libraries(display-test-fixture PUBLIC ddk-display display-clients)
 # The lock is checked where an answer leaves (lock.c).
 target_link_options(display-test-fixture INTERFACE -Wl,--wrap=gracht_server_respond)
 
-set(DISPLAY_TESTS sessions images states lifetime shares renders handles console no-console)
+set(DISPLAY_TESTS sessions images states lifetime shares renders handles console no-console cursor)
 foreach(TEST ${DISPLAY_TESTS})
     string(REPLACE "-" "_" TEST_SOURCE ${TEST})
     add_executable(display-${TEST}-test ${TEST_SOURCE}_test.c)

@@ -14,6 +14,7 @@ static unsigned int            g_creates;
 static Device_t*               g_registered;
 static unsigned int            g_errors;
 static unsigned int            g_warnings;
+static int                     g_hasBusDisplay;
 
 void
 OSSysLogWrite(enum OSSysLogLevel level, const char* format, ...)
@@ -32,6 +33,12 @@ BootVideoQuery(OSBootVideoDescriptor_t* descriptor)
         *descriptor = g_video;
     }
     return g_queryStatus;
+}
+
+int
+DmDeviceHasBusDisplayDriver(void)
+{
+    return g_hasBusDisplay;
 }
 
 oserr_t
@@ -117,6 +124,12 @@ main(void)
     // A failed query says nothing about the framebuffer.
     CHECK(!__Enumerate(OS_EUNKNOWN, OSBOOTVIDEO_FRAMEBUFFER));
     CHECK(g_creates == 0 && g_errors == 1);
+
+    // A bus display driver replaces the boot framebuffer cleanly.
+    g_hasBusDisplay = 1;
+    CHECK(!__Enumerate(OS_EOK, OSBOOTVIDEO_FRAMEBUFFER));
+    CHECK(g_creates == 0 && g_errors == 0 && g_warnings == 0);
+    g_hasBusDisplay = 0;
 
     // A failed registration is logged. The leak check sees that the description is freed.
     g_createStatus = OS_EOOM;

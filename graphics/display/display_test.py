@@ -46,7 +46,8 @@ SANITIZERS = ('-fsanitize=address,undefined -fno-sanitize=function '
               '-fno-sanitize-recover=all -fno-omit-frame-pointer')
 
 TESTS = ('display-sessions', 'display-images', 'display-states', 'display-lifetime', 'display-shares',
-         'display-renders', 'display-handles', 'display-console', 'display-no-console', 'display-mesa-client')
+         'display-renders', 'display-handles', 'display-console', 'display-no-console', 'display-cursor',
+         'display-mesa-client')
 
 # Each fault: the file of display-common, or of the display client with
 # 'source': 'vali', the text to replace (found exactly once), the new text,
@@ -650,15 +651,61 @@ MUTATIONS = {
     },
     'firmware-kind-refused': {
         'file': 'service.c',
-        'old': 'info->Backend > DisplayBackendFirmware) {',
-        'new': 'info->Backend > DisplayBackendBcm2712) {',
+        'old': 'info->Backend > DisplayBackendVirtioGpu) {',
+        'new': 'info->Backend > DisplayBackendFirmware) {',
         'fails': ['display-sessions'],
     },
     'unknown-kind-accepted': {
         'file': 'service.c',
-        'old': 'info->Backend > DisplayBackendFirmware) {',
-        'new': 'info->Backend > DisplayBackendFirmware + 1) {',
+        'old': 'info->Backend > DisplayBackendVirtioGpu) {',
+        'new': 'info->Backend > DisplayBackendVirtioGpu + 1) {',
         'fails': ['display-sessions'],
+    },
+    'cursor-partial-ops-accepted': {
+        'file': 'service.c',
+        'old': 'if ((ops->SetCursor == NULL) != (ops->MoveCursor == NULL)) {',
+        'new': 'if (false) {',
+        'fails': ['display-sessions'],
+    },
+    'cursor-feature-missing': {
+        'file': 'service.c',
+        'old': 'service->Info.Features |= DISPLAY_FEATURE_CURSOR;',
+        'new': '(void)service;',
+        'fails': ['display-cursor'],
+    },
+    'cursor-hotspot-unchecked': {
+        'file': 'state.c',
+        'old': 'if (hotX >= DISPLAY_CURSOR_WIDTH || hotY >= DISPLAY_CURSOR_HEIGHT) {',
+        'new': 'if (false) {',
+        'fails': ['display-cursor'],
+    },
+    'cursor-replace-same-drops-use': {
+        'file': 'state.c',
+        'old': ('    DisplayImageUseBegin(newImage);\n'
+                '    oldSession = slot->CursorSession;\n'
+                '    oldImage = slot->CursorImage;\n'
+                '    slot->CursorState = DisplayCursorActive;\n'
+                '    slot->CursorSession = session;\n'
+                '    slot->CursorImage = newImage;\n'
+                '    if (oldImage != NULL) {\n'
+                '        DisplayImageUseEnd(service, oldSession, oldImage);\n'
+                '    }'),
+        'new': ('    oldSession = slot->CursorSession;\n'
+                '    oldImage = slot->CursorImage;\n'
+                '    if (oldImage != NULL) {\n'
+                '        DisplayImageUseEnd(service, oldSession, oldImage);\n'
+                '    }\n'
+                '    DisplayImageUseBegin(newImage);\n'
+                '    slot->CursorState = DisplayCursorActive;\n'
+                '    slot->CursorSession = session;\n'
+                '    slot->CursorImage = newImage;'),
+        'fails': ['display-cursor'],
+    },
+    'cursor-not-cleared-on-close': {
+        'file': 'state.c',
+        'old': '    status = DisplayClearSessionCursors(service, session);\n',
+        'new': '    status = OS_EOK;\n',
+        'fails': ['display-cursor'],
     },
     'console-forgotten-behind-client': {
         'file': 'state.c',

@@ -165,7 +165,8 @@ enum __Mode {
     __ModeGraphicsEnd,
     __ModeModes,
     __ModeHotplug,
-    __ModeConsoleBack
+    __ModeConsoleBack,
+    __ModeVirtioGpu
 };
 
 struct __DisplayEvents {
@@ -802,6 +803,9 @@ __ParseMode(
     if (strcmp(arguments, "console-back") == 0) {
         return __ModeConsoleBack;
     }
+    if (strcmp(arguments, "virtio-gpu") == 0) {
+        return __ModeVirtioGpu;
+    }
     return __ModeUnknown;
 }
 
@@ -1135,6 +1139,171 @@ __RunColorBarsEnd(
     // syslogd draws the debug level, but not the level of NOTICE. So this line is on the
     // screen when the log is back, and an old frame of the log does not have it.
     DEBUG("displaytest: color-bars-end: ending without close, the log should come back to the screen");
+    exit(0);
+}
+
+static oserr_t
+__RunVirtioGpuCursor(
+    _In_ const struct __Display* display)
+{
+    struct vali_link_message           msg;
+    struct ctt_displayimagedescription desc = {
+        .Format = CTT_DISPLAYFORMAT_ARGB8888,
+        .Layout = CTT_DISPLAYLAYOUT_LINEAR,
+        .Width = 64U,
+        .Height = 64U,
+        .Stride = 256U,
+        .Offset = 0U
+    };
+    struct ctt_displayobjectref        ref = { 0 };
+    struct sys_grant_token             wireToken = { 0 };
+    struct ctt_displaycursorstate      cursor = { 0 };
+    OSHandle_t                         handle = { 0 };
+    uint32_t*                          pixels;
+    uint64_t                           size = 0;
+    oserr_t                            status = OS_EOK;
+    int                                result;
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->Session.DriverId);
+    result = ctt_display_create_image(GetGrachtClient(), &msg.base, &display->Session.Reference, 10ULL, &desc);
+    status = DisplayClientAwait(&msg, result, "create_image");
+    if (status != OS_EOK) {
+        return status;
+    }
+    result = ctt_display_create_image_result(GetGrachtClient(), &msg.base, &status, &ref, &wireToken, &size);
+    if (result != 0 || status != OS_EOK) {
+        ERROR("displaytest: FAIL cursor create_image status=%u ipc=%i", status, result);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    status = __MapImage(&wireToken, size, &handle);
+    if (status != OS_EOK) {
+        __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
+        return status;
+    }
+    pixels = handle.Payload;
+    for (uint32_t i = 0; i < 64U * 64U; i++) {
+        pixels[i] = 0xFFFF0000U;
+    }
+
+    cursor.Kind = CTT_DISPLAYCURSORKIND_IMAGE;
+    cursor.Image = ref;
+    cursor.X = 40;
+    cursor.Y = 30;
+    cursor.HotX = 2U;
+    cursor.HotY = 2U;
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->Session.DriverId);
+    result = ctt_display_set_cursor(GetGrachtClient(), &msg.base, &display->Session.Reference, 0U, &cursor);
+    status = DisplayClientAwait(&msg, result, "set_cursor");
+    if (status == OS_EOK) {
+        result = ctt_display_set_cursor_result(GetGrachtClient(), &msg.base, &status);
+    }
+    if (result != 0 || status != OS_EOK) {
+        ERROR("displaytest: FAIL set_cursor(IMAGE) status=%u ipc=%i", status, result);
+        SHMRelease(&handle);
+        __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->Session.DriverId);
+    result = ctt_display_move_cursor(GetGrachtClient(), &msg.base, &display->Session.Reference, 0U, 120, 90);
+    status = DisplayClientAwait(&msg, result, "move_cursor");
+    if (status == OS_EOK) {
+        result = ctt_display_move_cursor_result(GetGrachtClient(), &msg.base, &status);
+    }
+    if (result != 0 || status != OS_EOK) {
+        ERROR("displaytest: FAIL move_cursor status=%u ipc=%i", status, result);
+        SHMRelease(&handle);
+        __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    cursor = (struct ctt_displaycursorstate) { .Kind = CTT_DISPLAYCURSORKIND_OFF };
+    msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->Session.DriverId);
+    result = ctt_display_set_cursor(GetGrachtClient(), &msg.base, &display->Session.Reference, 0U, &cursor);
+    status = DisplayClientAwait(&msg, result, "set_cursor");
+    if (status == OS_EOK) {
+        result = ctt_display_set_cursor_result(GetGrachtClient(), &msg.base, &status);
+    }
+    if (result != 0 || status != OS_EOK) {
+        ERROR("displaytest: FAIL set_cursor(OFF) status=%u ipc=%i", status, result);
+        SHMRelease(&handle);
+        __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
+        return status != OS_EOK ? status : OS_EPROTOCOL;
+    }
+
+    SHMRelease(&handle);
+    __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
+    NOTICE("displaytest: PASS virtio-gpu cursor plane");
+    return OS_EOK;
+}
+
+static void
+__RunVirtioGpu(
+    _In_ const struct __Display* display)
+{
+    struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(display->Session.DriverId);
+    struct ctt_displaydeviceinfo info = { 0 };
+    struct ctt_displaymode       altMode = { 0 };
+    struct __TestImage           altImage = { 0 };
+    oserr_t                      status = OS_EOK;
+    int                          result;
+
+    result = ctt_display_get_device(GetGrachtClient(), &msg.base, 0U);
+    status = DisplayClientAwait(&msg, result, "get_device");
+    if (status != OS_EOK) {
+        return;
+    }
+    result = ctt_display_get_device_result(GetGrachtClient(), &msg.base, &status, &info);
+    if (result != 0 || status != OS_EOK) {
+        ERROR("displaytest: FAIL get_device status=%u ipc=%i", status, result);
+        return;
+    }
+    NOTICE("displaytest: device backend=%u features=0x%llx modes=%u",
+           (unsigned int)info.Backend, (unsigned long long)info.Features, display->ModeCount);
+    if ((info.Features & (1ULL << 2)) == 0ULL) {
+        ERROR("displaytest: FAIL virtio-gpu missing cursor feature bit");
+        return;
+    }
+
+    if (display->ModeCount > 1U) {
+        status = DisplayClientGetMode(&display->Session, 1U, &altMode);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL get_mode(1) status=%u", status);
+            return;
+        }
+        status = __CreateImage(display->Session.DriverId, &display->Session.Reference, 9ULL,
+                               altMode.Width, altMode.Height, &altImage);
+        if (status != OS_EOK) {
+            return;
+        }
+        __PaintSolid(&altImage, 0x000000FFU);
+        status = __ApplyImage(display, 1U, altMode.RefreshRate, &altImage);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL apply_state mode 1 status=%u", status);
+            return;
+        }
+        status = __WaitForPresented(1U, &altImage.Ref);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL waiting for mode 1 presented: %u", status);
+            return;
+        }
+        NOTICE("displaytest: PASS virtio-gpu mode switch to %ux%u", altMode.Width, altMode.Height);
+        SHMRelease(&altImage.Handle);
+        __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &altImage.Ref);
+    }
+
+    if (__RunVirtioGpuCursor(display) != OS_EOK) {
+        return;
+    }
+    if (__RunColorBars(display) != OS_EOK) {
+        return;
+    }
+    if (usched_job_sleep_us((uint64_t)__BARS_HOLD_SECONDS * 1000000U) != 0) {
+        ERROR("displaytest: FAIL virtio-gpu: sleeping while color bars are shown failed: %i", errno);
+        return;
+    }
+    DEBUG("displaytest: virtio-gpu: ending without close, the log should come back to the screen");
     exit(0);
 }
 
@@ -2190,7 +2359,7 @@ __DisplayTestMain(
     }
     if (mode == __ModeGpuRenderWait) {
         version = __DISPLAY_RENDER_WAIT_VERSION;
-    } else if (mode == __ModeModes || mode == __ModeHotplug) {
+    } else if (mode == __ModeModes || mode == __ModeHotplug || mode == __ModeVirtioGpu) {
         version = __DISPLAY_NEWEST_VERSION;
     }
     if (__OpenDisplay(version, &display) != OS_EOK) {
@@ -2200,6 +2369,8 @@ __DisplayTestMain(
         (void)__RunColorBars(&display);
     } else if (mode == __ModeColorBarsEnd) {
         __RunColorBarsEnd(&display);
+    } else if (mode == __ModeVirtioGpu) {
+        __RunVirtioGpu(&display);
     } else if (mode == __ModeGpuPresent) {
         __RunGpuPresent(&display);
     } else if (mode == __ModeGraphicsEnd) {

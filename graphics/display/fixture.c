@@ -146,7 +146,8 @@ DisplayTestStart(
 enum __OptionalCalls {
     __WithRenderCalls,
     __WithoutRenderCalls,
-    __WithUpdateRows
+    __WithUpdateRows,
+    __WithCursorCalls
 };
 
 // Creates the service with these limits and this control check, and serves
@@ -174,6 +175,8 @@ __Start(
         backend.RenderSources = NULL;
     } else if (calls == __WithUpdateRows) {
         backend = DisplayTestCopyingBackendCalls(&fixture->Backend);
+    } else if (calls == __WithCursorCalls) {
+        backend = DisplayTestCursorBackendCalls(&fixture->Backend);
     }
     handles = DisplayTestHandleCalls(&fixture->Handles);
     snprintf(fixture->Name, sizeof(fixture->Name), "vali-display-%s-%ld", suite, (long)getpid());
@@ -218,6 +221,17 @@ DisplayTestStartCopying(
     struct DisplayControlCheck control = DisplayTestControlCheck(&fixture->Control);
 
     __Start(fixture, suite, info, &control, __WithUpdateRows);
+}
+
+void
+DisplayTestStartWithCursor(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite)
+{
+    struct DisplayControlCheck control = DisplayTestControlCheck(&fixture->Control);
+    struct DisplayDeviceInfo   info = DisplayTestDeviceInfo();
+
+    __Start(fixture, suite, &info, &control, __WithCursorCalls);
 }
 
 void
@@ -692,6 +706,41 @@ DisplayTestUpdateRows(
 
     assert(ctt_display_update_rows(peer->Client, &call, session, image, firstRow, rowCount) == 0);
     __Serve(fixture, peer);
+}
+
+oserr_t
+DisplayTestSetCursor(
+    _In_ struct DisplayTestFixture*           fixture,
+    _In_ struct DisplayTestPeer*              peer,
+    _In_ const struct ctt_displaysessionref*  session,
+    _In_ uint32_t                             output,
+    _In_ const struct ctt_displaycursorstate* cursor)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t                       status;
+
+    assert(ctt_display_set_cursor(peer->Client, &call, session, output, cursor) == 0);
+    __Exchange(fixture, peer, &call);
+    assert(ctt_display_set_cursor_result(peer->Client, &call, &status) == 0);
+    return status;
+}
+
+oserr_t
+DisplayTestMoveCursor(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ uint32_t                            output,
+    _In_ int32_t                             x,
+    _In_ int32_t                             y)
+{
+    struct gracht_message_context call = { 0 };
+    oserr_t                       status;
+
+    assert(ctt_display_move_cursor(peer->Client, &call, session, output, x, y) == 0);
+    __Exchange(fixture, peer, &call);
+    assert(ctt_display_move_cursor_result(peer->Client, &call, &status) == 0);
+    return status;
 }
 
 struct ctt_displayobjectref

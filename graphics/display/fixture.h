@@ -150,6 +150,15 @@ DisplayTestStartCopying(
     _In_  const struct DisplayDeviceInfo* info);
 
 /**
+ * @brief DisplayTestStart with a backend that supports the hardware cursor
+ * plane (DisplayTestCursorBackendCalls).
+ */
+void
+DisplayTestStartWithCursor(
+    _Out_ struct DisplayTestFixture* fixture,
+    _In_  const char*                suite);
+
+/**
  * @brief Detaches the contract and destroys the service. While scanout
  * still reads images, it lets the hardware model take its newest lists.
  * Checks that every storage was freed exactly once, and never while the
@@ -366,6 +375,23 @@ DisplayTestUpdateRows(
     _In_ const struct ctt_displayobjectref*  image,
     _In_ uint32_t                            firstRow,
     _In_ uint32_t                            rowCount);
+
+oserr_t
+DisplayTestSetCursor(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ uint32_t                            output,
+    _In_ const struct ctt_displaycursorstate* cursor);
+
+oserr_t
+DisplayTestMoveCursor(
+    _In_ struct DisplayTestFixture*          fixture,
+    _In_ struct DisplayTestPeer*             peer,
+    _In_ const struct ctt_displaysessionref* session,
+    _In_ uint32_t                            output,
+    _In_ int32_t                             x,
+    _In_ int32_t                             y);
 
 /**
  * @brief Creates one 64x32 image with the given creation ID. It must

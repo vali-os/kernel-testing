@@ -368,6 +368,65 @@ __UpdateRows(
 }
 
 static oserr_t
+__SetCursor(
+    _In_ void*                       device,
+    _In_ uint32_t                    output,
+    _In_ const struct DisplayCursor* cursor)
+{
+    struct DisplayTestBackend* backend = device;
+    oserr_t                    status;
+
+    DisplayTestLockNeeded();
+    assert(output < DISPLAY_TEST_OUTPUTS);
+    backend->Cursor.SetCalls++;
+    status = __TakeFailure(&backend->FailSetCursor);
+    if (status != OS_EOK) {
+        return status;
+    }
+    backend->Cursor.Output = output;
+    if (cursor == NULL) {
+        backend->Cursor.Visible = 0;
+        backend->Cursor.Storage = NULL;
+        backend->Cursor.X = 0;
+        backend->Cursor.Y = 0;
+        backend->Cursor.HotX = 0;
+        backend->Cursor.HotY = 0;
+        return OS_EOK;
+    }
+    backend->Cursor.Visible = 1;
+    backend->Cursor.Storage = cursor->Storage;
+    backend->Cursor.X = cursor->X;
+    backend->Cursor.Y = cursor->Y;
+    backend->Cursor.HotX = cursor->HotX;
+    backend->Cursor.HotY = cursor->HotY;
+    return OS_EOK;
+}
+
+static oserr_t
+__MoveCursor(
+    _In_ void*    device,
+    _In_ uint32_t output,
+    _In_ int32_t  x,
+    _In_ int32_t  y)
+{
+    struct DisplayTestBackend* backend = device;
+    oserr_t                    status;
+
+    DisplayTestLockNeeded();
+    assert(output < DISPLAY_TEST_OUTPUTS);
+    assert(backend->Cursor.Visible != 0);
+    backend->Cursor.MoveCalls++;
+    status = __TakeFailure(&backend->FailMoveCursor);
+    if (status != OS_EOK) {
+        return status;
+    }
+    backend->Cursor.Output = output;
+    backend->Cursor.X = x;
+    backend->Cursor.Y = y;
+    return OS_EOK;
+}
+
+static oserr_t
 __AttachRenderSource(
     _In_ void*                                    device,
     _In_ const struct DisplayRenderSourceRequest* request)
@@ -480,6 +539,22 @@ DisplayTestCopyingBackendCalls(
 
     backend->CopyingOps = g_backendOps;
     backend->CopyingOps.UpdateRows = __UpdateRows;
+    return calls;
+}
+
+struct DisplayBackend
+DisplayTestCursorBackendCalls(
+    _In_ struct DisplayTestBackend* backend)
+{
+    struct DisplayBackend calls = {
+        .Ops = &backend->CursorOps,
+        .RenderSources = NULL,
+        .Device = backend
+    };
+
+    backend->CursorOps = g_backendOps;
+    backend->CursorOps.SetCursor = __SetCursor;
+    backend->CursorOps.MoveCursor = __MoveCursor;
     return calls;
 }
 
