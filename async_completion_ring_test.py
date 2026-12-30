@@ -49,7 +49,7 @@ def build_and_run(sources, mutation=None):
                  "-Wl,--gc-sections", "-g", "-pthread", "-I" + directory, "-fms-extensions",
                  "-fasm-blocks"]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include", "kernel/include")]
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include", "kernel/include")]
         flags += ["-isystem" + str(ROOT / "librt/libds/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         subprocess.run(flags + [str(ROOT / path) for path in sources] + ["-o", str(binary)], check=True)

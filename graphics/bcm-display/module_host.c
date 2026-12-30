@@ -7,9 +7,9 @@
 #include <assert.h>
 #include <ctt_graphics_service_client.h>
 #include <ddk/devices/clock.h>
-#include <ddk/devices/display.h>
+#include <ddk/devices/display_firmware.h>
 #include <ddk/devices/resources.h>
-#include <ddk/request-wait.h>
+#include <ddk/service/request_wait.h>
 #include <errno.h>
 #include <gracht/client.h>
 #include <gracht/link/vali.h>
@@ -17,7 +17,7 @@
 #include <internal/_utils.h>
 #include <limits.h>
 #include <pthread.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <os/convert/grants.h>
 #include <os/device.h>
 #include <os/futex.h>

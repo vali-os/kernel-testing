@@ -31,8 +31,8 @@
  *   clientreader: FAIL ...   what failed. "FAIL <n> steps" is the last line
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/services/process.h>
 #include <os/usched/job.h>
 #include <stdlib.h>

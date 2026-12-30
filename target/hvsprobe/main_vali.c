@@ -40,8 +40,8 @@
 
 #include <ctt_driver_service_server.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
-#include <ddk/video.h>
+#include <os/syslog.h>
+#include <ddk/system/video.h>
 #include <ioset.h>
 #include <os/time.h>
 #include <os/usched/job.h>

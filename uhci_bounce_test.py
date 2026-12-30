@@ -24,7 +24,7 @@ def main():
                  "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                        "librt/libddk/include", "librt/libddk/usb-hci/include", "librt/libds/include",
+                        "librt/libddk/system/include", "librt/libddk/usb-hci/include", "librt/libds/include",
                         "librt/libgracht/include", "librt/libusb/include"):
             flags += ["-I", str(ROOT / include)]
         flags += ["-I", directory]

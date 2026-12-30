@@ -80,7 +80,7 @@ def flags():
     for include in ('kernel/include', 'kernel/interrupts/resources/include', 'kernel/interrupts/controller/include',
                     'kernel/interrupts/bus_handler/include', 'kernel/interrupts/core/include',
                     'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include'):
         result += ['-I', str(ROOT / include)]
     return result

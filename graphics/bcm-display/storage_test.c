@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <os/grants.h>
 #include <os/shm.h>
 #include "device.h"

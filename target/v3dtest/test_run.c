@@ -18,7 +18,7 @@
  * release. See test_run.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/convert/grants.h>
 #include <os/handle.h>
 #include <stdarg.h>

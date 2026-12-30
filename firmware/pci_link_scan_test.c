@@ -25,7 +25,7 @@
 #include <bus/pci/function-handlers.h>
 #include <bus/pci/interrupts.h>
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>

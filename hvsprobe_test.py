@@ -180,7 +180,7 @@ def cross_compile(output):
                    check=True, capture_output=True)
     includes = ["-isystem", str(generated)]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include")]
     flags = [compiler, "--target=aarch64-uml-vali", "-march=armv8-a", "-mno-outline-atomics", "-std=gnu11",
              "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Wextra", "-Werror",

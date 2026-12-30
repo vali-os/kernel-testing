@@ -420,7 +420,7 @@ __FinishJobs(void)
 // The hub that a request names.
 static HubDevice_t*
 __HubOf(
-    _In_ usb_device_context_t* context)
+    _In_ UsbDeviceContext_t* context)
 {
     foreach(element, &g_devices) {
         HubDevice_t* hub = element->value;
@@ -436,7 +436,7 @@ __HubOf(
 // succeeded.
 static bool
 __Request(
-    _In_ usb_device_context_t* context)
+    _In_ UsbDeviceContext_t* context)
 {
     HubDevice_t* hub = __HubOf(context);
 
@@ -470,7 +470,7 @@ __TestSleep(
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
     static usb_endpoint_descriptor_t endpoint = { .Address = 0x81, .Attributes = USB_ENDPOINT_INTERRUPT };
@@ -495,7 +495,7 @@ void UsbFreeConfigDescriptor(usb_device_configuration_t* configuration) { (void)
 
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -529,7 +529,7 @@ UsbExecutePacket(
 
 enum USBTransferCode
 UsbSetFeature(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -546,7 +546,7 @@ UsbSetFeature(
 
 enum USBTransferCode
 UsbClearFeature(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -557,7 +557,7 @@ UsbClearFeature(
 
 oserr_t
 UsbEndpointReset(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               endpoint)
 {
     CHECK(endpoint == 1);
@@ -566,7 +566,7 @@ UsbEndpointReset(
 
 void
 UsbTransferInitialize(
-    USBTransfer_t* transfer, usb_device_context_t* device, usb_endpoint_descriptor_t* endpoint,
+    USBTransfer_t* transfer, UsbDeviceContext_t* device, usb_endpoint_descriptor_t* endpoint,
     enum USBTransferType type, enum USBTransferDirection direction, unsigned int flags,
     uuid_t dataBufferHandle, size_t dataBufferOffset, size_t dataLength)
 {
@@ -575,7 +575,7 @@ UsbTransferInitialize(
 
 oserr_t
 UsbTransferQueuePeriodic(
-    _In_  usb_device_context_t* context,
+    _In_  UsbDeviceContext_t* context,
     _In_  USBTransfer_t*        transfer,
     _Out_ uuid_t*               transferId)
 {
@@ -595,7 +595,7 @@ UsbTransferQueuePeriodic(
 
 oserr_t
 UsbTransferResetPeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     (void)transferId;
@@ -605,7 +605,7 @@ UsbTransferResetPeriodic(
 // The only request that a hub that leaves gets, and only when it is still there.
 oserr_t
 UsbTransferDequeuePeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     HubDevice_t* hub = __HubOf(context);

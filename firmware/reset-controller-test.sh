@@ -161,7 +161,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -D__time64_t=int64_t -DNDEBUG -DVALI -Wno-macro-redefined
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 for include in kernel/include boot/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
+               librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
     flags+=(-I "$root/$include")
 done
 flags+=(-idirafter "$root/librt/libc/include")

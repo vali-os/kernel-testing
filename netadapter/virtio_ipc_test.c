@@ -3,7 +3,7 @@
  * The stack worker makes the registry calls (registry_worker.h).
  */
 #include "registry_send.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <threads.h>

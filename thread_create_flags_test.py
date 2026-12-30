@@ -121,7 +121,7 @@ def run_build(directory, sources, expected):
     # A header of the directory comes before the one in the tree.
     command += ['-I', str(directory)]
     for include in ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-                    'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+                    'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include'):
         command += ['-I', str(ROOT / include)]
     subprocess.run(command + [str(ROOT / 'testing/thread_create_flags_test.c'), '-o', str(binary)],

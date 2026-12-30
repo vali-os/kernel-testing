@@ -65,7 +65,7 @@ def compile_command(directory, binary):
                '-Wno-unknown-warning-option', '-g', '-fsanitize=address,undefined',
                '-fno-sanitize-recover=all', '-I' + directory]
     command += ['-I' + str(ROOT / path) for path in
-                ('testing/include', 'librt/libos/include', 'librt/libddk/include')]
+                ('testing/include', 'librt/libos/include', 'librt/libddk/system/include')]
     command += ['-idirafter', str(ROOT / 'librt/libc/include')]
     command += [str(ROOT / 'testing/ddk_time_test.c'), '-Wl,--wrap=timespec_get', '-o', binary]
     return command

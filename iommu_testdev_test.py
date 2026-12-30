@@ -138,7 +138,7 @@ def host_flags():
              '-Wall', '-Wextra', '-Werror',
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
-              ('librt/libos/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+              ('librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include')]
     return flags + ['-idirafter', str(ROOT / 'librt/libc/include')]
 
 
@@ -175,7 +175,7 @@ def cross_compile(output):
         print('Vali compiler not found, target compilation skipped:', compiler, flush=True)
         return
     includes = ['-I' + str(ROOT / path) for path in (
-        'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+        'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
         'librt/libds/include', 'librt/libgracht/include')]
     for arch in ('i386', 'amd64', 'aarch64'):
         flags = [compiler, '--target=' + arch + '-uml-vali', '-std=gnu11', '-fms-extensions', '-ffreestanding',

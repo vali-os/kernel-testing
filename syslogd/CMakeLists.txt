@@ -50,7 +50,7 @@ add_executable(syslogd-display-test display_test.c machine.c caller.c jobs.c
 target_include_directories(syslogd-display-test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR} ${DISPLAY_HARNESS} ${SYSLOGD_DIR}
     ${VALI_ROOT}/testing/include ${VALI_ROOT}/librt/libos/include
-    ${VALI_ROOT}/librt/libddk/include ${VALI_ROOT}/librt/libds/include)
+    ${VALI_ROOT}/librt/libddk/system/include ${VALI_ROOT}/librt/libds/include)
 target_include_directories(syslogd-display-test SYSTEM PRIVATE ${CONTRACT_HEADERS})
 target_compile_definitions(syslogd-display-test PRIVATE VALI TESTING)
 target_compile_options(syslogd-display-test PRIVATE "-DSERVICEAPI=static inline" "-DSERVICEABI="

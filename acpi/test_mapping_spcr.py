@@ -52,7 +52,7 @@ for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'librt/libacpi/source/include', 'librt/libfdt/include']:
     flags += ['-I' + str(ROOT / directory)]
 flags += arm64_modules.include_flags() + x86_modules.include_flags('console')
-for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 arm = ['-DTEST_ARM64', '-U__amd64__', '-D__aarch64__']
 cases = [
@@ -85,7 +85,7 @@ qemu_flags = [os.environ.get('VALI_CLANG', '/usr/local/valicc/bin/clang'), '--ta
               '-DMOLLENOS', '-D_INTEGRAL_MAX_BITS=64', '-DLIBC_KERNEL', '-D__LIBDS_KERNEL__',
               '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter']
 for directory in ['librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-                  'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                  'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                   'librt/libacpi/source/include']:
     qemu_flags += ['-I' + str(ROOT / directory)]
 qemu_flags += arm64_modules.include_flags()

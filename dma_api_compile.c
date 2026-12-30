@@ -1,5 +1,5 @@
 /** Public DMA signatures must compile without internal syscall declarations. */
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <os/shm.h>
 
 #ifdef __TYPES_SYSCALL_H__

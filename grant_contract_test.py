@@ -34,7 +34,7 @@ service grant_test : message {{
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include",
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include",
                    "librt/libgracht/include")]
         sources = [str(ROOT / "testing/grant_contract_test.c"),
                    str(output / "sys_grant_test_service_client.c"),

@@ -19,8 +19,7 @@
 #include <ctt_driver_service_server.h>
 #include <ctt_usbhost_service_client.h>
 #include <ddk/bufferpool.h>
-#include <ddk/convert.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/mstring.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
@@ -586,7 +585,7 @@ struct HostPipe {
     uint32_t                    Round;
     uint32_t                    SlotLimit;
     UsbPipeDescription_t        Description;
-    usb_device_context_t        Context;
+    UsbDeviceContext_t        Context;
     // Slots with the controller, oldest first, and the request of each.
     bool                        Queued[TEST_RX_SLOTS];
     struct ctt_usb_pipe_request Requests[TEST_RX_SLOTS];
@@ -750,7 +749,7 @@ size_t BufferPoolOffset(_In_ BufferPool_t* pool, _In_ void* address) { (void)poo
 
 oserr_t
 __wrap_UsbTransferQueuePeriodic(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
     _Out_ uuid_t*               transferIdOut)
 {
@@ -782,7 +781,7 @@ __wrap_UsbTransferQueuePeriodic(
 
 oserr_t
 __wrap_UsbTransferResetPeriodic(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uuid_t                transferId)
 {
     (void)deviceContext;
@@ -795,7 +794,7 @@ __wrap_UsbTransferResetPeriodic(
 
 oserr_t
 __wrap_UsbTransferDequeuePeriodic(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uuid_t                transferId)
 {
     (void)deviceContext;
@@ -820,7 +819,7 @@ __HostPipe(
 
 oserr_t
 __wrap_UsbPipeOpen(
-    _In_  usb_device_context_t*       deviceContext,
+    _In_  UsbDeviceContext_t*       deviceContext,
     _In_  const UsbPipeDescription_t* description,
     _Out_ UsbPipe_t*                  pipeOut)
 {
@@ -845,8 +844,8 @@ __wrap_UsbPipeOpen(
     pipe->FifoCount = 0;
     memset(pipe->Queued, 0, sizeof(pipe->Queued));
     *pipeOut = (UsbPipe_t) {
-        .ControllerDriverId = deviceContext->controller_driver_id,
-        .ControllerDeviceId = deviceContext->controller_device_id,
+        .ControllerDriverId = deviceContext->ControllerDriverId,
+        .ControllerDeviceId = deviceContext->ControllerDeviceId,
         .ID = pipe->Id,
         .SlotLimit = pipe->SlotLimit
     };
@@ -956,7 +955,7 @@ __wrap_UsbPipeClose(
 
 oserr_t
 __wrap_UsbEndpointReset(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               endpointAddress)
 {
     (void)deviceContext;
@@ -981,7 +980,7 @@ __TakeCode(
 
 enum USBTransferCode
 __wrap_UsbExecutePacket(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -1003,7 +1002,7 @@ __wrap_UsbExecutePacket(
 
 enum USBTransferCode
 __wrap_UsbGetConfigDescriptorBytes(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  uint8_t               configurationIndex,
     _Out_ uint8_t**             bytesOut,
     _Out_ uint16_t*             lengthOut)
@@ -1031,7 +1030,7 @@ __wrap_UsbGetConfigDescriptorBytes(
 
 enum USBTransferCode
 __wrap_UsbSetInterface(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               interfaceNumber,
     _In_ uint8_t               alternateSetting)
 {
@@ -1047,7 +1046,7 @@ __wrap_UsbSetInterface(
 // it into UTF-8 and frees it.
 enum USBTransferCode
 __wrap_UsbGetStringDescriptor(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  size_t                languageId,
     _In_  size_t                stringIndex,
     _Out_ mstring_t**           stringOut)
@@ -1075,7 +1074,7 @@ void  mstr_delete(mstring_t* string) { free(string); }
 
 enum USBTransferCode
 __wrap_UsbClearFeature(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               Target,
     _In_ uint16_t              Index,
     _In_ uint16_t              Feature)

@@ -45,7 +45,7 @@ static struct gracht_client* g_client;
 static stdio_handle_t       g_file = { .Signature = FILE_SIGNATURE, .OSHandle = { .ID = 300 } };
 static struct { int Domain; int Type; } g_socketState = { AF_INET, SOCK_STREAM };
 static OSHandle_t           g_socket = { .ID = 400, .Type = OSHANDLE_SOCKET, .Payload = &g_socketState };
-static usb_device_context_t g_device = { .controller_device_id = 5, .controller_driver_id = 6 };
+static UsbDeviceContext_t g_device = { .ControllerDeviceId = 5, .ControllerDriverId = 6 };
 static _Alignas(16) uint8_t g_output[1024];
 
 #define EXPECT(name, step, x) do { if (!(x)) { g_failures++;                              \

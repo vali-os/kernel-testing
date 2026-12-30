@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='vali-ps2-mouse-') as directory:
              '-fno-sanitize-recover=all', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include',
+               'librt/libddk/system/include', 'librt/libgracht/include',
                'modules/input/ps2/devices')]
     binary = str(Path(directory) / 'test')
     command = flags + [str(ROOT / 'testing/ps2_mouse_test.c'), '-o', binary]

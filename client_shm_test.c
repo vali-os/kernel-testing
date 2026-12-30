@@ -6,7 +6,7 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/bytepool.h>
+#include "../librt/libddk/system/third_party/bget/bytepool.h"
 
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); abort(); } } while (0)
 

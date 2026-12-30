@@ -281,7 +281,7 @@ def build(output, replacement=None):
              "-DLIBC_KERNEL", "-D__LIBDS_KERNEL__", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     for directory in ("testing/include", "kernel/include", "librt/libos/include", "librt/libfdt/include",
-                      "librt/libddk/include", "librt/libds/include", "boot/include"):
+                      "librt/libddk/system/include", "librt/libds/include", "boot/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
     sources = [str(replacement[1]) if replacement and source == replacement[0] else str(ROOT / source)

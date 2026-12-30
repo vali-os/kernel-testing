@@ -5,7 +5,7 @@ $output = Join-Path $root 'build/interrupt-tests/dma-api-compile'
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $includes = @()
 foreach ($include in @('modules/storage/sata', 'librt/libddk/virtio/include', 'librt/libddk/eth/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'librt/libusb/include', 'services/deviced', 'services/deviced/include', 'build/windows/protocols')) {
     $includes += @('-I', (Join-Path $root $include))

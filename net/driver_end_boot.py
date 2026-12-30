@@ -339,7 +339,7 @@ def build_driver(build, work, nic, keep_driver, log):
     compiler, target = sdtransfer_image.service_flags(build)
     flags = [compiler] + target + ['-fms-extensions', '-ffreestanding', '-nostdlib', '-nostdlibinc', '-O2', '-Wall',
                                    '-Werror', '-Wno-address-of-packed-member', '-Wno-unused-function']
-    flags += ['-I' + str(ROOT / path) for path in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+    flags += ['-I' + str(ROOT / path) for path in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
                                                    'librt/libds/include', 'librt/libgracht/include')]
     flags += ['-I' + str(build / 'protocols')] + ([KEEP_DEFINE] if keep_driver else [])
     objects = []

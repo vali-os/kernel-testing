@@ -240,7 +240,7 @@ def host_run(output, mutation=None):
     for directory in ("testing/include", "kernel/include", "librt/libos/include", "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = list((output / BACKEND).glob("*.c")) + list((output / TESTS).glob("*.c"))
     sources += [output / IOMMU_BACKEND / name for name in ("memory.c", "deadline.c", "mapping.c",
@@ -274,7 +274,7 @@ def compile_target(output):
              "-nostdlibinc", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
              "-march=armv8-a", "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include", "librt/libfdt/include"):
+                      "librt/libddk/system/include", "librt/libds/include", "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
     for source in list((ROOT / BACKEND).glob("*.c")):

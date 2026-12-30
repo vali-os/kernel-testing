@@ -43,7 +43,7 @@
 #include <os/usched/job.h>
 
 #ifndef SYSLOGD_TEST_READER
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <os/types/capabilities.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>

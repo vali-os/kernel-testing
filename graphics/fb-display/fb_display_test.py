@@ -611,7 +611,7 @@ def host_flags(module, generated):
     # testing/graphics comes last, as its directory display would hide display/backend.h.
     for include in (HERE, JOBS, ROOT / 'testing/include', module,
                     ROOT / 'librt/libddk/display/include', ROOT / 'librt/libddk/session-handle/include',
-                    ROOT / 'librt/libddk/graphics/include', ROOT / 'librt/libos/include', ROOT / 'librt/libddk/include',
+                    ROOT / 'librt/libddk/graphics/include', ROOT / 'librt/libos/include', ROOT / 'librt/libddk/system/include',
                     ROOT / 'librt/libgracht/include', HERE.parent):
         flags += ['-I', str(include)]
     return flags + ['-isystem', str(generated), '-idirafter', str(ROOT / 'librt/libc/include')]
@@ -626,7 +626,7 @@ def sources_of(test, module):
                       ROOT / 'librt/libddk/session-handle/service.c'] +
             [module / name for name in MODULE_SOURCES] +
             [ROOT / 'librt/libddk/display' / name for name in DISPLAY_SOURCES],
-            # ddk/convert.h, which main.c includes, needs libusb and libds, compares an
+            # ddk/convert/device.h, which main.c includes, needs libusb and libds, compares an
             # int with a count and has functions that main.c does not use.
             ['-pthread', '-Wno-sign-compare', '-Wno-unused-function',
              '-I', str(ROOT / 'librt/libusb/include'), '-I', str(ROOT / 'librt/libds/include')] +
@@ -691,7 +691,7 @@ def cross_compile(generated, output):
         print('Vali compiler not found, cross-compilation skipped:', compiler, flush=True)
         return
     includes = ['-isystem', str(generated)]
-    for include in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+    for include in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                     'librt/libusb/include', 'librt/libgracht/include', 'librt/libddk/display/include',
                     'librt/libddk/session-handle/include', 'modules/graphics/fb-display'):
         includes += ['-I', str(ROOT / include)]
@@ -701,7 +701,7 @@ def cross_compile(generated, output):
         if arch == 'aarch64':
             flags += ['-march=armv8-a', '-mno-outline-atomics']
         for source in MODULE_SOURCES + ('main.c',):
-            # ddk/convert.h is not held to the warnings of the module.
+            # ddk/convert/device.h is not held to the warnings of the module.
             extra = []
             if source == 'main.c':
                 extra = ['-Wno-sign-compare', '-Wno-unused-function', '-Wno-unused-parameter']

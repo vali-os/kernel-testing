@@ -2,10 +2,10 @@
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
 #include <os/types/interrupt.h>
-#include <ddk/types/interrupt-pci.h>
+#include <ddk/types/interrupt_pci.h>
 #include <ddk/interrupts/bus.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <stddef.h>
 
 _Static_assert(sizeof(InterruptMessageControllerIdentity_t) == 16, "domain query wire size");

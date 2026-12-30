@@ -1,5 +1,5 @@
 #include <firmware/tree/tree.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

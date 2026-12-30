@@ -42,7 +42,7 @@ qemu_flags = [os.environ.get('VALI_CLANG', '/usr/local/valicc/bin/clang'), '--ta
               '-U__amd64__', '-D__aarch64__',
               '-Wall', '-Wextra', '-Werror', '-Wno-unused-function', '-Wno-unused-parameter']
 for include in ['librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-                'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                 'librt/libacpi/source/include']:
     qemu_flags += ['-I' + str(root / include)]
 qemu_flags += arm64_modules.include_flags(private=('memory',))

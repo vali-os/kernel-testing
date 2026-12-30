@@ -87,7 +87,7 @@ def check_32bit_default():
             "-ffreestanding", "-nostdinc", "-std=gnu11", "-fms-extensions",
             "-fsyntax-only",
             "-I" + resource_dir + "/include",
-            *includes("-I", "librt/libos/include", "librt/libc/include", "librt/libddk/include", "librt/libds/include"),
+            *includes("-I", "librt/libos/include", "librt/libc/include", "librt/libddk/system/include", "librt/libds/include"),
             str(source),
         ]
         subprocess.run(cmd, check=True)
@@ -100,7 +100,7 @@ def run_once(mutation=None, mutant_path=None):
         flags = [
             *COMMON_FLAGS,
             *includes("-I", "testing/include", "librt/libos/include", "librt/libos/uthreads"),
-            *includes("-isystem", "librt/libds/include", "librt/libddk/include"),
+            *includes("-isystem", "librt/libds/include", "librt/libddk/system/include"),
             "-idirafter", str(ROOT / "librt/libc/include"),
             "-Derrno_t=int",
             "-include", "time.h",

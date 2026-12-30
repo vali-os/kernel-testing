@@ -105,7 +105,7 @@ OSSysLogWrite(
 
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -245,7 +245,7 @@ ctt_usbhost_unsubscribe(
 // driver uses without selecting it.
 enum USBTransferCode
 UsbSetInterface(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               interfaceNumber,
     _In_ uint8_t               alternateSetting)
 {
@@ -258,7 +258,7 @@ UsbSetInterface(
 // bytes in g_device, with its interrupt endpoint.
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       context,
+    _In_ UsbDeviceContext_t*       context,
     _In_ usb_device_configuration_t* configuration)
 {
     const uint8_t* bytes = g_device.Configuration;
@@ -288,7 +288,7 @@ UsbFreeConfigDescriptor(
 
 oserr_t
 UsbEndpointReset(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               endpointAddress)
 {
     (void)context;
@@ -300,7 +300,7 @@ UsbEndpointReset(
 
 enum USBTransferCode
 UsbClearFeature(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -365,7 +365,7 @@ BufferPoolOffset(
 void
 UsbTransferInitialize(
     _In_ USBTransfer_t*             transfer,
-    _In_ usb_device_context_t*      device,
+    _In_ UsbDeviceContext_t*      device,
     _In_ usb_endpoint_descriptor_t* endpoint,
     _In_ enum USBTransferType       type,
     _In_ enum USBTransferDirection  direction,
@@ -384,7 +384,7 @@ UsbTransferInitialize(
 
 oserr_t
 UsbTransferQueuePeriodic(
-    _In_  usb_device_context_t* context,
+    _In_  UsbDeviceContext_t* context,
     _In_  USBTransfer_t*        transfer,
     _Out_ uuid_t*               transferIdOut)
 {
@@ -401,7 +401,7 @@ UsbTransferQueuePeriodic(
 
 oserr_t
 UsbTransferDequeuePeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     (void)context;
@@ -413,7 +413,7 @@ UsbTransferDequeuePeriodic(
 
 oserr_t
 UsbTransferResetPeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     (void)context;
@@ -473,7 +473,7 @@ static void
 __TestSetupAndKeyboardReports(void)
 {
     UsbDevice_t base = { .Base.Id = 91,
-        .DeviceContext.configuration_length = sizeof(g_configuration) };
+        .DeviceContext.ConfigurationLength = sizeof(g_configuration) };
     HIDDevice_t device = { .Base = &base, .InterfaceId = 2, .InterfaceSetting = 1,
         .CurrentProtocol = HID_DEVICE_PROTOCOL_REPORT, .RunState = HID_DEVICE_READY };
     uintptr_t   storage[3] = { 0 };
@@ -573,7 +573,7 @@ __StartDevice(
     HIDDevice_t* device;
 
     CHECK(description != NULL);
-    base->DeviceContext.configuration_length = sizeof(g_builtConfiguration);
+    base->DeviceContext.ConfigurationLength = sizeof(g_builtConfiguration);
     g_eventDevice = base->Base.Id;
     *description = *base;
     description->Base.Identification.Product = strdup("test device");

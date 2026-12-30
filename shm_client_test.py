@@ -36,7 +36,7 @@ def main():
                  "-Wl,--gc-sections", "-fsanitize=address,undefined", "-g", "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
                   ("librt/libc/include", "librt/libos/include", "librt/libds/include",
-                   "librt/libddk/include", "librt/libgracht/include")]
+                   "librt/libddk/system/include", "librt/libgracht/include")]
         cases = {
             "shm_release_test": ["librt/libos/syscalls.c"],
             "mmap_shm_test": ["librt/libds/list.c"],

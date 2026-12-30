@@ -661,7 +661,7 @@ def host_flags():
                '-DSERVICEAPI=static inline', '-DSERVICEABI=',
                '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
                '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
-    for include in ('testing/include', 'librt/libos/include', 'librt/libddk/include',
+    for include in ('testing/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include'):
         command += ['-I', str(ROOT / include)]
     command += ['-idirafter', str(ROOT / 'librt/libc/include')]
@@ -743,7 +743,7 @@ def cross_compile(output, generated):
         print('Vali compiler not found, cross-compilation skipped:', compiler, flush=True)
         return
     includes = ['-isystem', str(generated)]
-    for include in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+    for include in ('librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include', 'librt/libgracht/include', 'services/syslogd',
                     'services/syslogd/console'):
         includes += ['-I', str(ROOT / include)]

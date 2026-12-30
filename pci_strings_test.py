@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='vali-pci-strings-') as directory:
                '-Wall', '-Wextra', '-Werror', '-Wno-macro-redefined', '-Wno-unused-parameter', '-O2', '-g',
                '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     command += ['-I' + str(ROOT / path) for path in
-                ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'services/deviced',
+                ('librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include', 'services/deviced',
                  'services/deviced/include')]
     command += [str(ROOT / 'testing/pci_strings_test.c'), '-o', binary]
     subprocess.run(command, check=True)

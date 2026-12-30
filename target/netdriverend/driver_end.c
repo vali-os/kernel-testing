@@ -37,7 +37,7 @@
  *   netdriverend: FAIL driver <reason>
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/job.h>
 #include <stdlib.h>
 

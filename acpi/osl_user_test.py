@@ -35,7 +35,7 @@ TEST = 'testing/acpi/osl_user_test.c'
 SCENARIOS = ['osl', 'tables', 'no-acpi', 'refused']
 
 INCLUDES = ['testing/include', 'librt/libacpi/source/include', 'librt/libacpi/source/include/platform',
-            'librt/libos/include', 'librt/libddk/include', 'services/deviced', 'services/deviced/include']
+            'librt/libos/include', 'librt/libddk/system/include', 'services/deviced', 'services/deviced/include']
 COMMON = [os.environ.get('CC', 'clang'), '-std=gnu11', '-D_GNU_SOURCE', '-g', '-DACPI_USE_LOCAL_CACHE', '-DACPI_LARGE_NAMESPACE_NODE',
           '-fms-extensions', '-Wno-microsoft-anon-tag', '-DSERVICEAPI=static inline', '-DSERVICEABI=']
 COMMON += ['-I' + str(ROOT / directory) for directory in INCLUDES]

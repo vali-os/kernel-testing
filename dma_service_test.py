@@ -87,8 +87,8 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         shims["internal/_tls.h"] = "#pragma once\n#include <os/types/async.h>\nstruct ServiceTestTls { OSAsyncContext_t* async_context; };\nstatic struct ServiceTestTls g_serviceTls;\nstatic inline struct ServiceTestTls* __tls_current(void) { return &g_serviceTls; }\n"
         shims["internal/_syscalls.h"] = "#pragma once\n#include <os/osdefs.h>\noserr_t Syscall_HandleDestroy(uuid_t);\n"
         # Non-DMA registration codecs are outside this combined service/kernel fixture.
-        shims["ddk/convert.h"] = "#pragma once\n#include <ddk/devices/device.h>\nstruct sys_device;\nDevice_t* from_sys_device(const struct sys_device*);\n"
-        shims["ddk/utils.h"] = "#pragma once\n#include <debug.h>\n"
+        shims["ddk/convert/device.h"] = "#pragma once\n#include <ddk/devices/device.h>\nstruct sys_device;\nDevice_t* from_sys_device(const struct sys_device*);\n"
+        shims["os/syslog.h"] = "#pragma once\n#include <debug.h>\n"
         for name, source in shims.items():
             path = output / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +104,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in (
             "testing/include", "kernel", "kernel/include", "librt/libos/include",
-            "librt/libds/include", "librt/libddk/include", "services/deviced", "services/deviced/include", "librt/libgracht/include",
+            "librt/libds/include", "librt/libddk/system/include", "services/deviced", "services/deviced/include", "librt/libgracht/include",
             "librt/libfdt/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         # The kernel manager, binding and recovery code reach the address-space,

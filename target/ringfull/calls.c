@@ -17,7 +17,7 @@
  * Calls that the client programs of the ring full test share. See calls.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <internal/_syscalls.h>
 #include <internal/_utils.h>

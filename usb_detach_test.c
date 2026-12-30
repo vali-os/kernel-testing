@@ -147,14 +147,14 @@ ctt_usbhost_device_detach_result(
 int
 main(void)
 {
-    usb_device_context_t device = { 0 };
+    UsbDeviceContext_t device = { 0 };
     USBPortDescriptor_t port;
     int stage;
 
-    device.controller_device_id = 10;
-    device.controller_driver_id = 73;
-    device.hub_address = 2;
-    device.port_address = 3;
+    device.ControllerDeviceId = 10;
+    device.ControllerDriverId = 73;
+    device.HubAddress = 2;
+    device.PortAddress = 3;
 
     // A device that never got an address is detached too, so an xHCI
     // controller frees the slot it set up for the first request.
@@ -162,7 +162,7 @@ main(void)
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);
 
     g_calls = g_waits = g_results = 0;
-    device.device_address = 7;
+    device.DeviceAddress = 7;
     g_detachAddress = 7;
     CHECK(UsbDetachDevice(10, &device) == OS_EOK);
     CHECK(g_calls == 1 && g_waits == 1 && g_results == 1);

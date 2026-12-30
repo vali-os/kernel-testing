@@ -92,13 +92,13 @@ add_library(graphics-host-sync STATIC
     ${VALI_ROOT}/librt/libos/fence_pool.c
     ${VALI_ROOT}/librt/libos/buffer_access.c
     ${VALI_ROOT}/librt/libos/fence_storage.c sync_host.c ../fence_test_logging.c)
-target_include_directories(graphics-host-sync PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(graphics-host-sync PRIVATE ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_options(graphics-host-sync PRIVATE
     -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_compile_definitions(graphics-host-sync PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_link_libraries(ddk-graphics-core PUBLIC graphics-host-sync)
-# The layout of the progress record is a DDK header (ddk/graphics/progress-record.h).
-target_include_directories(ddk-graphics-core PUBLIC ${VALI_ROOT}/librt/libddk/include)
+# The layout of the progress record is in ddk-graphics-core's include directory
+# (ddk/graphics/progress_record_layout.h).
 # The kernel's handle service for the session handles. A core without a
 # module gets the calls of GraphicsHandleHostOps.
 add_library(graphics-host-handles STATIC handle_host.c)
@@ -218,7 +218,7 @@ target_compile_options(ddk-graphics-shm PRIVATE -Wall -Wextra -Werror)
 # the same host settings as the libos sources above. Its DMACreateStorage
 # comes from the host DMA model (dma_host.c) in the programs that create
 # device storage.
-target_include_directories(ddk-graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(ddk-graphics-shm PRIVATE ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(ddk-graphics-shm PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(ddk-graphics-shm PRIVATE -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_link_libraries(graphics-host-shm PUBLIC graphics-host-sync graphics-host-handles)
@@ -400,7 +400,7 @@ endforeach()
 set(V3D_HARDWARE_DIR ${VALI_ROOT}/modules/graphics/v3d/hardware CACHE PATH "Sources of the V3D hardware library")
 add_subdirectory(${V3D_HARDWARE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/v3d-hardware)
 # The DDK headers need the same host settings as the libos sources above.
-target_include_directories(graphics-v3d-hardware PUBLIC ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(graphics-v3d-hardware PUBLIC ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(graphics-v3d-hardware PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-v3d-hardware PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_compile_options(graphics-v3d-hardware PRIVATE -Wall -Wextra -Werror)
@@ -436,7 +436,7 @@ set(V3D_MODULE_DIR ${VALI_ROOT}/modules/graphics/v3d/module CACHE PATH "Sources 
 # copy of its sources.
 set(SESSION_HANDLE_DIR ${VALI_ROOT}/librt/libddk/session-handle CACHE PATH "Sources of the session handle service")
 add_subdirectory(${SESSION_HANDLE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/session-handle)
-target_include_directories(ddk-session-handle PRIVATE ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(ddk-session-handle PRIVATE ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(ddk-session-handle PRIVATE TESTING "SERVICEAPI=static inline" SERVICEABI=)
 # internal/_tls.h needs struct tm, and the queue wait needs the event flags of
 # the Vali ioset.h. testing/include holds a stand-in with the same include
@@ -610,7 +610,7 @@ add_library(graphics-v3d-test-run STATIC
     ${V3D_TEST_DIR}/test_calls.c
     ${V3D_TEST_DIR}/test_views.c)
 add_dependencies(graphics-v3d-test-run contract_servers)
-target_include_directories(graphics-v3d-test-run PUBLIC ${V3D_TEST_DIR} ${VALI_ROOT}/librt/libddk/include)
+target_include_directories(graphics-v3d-test-run PUBLIC ${V3D_TEST_DIR} ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(graphics-v3d-test-run PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-v3d-test-run PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include -Derrno_t=int)
 target_compile_options(graphics-v3d-test-run PRIVATE -Wall -Wextra -Werror)
@@ -767,7 +767,7 @@ set_tests_properties(graphics-displaytest-gpu PROPERTIES TIMEOUT 120)
 # display module. The test supplies the log.
 add_library(graphics-displaytest-session-end STATIC ${DISPLAY_TEST_DIR}/session_end.c)
 target_include_directories(graphics-displaytest-session-end PUBLIC ${DISPLAY_TEST_DIR}
-    ${VALI_ROOT}/librt/libddk/include)
+    ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(graphics-displaytest-session-end PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-displaytest-session-end PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
 target_compile_options(graphics-displaytest-session-end PRIVATE -Wall -Wextra -Werror)
@@ -782,7 +782,7 @@ set_tests_properties(graphics-displaytest-session-end PROPERTIES TIMEOUT 20)
 # built unchanged against a model of the display module. The test supplies the log.
 add_library(graphics-displaytest-apply STATIC ${DISPLAY_TEST_DIR}/apply.c)
 target_include_directories(graphics-displaytest-apply PUBLIC ${DISPLAY_TEST_DIR}
-    ${VALI_ROOT}/librt/libddk/include)
+    ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(graphics-displaytest-apply PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-displaytest-apply PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
 target_compile_options(graphics-displaytest-apply PRIVATE -Wall -Wextra -Werror)
@@ -798,7 +798,7 @@ set_tests_properties(graphics-displaytest-apply PROPERTIES TIMEOUT 20)
 # display module. The test supplies the log.
 add_library(graphics-displaytest-modes STATIC ${DISPLAY_TEST_DIR}/modes.c)
 target_include_directories(graphics-displaytest-modes PUBLIC ${DISPLAY_TEST_DIR}
-    ${VALI_ROOT}/librt/libddk/include)
+    ${VALI_ROOT}/librt/libddk/system/include)
 target_compile_definitions(graphics-displaytest-modes PUBLIC TESTING "SERVICEAPI=static inline" SERVICEABI=)
 target_compile_options(graphics-displaytest-modes PUBLIC -idirafter ${VALI_ROOT}/librt/libc/include)
 target_compile_options(graphics-displaytest-modes PRIVATE -Wall -Wextra -Werror)

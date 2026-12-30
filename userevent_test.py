@@ -86,7 +86,7 @@ def main():
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
                   ("testing/include", "kernel", "kernel/include", "librt/libos/include", "librt/libds/include",
-                   "librt/libddk/include")]
+                   "librt/libddk/system/include")]
         flags += ["-iquote", str(ROOT / "kernel/handles")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         binary = str(output / "userevent-test")

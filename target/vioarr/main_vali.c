@@ -26,7 +26,7 @@
  * picture from them. It stops when a definition has another form.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 #include <os/convert/grants.h>
 #include <os/grants.h>

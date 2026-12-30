@@ -61,8 +61,8 @@
  * the find-device step.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/services/lookup.h>

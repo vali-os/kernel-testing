@@ -18,7 +18,7 @@ real display-common, goes from one mode to another, and lets a monitor come and 
 console_test.c runs the same with a console client next to the control client.
 Their client headers (syslog,
 deviced, the graphics and the I2C contract, the process service that
-os/convert/grants.h needs and the services that ddk/convert.h needs) and the
+os/convert/grants.h needs and the services that ddk/convert/device.h needs) and the
 server headers of main.c are made by the local gracht generator. Also checks AArch64 cross-compilation of the
 hardware sources and of those module files when VALICC is available, and with llvm-objdump that the fast
 handlers of interrupt.c reach nothing outside their page.
@@ -4282,7 +4282,7 @@ def include_flags(bcm_dir: Path, handle_dir: Path) -> list[str]:
     return [
         f'-I{ROOT}/testing/include',
         f'-I{ROOT}/librt/libos/include',
-        f'-I{ROOT}/librt/libddk/include',
+        f'-I{ROOT}/librt/libddk/system/include',
         f'-I{ROOT}/librt/libddk/display/include',
         f'-I{EDID_DIR}/include',
         f'-I{handle_dir}/include',
@@ -4312,7 +4312,7 @@ def module_flags(gen_dir: Path) -> list[str]:
 
 
 def start_flags() -> list[str]:
-    """Extra flags of start_test.c, which includes main.c. ddk/convert.h needs
+    """Extra flags of start_test.c, which includes main.c. ddk/convert/device.h needs
     the headers of libusb and libds, compares an int with a count, and holds
     static functions that main.c does not use. The host's own event.h belongs to
     another library, so that of Vali comes first."""
@@ -4431,7 +4431,7 @@ def vali_include_flags(bcm_dir: Path, gen_dir: Path) -> list[str]:
     return [
         f'-I{ROOT}/librt/libc/include',
         f'-I{ROOT}/librt/libos/include',
-        f'-I{ROOT}/librt/libddk/include',
+        f'-I{ROOT}/librt/libddk/system/include',
         f'-I{ROOT}/librt/libddk/display/include',
         f'-I{EDID_DIR}/include',
         f'-I{HANDLE_DIR}/include',

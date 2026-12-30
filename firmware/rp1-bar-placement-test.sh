@@ -13,7 +13,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 includes=()
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
+               librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
     includes+=(-I "$root/$include")
 done
 trees=("$root/boot/rpi/firmware/bcm2712-rpi-5-b.dtb" "$root/boot/rpi/firmware/bcm2712-rpi-cm5-cm5io.dtb")

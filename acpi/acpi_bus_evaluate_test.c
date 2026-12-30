@@ -12,7 +12,7 @@
 // p[<element>,...], none) on success, and "unchanged" when a failed request
 // left the caller's request as it was sent.
 #include <bus/acpi/device.h>
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/connections.h>
 #include <firmware/acpi/evaluate.h>
 #include <os/device.h>

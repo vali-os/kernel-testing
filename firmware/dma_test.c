@@ -1,6 +1,6 @@
 #include <firmware/bindings/dma.h>
 #include <firmware/tree/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

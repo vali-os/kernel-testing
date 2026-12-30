@@ -451,7 +451,7 @@ __NativeUnsupportedInterrupts(
     CHECK(l2Device->Firmware.Interrupts[0].Controller == 103);
     CHECK(l2Device->Firmware.Interrupts[0].Number == 5);
     CHECK(l2Device->Firmware.Interrupts[0].Type == 4);
-    CHECK(l2Device->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+    CHECK(l2Device->Firmware.Pending == (PLATFORM_DEVICE_PENDING_PREPARE |
         PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
 
     CHECK(DmHandleIoctl(1, l2Device->DeviceId, OSIOCTLREQUEST_DEVICE_SET_STAGE,
@@ -490,7 +490,7 @@ __NativeUnsupportedInterrupts(
     CHECK(mixedDevice->Firmware.Interrupts[1].Controller == 1);
     CHECK(mixedDevice->Firmware.Interrupts[1].Number == 72);
     CHECK(mixedDevice->Firmware.Interrupts[1].Type == 4);
-    CHECK(mixedDevice->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+    CHECK(mixedDevice->Firmware.Pending == (PLATFORM_DEVICE_PENDING_PREPARE |
         PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
 
     stage = DevicePrepare;

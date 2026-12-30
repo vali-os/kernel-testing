@@ -104,7 +104,7 @@ def build(directory, name, sanitizer, extra=()):
              '-I' + str(directory)] + SANITIZERS[sanitizer]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include', 'librt/libc/stdio/core')]
+               'librt/libddk/system/include', 'librt/libgracht/include', 'librt/libc/stdio/core')]
     subprocess.run(flags + list(extra) +
                    [str(ROOT / 'testing/libc_descriptor_table_test.c'),
                     str(ROOT / 'librt/libds/hashtable.c'), '-o', binary], check=True)

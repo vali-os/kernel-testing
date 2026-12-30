@@ -77,7 +77,7 @@ def main():
                  "-Wl,--gc-sections", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-g", "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in (
-            "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+            "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
             "librt/libds/include", "librt/libgracht/include", "services/powerd")]
         source = str(ROOT / "testing/powerd_shutdown_test.c")
         environment = dict(os.environ)

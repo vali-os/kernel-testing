@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
              '-fno-sanitize-recover=all', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libddk/hid/include', 'librt/libgracht/include', 'librt/libusb/include')]
+               'librt/libddk/system/include', 'librt/libddk/hid/include', 'librt/libgracht/include', 'librt/libusb/include')]
     binary = str(Path(directory) / 'hid_setup_test')
 
     def build_and_run(sources, test):
@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-') as directory:
             'subscription dropped that was never made': change(
                 'hid-usb/hid.c', '    if (hidDevice->Buffer == NULL) {\n        return;\n    }\n',
                 '    if (hidDevice->Buffer == NULL) {\n'
-                '        __UnsubscribeToController(hidDevice->Base->DeviceContext.controller_driver_id);\n'
+                '        __UnsubscribeToController(hidDevice->Base->DeviceContext.ControllerDriverId);\n'
                 '        return;\n    }\n'),
             'description leaked': change(
                 'hid-usb/hid.c', '    __FreeDescription(hidDevice->Base);\n', ''),

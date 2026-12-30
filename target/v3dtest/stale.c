@@ -22,7 +22,7 @@
  * back to the kernel at once, and the heap would keep them.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include <stdbool.h>
 #include <stdio.h>

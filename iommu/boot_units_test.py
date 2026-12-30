@@ -26,7 +26,7 @@ def host_run(output, mutant=None, mutation=None):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     if mutant is not None:
         # The copy lives outside the tree, so its relative includes are found
@@ -54,7 +54,7 @@ def compile_targets(output):
         if arch == "aarch64":
             flags += ["-march=armv8-a", "-mno-outline-atomics"]
         for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                          "librt/libddk/include", "librt/libds/include"):
+                          "librt/libddk/system/include", "librt/libds/include"):
             flags += ["-I" + str(ROOT / directory)]
         subprocess.run(flags + ["-c", str(LIST), "-o", str(output / "boot-units.obj")], check=True)
         # The header must compile by itself under the production target ABI.

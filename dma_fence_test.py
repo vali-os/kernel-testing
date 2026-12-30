@@ -17,7 +17,7 @@ def main():
                  "-DKERNELAPI=", "-DKERNELABI=", "-DSERVICEAPI=extern", "-DSERVICEABI=", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread", "-I" + directory, "-fms-extensions", "-fasm-blocks"]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include", "kernel/include")]
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include", "kernel/include")]
         flags += ["-isystem" + str(ROOT / path) for path in ("librt/libds/include", "boot/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         subprocess.run(flags + [str(ROOT / path) for path in ("testing/dma_fence_test.c", "librt/libos/futex.c", "librt/libos/syscalls.c", "kernel/api/sync.c")] + ["-o", str(binary)], check=True)

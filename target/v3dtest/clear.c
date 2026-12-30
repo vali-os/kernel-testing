@@ -44,7 +44,7 @@
  * here. Every line takes its prefix from the run.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "clear.h"

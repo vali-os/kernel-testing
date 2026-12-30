@@ -34,7 +34,7 @@ def streamout_command(defines, width):
              '-fno-sanitize-recover=all', '-g', width]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include')]
+               'librt/libddk/system/include')]
     return flags + defines + [str(ROOT / 'testing/streamout_test.c'), '-lm']
 
 
@@ -51,7 +51,7 @@ def utprint_command(defines, width):
     for directory in ('testing/include', 'kernel/include', 'librt/libos/include',
                       'librt/libacpi/source/include'):
         flags.append('-I' + str(ROOT / directory))
-    for directory in ('librt/libds/include', 'librt/libddk/include'):
+    for directory in ('librt/libds/include', 'librt/libddk/system/include'):
         flags += ['-isystem', str(ROOT / directory)]
     return flags + defines + [str(ROOT / 'testing/acpi/utprint_test.c')]
 

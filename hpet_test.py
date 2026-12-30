@@ -146,7 +146,7 @@ def compile_flags():
              '-DNDEBUG', '-Wno-macro-redefined', '-fsanitize=undefined',
              '-fno-sanitize-recover=all']
     for include in ('kernel/include', 'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include'):
         flags += ['-I', str(ROOT / include)]
     return flags

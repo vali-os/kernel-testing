@@ -46,7 +46,7 @@
  * DisplayGpuCompare and DisplayGpuRelease.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "gpu_present.h"

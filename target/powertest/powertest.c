@@ -45,9 +45,9 @@
  * holds it.
  */
 
-#include <ddk/power.h>
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/system/power.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <internal/_utils.h>
 #include <os/handle.h>
 #include <os/services/file.h>

@@ -107,7 +107,7 @@ __TestPublicationCopies(void)
     struct DmPublicationGroup group = { 0 };
     char  callerName[] = "caller's name";
     BusDevice_t description = {
-        .Base = { .Length = sizeof(BusDevice_t), .VendorId = 0x1234, .ProductId = 0x5678 },
+        .Base = { .Kind = DeviceDescriptionBus, .Length = sizeof(BusDevice_t), .VendorId = 0x1234, .ProductId = 0x5678 },
         .Slot = 3,
         .Function = 7,
         .InterruptLine = 9
@@ -141,6 +141,7 @@ __TestPublicationCopies(void)
     description.Base.Length = sizeof(Device_t) - 1;
     CHECK(DmPublicationAddCopy(&group, &registration, "short", 0, &refusedId) == OS_EINVALPARAMS);
     CHECK(refusedId == UUID_INVALID);
+    description.Base.Kind = DeviceDescriptionBus;
     description.Base.Length = sizeof(BusDevice_t);
 
     // The group cannot record the device: the copies are freed and the

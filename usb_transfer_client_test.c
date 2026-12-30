@@ -195,7 +195,7 @@ int ctt_usbhost_queue_periodic_result(gracht_client_t* c, struct gracht_message_
  */
 static enum USBTransferCode
 __ExecuteIn(
-    _In_  usb_device_context_t* device,
+    _In_  UsbDeviceContext_t* device,
     _In_  uint16_t              length,
     _In_  size_t                deviceBytes,
     _In_  size_t                completed,
@@ -229,7 +229,7 @@ __ExpectBytes(
 
 static void
 TestExecutePacket(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     uint8_t data[18];
 
@@ -263,7 +263,7 @@ TestExecutePacket(
  */
 static void
 __ExecuteTimeout(
-    _In_ usb_device_context_t* device,
+    _In_ UsbDeviceContext_t* device,
     _In_ int                   cancelAnswered)
 {
     uint8_t  data[18];
@@ -296,7 +296,7 @@ __ExecuteTimeout(
 
 static void
 TestExecuteTimeout(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     __ExecuteTimeout(device, 1);
     __ExecuteTimeout(device, 0);
@@ -308,7 +308,7 @@ TestExecuteTimeout(
  */
 static enum USBTransferCode
 __GetString(
-    _In_  usb_device_context_t* device,
+    _In_  UsbDeviceContext_t* device,
     _In_  const uint8_t*        reply,
     _In_  size_t                replyBytes,
     _Out_ mstring_t**           stringOut)
@@ -329,7 +329,7 @@ __GetString(
 
 static void
 TestStringDescriptor(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     // The request reads 64 bytes: the 2 header bytes, 60 string bytes and 2
     // spare bytes for the terminator.
@@ -405,7 +405,7 @@ TestShortConfiguration(void)
  */
 static oserr_t
 __QueueTimed(
-    _In_  usb_device_context_t* device,
+    _In_  UsbDeviceContext_t* device,
     _In_  int                   requestWait,
     _In_  int                   lateAnswerWait,
     _Out_ enum USBTransferCode* resultOut)
@@ -441,7 +441,7 @@ __QueueTimed(
 // may the controller still write into the buffer.
 static void
 TestQueueTimeout(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     enum USBTransferCode result;
 
@@ -455,7 +455,7 @@ TestQueueTimeout(
 // does not come in time is forgotten.
 static void
 TestEndpointReset(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
     g_timedWaits = g_abandons = 0;
@@ -475,7 +475,7 @@ TestEndpointReset(
 // error must reach the caller.
 static void
 TestDequeuePeriodic(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
     g_timedWaits = g_abandons = g_dequeues = 0;
@@ -493,7 +493,7 @@ TestDequeuePeriodic(
 // The restart of a periodic transfer after a stall waits 5 seconds at most.
 static void
 TestResetPeriodic(
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     memset(g_timedWaitScript, 0, sizeof(g_timedWaitScript));
     g_timedWaits = g_abandons = 0;
@@ -509,7 +509,7 @@ TestResetPeriodic(
 
 int main(void)
 {
-    usb_device_context_t device = { .controller_device_id = 4, .controller_driver_id = 5, .device_mps = 64 };
+    UsbDeviceContext_t device = { .ControllerDeviceId = 4, .ControllerDriverId = 5, .DeviceMps = 64 };
     USBTransfer_t transfer = { .Type = USBTRANSFER_TYPE_BULK, .Direction = USBTRANSFER_DIRECTION_OUT,
         .Speed = USBSPEED_HIGH, .Address = { 1, 2, 3, 4 }, .MaxPacketSize = 64,
         .BufferHandle = 42, .BufferOffset = 4121, .Length = 129 };

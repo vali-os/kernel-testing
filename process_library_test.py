@@ -176,7 +176,7 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
     # by its bare name. services/processd is the same for a copy of process.c.
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/processd/include', 'services/processd/pe',
-               'services/processd', 'librt/libos/include', 'librt/libddk/include',
+               'services/processd', 'librt/libos/include', 'librt/libddk/system/include',
                'librt/libds/include', 'librt/libgracht/include')]
     case_flags = {'server': [], 'client': ['-I' + str(output / 'libc')]}
     environment = dict(os.environ)

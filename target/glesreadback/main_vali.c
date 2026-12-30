@@ -29,7 +29,7 @@
  * console. Mesa's own lines go there too (src/util/log.c in librt/mesa).
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <os/syslog.h>
 #include <os/time.h>
 #include <os/usched/job.h>

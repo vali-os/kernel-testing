@@ -200,18 +200,18 @@ UsbHubDisablePort(uuid_t driverId, uuid_t hubId, uint8_t port)
 
 enum USBTransferCode
 UsbExecutePacket(
-    usb_device_context_t* context, uint8_t direction, uint8_t type, uint8_t valueLow, uint8_t valueHigh,
+    UsbDeviceContext_t* context, uint8_t direction, uint8_t type, uint8_t valueLow, uint8_t valueHigh,
     uint16_t index, uint16_t length, void* buffer)
 {
-    CHECK(context->device_address == 0 && length == 8);
+    CHECK(context->DeviceAddress == 0 && length == 8);
     ((usb_device_descriptor_t*)buffer)->MaxPacketSize = 64;
     return USBTRANSFERCODE_SUCCESS;
 }
 
-enum USBTransferCode UsbSetAddress(usb_device_context_t* context, int address) { return USBTRANSFERCODE_SUCCESS; }
+enum USBTransferCode UsbSetAddress(UsbDeviceContext_t* context, int address) { return USBTRANSFERCODE_SUCCESS; }
 
 enum USBTransferCode
-UsbGetDeviceDescriptor(usb_device_context_t* context, usb_device_descriptor_t* descriptor)
+UsbGetDeviceDescriptor(UsbDeviceContext_t* context, usb_device_descriptor_t* descriptor)
 {
     memset(descriptor, 0, sizeof(*descriptor));
     descriptor->Class = g_deviceClass;
@@ -223,14 +223,14 @@ UsbGetDeviceDescriptor(usb_device_context_t* context, usb_device_descriptor_t* d
 }
 
 enum USBTransferCode
-UsbGetStringDescriptor(usb_device_context_t* context, size_t language, size_t index, mstring_t** result)
+UsbGetStringDescriptor(UsbDeviceContext_t* context, size_t language, size_t index, mstring_t** result)
 {
     CHECK(!"the test device has no strings");
     return USBTRANSFERCODE_STALL;
 }
 
 enum USBTransferCode
-UsbGetActiveConfigDescriptor(usb_device_context_t* context, usb_device_configuration_t* configuration)
+UsbGetActiveConfigDescriptor(UsbDeviceContext_t* context, usb_device_configuration_t* configuration)
 {
     memset(configuration, 0, sizeof(*configuration));
     configuration->base.ConfigurationValue = 1;
@@ -238,7 +238,7 @@ UsbGetActiveConfigDescriptor(usb_device_context_t* context, usb_device_configura
 }
 
 enum USBTransferCode
-UsbGetConfigDescriptor(usb_device_context_t* context, int index, usb_device_configuration_t* configuration)
+UsbGetConfigDescriptor(UsbDeviceContext_t* context, int index, usb_device_configuration_t* configuration)
 {
     CHECK(!"there is no choice to make");
     return USBTRANSFERCODE_STALL;
@@ -247,7 +247,7 @@ UsbGetConfigDescriptor(usb_device_context_t* context, int index, usb_device_conf
 void UsbFreeConfigDescriptor(usb_device_configuration_t* configuration) { (void)configuration; }
 
 enum USBTransferCode
-UsbSetConfiguration(usb_device_context_t* context, int configuration)
+UsbSetConfiguration(UsbDeviceContext_t* context, int configuration)
 {
     return g_configurationResult;
 }
@@ -255,15 +255,22 @@ UsbSetConfiguration(usb_device_context_t* context, int configuration)
 char* mstr_u8(mstring_t* string) { return NULL; }
 void mstr_delete(mstring_t* string) { CHECK(string == NULL); }
 
-uuid_t
+oserr_t
 DeviceRegister(
-    _In_ Device_t*    device,
-    _In_ unsigned int flags)
+    _InOut_   Device_t*    device,
+    _In_      unsigned int flags,
+    _Out_Opt_ uuid_t*      deviceIdOut)
 {
     // Every USB device is a child of the controller in deviced, also one behind a
     // hub. So deviced cannot check the order of a removal.
+    uuid_t id = g_nextId++;
+    (void)flags;
     CHECK(device->ParentId == TEST_CONTROLLER);
-    return g_nextId++;
+    device->Id = id;
+    if (deviceIdOut != NULL) {
+        *deviceIdOut = id;
+    }
+    return OS_EOK;
 }
 
 // Whether a device with this ID is still known to usbd, on any port of any hub.
@@ -286,7 +293,7 @@ __FindDevice(
 oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
-    _In_ usb_device_context_t* context)
+    _In_ UsbDeviceContext_t* context)
 {
     UsbPortDevice_t* device = (UsbPortDevice_t*)context;
 
@@ -298,7 +305,7 @@ UsbDetachDevice(
 
     // The record of a hub is gone before the hub is detached, and with it every
     // device behind it.
-    CHECK(UsbCoreHubsGet(device->DeviceId) == NULL && __IsReserved(context->device_address));
+    CHECK(UsbCoreHubsGet(device->DeviceId) == NULL && __IsReserved(context->DeviceAddress));
     return device->DeviceId == g_failDetach ? OS_ETIMEOUT : OS_EOK;
 }
 
@@ -468,8 +475,8 @@ __TestPull(void)
     memset(g_plugs, 0, sizeof(g_plugs));
     __Plug(TEST_CONTROLLER, 2);
     CHECK(__AddHub(TEST_CONTROLLER, 1) == 106 && __AddDevice(106, 1) == 107);
-    CHECK(__DeviceOn(TEST_CONTROLLER, 1)->Base.device_address == 1);
-    CHECK(__DeviceOn(106, 1)->Base.device_address == 2 && __DeviceOn(106, 1)->Base.hub_address == 1);
+    CHECK(__DeviceOn(TEST_CONTROLLER, 1)->Base.DeviceAddress == 1);
+    CHECK(__DeviceOn(106, 1)->Base.DeviceAddress == 2 && __DeviceOn(106, 1)->Base.HubAddress == 1);
 
     // Only the inner hub is pulled. The outer one stays.
     CHECK(__AddHub(106, 2) == 108 && __AddDevice(108, 4) == 109);
@@ -555,7 +562,7 @@ __TestFailures(void)
         } else {
             g_failUnregister = failing;
         }
-        address = __FindDevice(failing)->Base.device_address;
+        address = __FindDevice(failing)->Base.DeviceAddress;
         __Unplug(TEST_CONTROLLER, 1);
         UsbCorePortEvent(TEST_CONTROLLER, 1);
         CHECK(strcmp(g_steps, TREE_REMOVED) == 0);
@@ -594,7 +601,7 @@ __TestMovedRecord(void)
     UsbCorePortEvent(TEST_CONTROLLER, 3);
     CHECK(UsbCoreHubsGet(TEST_CONTROLLER) != before && before->DeviceId == 107);
     CHECK(__DeviceOn(TEST_CONTROLLER, 3)->DeviceId == 138);
-    CHECK(__DeviceOn(TEST_CONTROLLER, 3)->Base.hub_device_id == TEST_CONTROLLER);
+    CHECK(__DeviceOn(TEST_CONTROLLER, 3)->Base.HubDeviceId == TEST_CONTROLLER);
     CHECK(g_errors == 0 && g_warnings == 0);
     __End();
     puts("usbd subtree: a replaced hub whose removal moves the record of the hub above it passed");

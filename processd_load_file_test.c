@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 static char g_content[] = "contents of the file";
 static bool g_failOpen;

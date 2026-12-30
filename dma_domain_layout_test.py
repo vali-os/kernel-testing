@@ -15,7 +15,7 @@ def compile_targets(output):
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     includes = ["-I" + str(ROOT / path) for path in (
         "kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include")]
+        "librt/libddk/system/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
                  "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",

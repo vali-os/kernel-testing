@@ -28,10 +28,10 @@
  * The runner matches the core and thread number of each log line, so it can
  * tell which reads ran on a core other than the one that acquired the ports.
  */
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/bus.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <os/mollenos.h>
 #include <os/types/query.h>

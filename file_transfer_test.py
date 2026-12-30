@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
              '-fno-sanitize-recover=all', '-mllvm', '-asan-globals=0', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
-               'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+               'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
                'librt/libusb/include', 'librt/libddk/fs/include')]
     binary = str(output / 'test')
     command = flags + [str(ROOT / 'testing/file_transfer_test.c'), '-o', binary]
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='vali-file-transfer-') as directory:
                   '-fno-sanitize-recover=all', '-g', '-I' + directory]
     view_flags += ['-I' + str(ROOT / path) for path in
                    ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-                    'librt/libddk/include', 'librt/libusb/include', 'librt/libgracht/include')]
+                    'librt/libddk/system/include', 'librt/libusb/include', 'librt/libgracht/include')]
     view_binary = str(output / 'view')
     view_command = view_flags + [str(ROOT / 'testing/fileview_transfer_test.c'),
                                  str(ROOT / 'librt/libds/list.c'),

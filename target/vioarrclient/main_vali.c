@@ -18,7 +18,7 @@
  * which of them this one is.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <os/syslog.h>
 #include <os/usched/job.h>
 #include <stdlib.h>

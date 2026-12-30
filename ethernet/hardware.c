@@ -1,6 +1,6 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
 #include "../netadapter/registry_send.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <threads.h>

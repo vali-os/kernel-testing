@@ -1,6 +1,6 @@
 /* Opt-in guest integration tests: libc -> libos -> RPC -> netd -> shared memory. */
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <inet/local.h>
 #include <internal/_utils.h>

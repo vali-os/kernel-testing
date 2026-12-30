@@ -52,8 +52,8 @@
  *   result PASS, <n> files | result FAIL, <n> files, <e> errors
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/services/file.h>
 #include <os/shm.h>

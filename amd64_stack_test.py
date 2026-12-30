@@ -25,7 +25,7 @@ def main():
                "kernel/arch/x86/memory/include", "kernel/arch/x86/descriptors/include",
                "librt/libos/include")]
     flags += ["-isystem" + str(ROOT / path) for path in
-              ("librt/libds/include", "librt/libddk/include", "boot/include")]
+              ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     environment = dict(os.environ)
     environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"

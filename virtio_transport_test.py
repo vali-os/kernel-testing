@@ -90,7 +90,7 @@ def main():
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in (
         "testing/include", "librt/libddk/virtio/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+        "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include")]
     # pci.c reaches Vali-only headers such as <os/device.h> through the C
     # library include path. It goes last, so host headers win.
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]

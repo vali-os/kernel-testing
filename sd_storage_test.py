@@ -206,8 +206,8 @@ def host_flags(protocols):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / "testing/sd_storage_include")]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/include",
-               "librt/libgracht/include", "librt/libds/include")]
+              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/system/include",
+               "librt/libddk/storage/include", "librt/libgracht/include", "librt/libds/include")]
     flags += ["-isystem", str(protocols), "-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -229,7 +229,7 @@ def cross_compile(protocols, output):
         return
     includes = ["-I" + str(ROOT / path) for path in (
         "librt/libddk/sd/include", "librt/libddk/sd", "librt/libc/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+        "librt/libddk/system/include", "librt/libddk/storage/include", "librt/libds/include", "librt/libgracht/include")]
     includes += ["-isystem", str(protocols)]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

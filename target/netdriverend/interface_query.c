@@ -18,7 +18,7 @@
  * how the interface of the network card is configured (protocols/netconfig.gr).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <gracht/client.h>
 #include <gracht/link/vali.h>

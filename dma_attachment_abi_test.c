@@ -17,7 +17,7 @@
 
 // The shared structures are passed by pointer even on the 32-bit syscall ABI.
 #include <stddef.h>
-#include <ddk/dma/attachment.h>
+#include <ddk/dma/manager.h>
 
 _Static_assert(sizeof(OSDmaAttachmentParameters_t) == 1584, "registration size");
 _Static_assert(offsetof(OSDmaAttachmentParameters_t, RequesterGroup) == 16, "requester offset");

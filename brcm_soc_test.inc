@@ -36,9 +36,9 @@
 #include <ctt_reset_service_server.h>
 #include <ddk/devices/clock.h>
 #include <ddk/devices/controller.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>

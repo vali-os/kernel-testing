@@ -41,7 +41,7 @@
  * the two buffers, the context and the session.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "reset.h"

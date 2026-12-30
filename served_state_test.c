@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <io.h>
 
 #define STATE_PATH "/data/served/state.json"

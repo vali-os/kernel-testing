@@ -78,7 +78,7 @@ def failure_of(directory, path, text, mutated):
                '-D__time64_t=int64_t', '-Wall', '-Werror', '-Wno-macro-redefined', '-Wno-unused-function',
                '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g',
                '-DTEST_ARM64' if path == ARM64 else '-DTEST_X86', f'-DIRQSTATE_SOURCE="{source.as_posix()}"']
-    for include in ('kernel/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+    for include in ('kernel/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include'):
         command += ['-I', str(ROOT / include)]
     subprocess.run(command + [str(ROOT / 'testing/irqstate_test.c'), '-o', str(binary)], check=True)

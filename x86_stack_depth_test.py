@@ -34,7 +34,7 @@ import kernel_registers_test
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / 'kernel/include/threading.h'
 START = ROOT / 'kernel/arch/x86/smp/smp.c'
-INCLUDES = ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+INCLUDES = ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
             'librt/libds/include', 'librt/libacpi/source/include')
 
 # The stack of each architecture: (defines, bytes).

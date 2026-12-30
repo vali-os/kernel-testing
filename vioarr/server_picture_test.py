@@ -256,7 +256,7 @@ class Build:
         self.flags = [os.environ.get("CC", "clang")] + FLAGS + [
             "-include", HOST, "-include", SENDER, "-I", directory / "shims", "-I", core, "-I", core / "engine", "-I", TEST.parent, "-isystem", self.generated,
             "-I", vioarr / "libs/common/include/vioarr", "-I", vioarr / "libs/common/include",
-            "-I", ROOT / "librt/libgracht/include", "-idirafter", ROOT / "librt/libddk/include",
+            "-I", ROOT / "librt/libgracht/include", "-idirafter", ROOT / "librt/libddk/system/include",
             "-idirafter", ROOT / "librt/libos/include", "-idirafter", ROOT / "librt/libc/include"]
         self.objects = {}
         self.programs = {}  # the program of each case

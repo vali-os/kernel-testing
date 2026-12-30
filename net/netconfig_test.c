@@ -25,7 +25,7 @@
 #include "net_test.h"
 #include "runtime/runtime.h"
 #include "../../apps/ifconfig/format.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <sys_netconfig_service_server.h>
 
 #define SECOND 1000000000ULL

@@ -23,7 +23,7 @@ def main():
                  "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-Wall", "-Wextra", "-Werror",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include")]
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         test_source = str(ROOT / "testing/ddk_dma_chunk_test.c")
         subprocess.run(flags + [test_source, str(ROOT / SOURCE), "-o", str(binary)], check=True)

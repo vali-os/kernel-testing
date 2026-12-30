@@ -17,7 +17,7 @@
  * Display board test, the hotplug mode (hotplug.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "hotplug.h"
 

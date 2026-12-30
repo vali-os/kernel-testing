@@ -107,7 +107,7 @@
 #include <bus/pci/config.h>
 #include <bus/pci/dma.h>
 #include <bus/pci/host-private.h>
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <ddk/io.h>
 #include <os/syslog.h>
 #include <assert.h>

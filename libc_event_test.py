@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-event-') as directory:
              '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include')]
+               'librt/libddk/system/include')]
     binary = str(Path(directory) / 'test')
     # The libos event code is a separate source, because both event files
     # define a structure named Event.

@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix='vali-processd-load-') as directory:
              '-Wl,--gc-sections', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/processd/include', 'services/processd/pe',
-               'services/processd/debugger', 'librt/libos/include', 'librt/libddk/include',
+               'services/processd/debugger', 'librt/libos/include', 'librt/libddk/system/include',
                'librt/libds/include', 'librt/libgracht/include')]
     environment = dict(os.environ)
     # A size of -1 is a request for more memory than there is.

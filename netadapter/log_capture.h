@@ -2,7 +2,7 @@
  * Log capture for the host tests of the adapter session core.
  *
  * The session core logs why it fails or quarantines a session. On the host the
- * log macros of ddk/utils.h are replaced (see log/ddk/utils.h) and end up in
+ * log macros of os/syslog.h are replaced (see log/os/syslog.h) and end up in
  * NetAdapterTestLog, which keeps the newest lines. A test can then check that
  * a failure was logged and what the line says. The lines are printed too when
  * NET_TEST_VERBOSE is set in the environment.

@@ -528,7 +528,7 @@ def build(output, options):
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / backend_test.VTD / name for name in backend_test.BACKEND_SOURCES]
     sources += [output / backend_test.TESTS / name for name in ("model.c", "register_model.c", "units_test.c")]
@@ -572,7 +572,7 @@ def compile_target(output):
                       "kernel/arch/x86/memory/include", "kernel/arch/x86/iommu/include",
                       "kernel/arch/x86/iommu/vtd/include", "boot/include",
                       "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include"):
+                      "librt/libddk/system/include", "librt/libds/include", "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
     builds = ((amd64, UNITS, []), (amd64, HOOKS, []), (amd64, SEGMENT_HOOK, []),
               (amd64, UNITS, [OPTION]), (amd64, HOOKS, [OPTION]), (amd64, SEGMENT_HOOK, [OPTION]),

@@ -38,8 +38,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <ddk/sd/card.h>
 #include <ddk/sd/sd_commands.h>
 #include <ddk/sd/sd_registers.h>

@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctt_driver_service_server.h>
-#include <ddk/convert.h>
 #include <ddk/devices/platform.h>
 #include <os/time.h>
 #include <os/usched/job.h>

@@ -41,7 +41,7 @@
  * one.
  */
 #include "shm_host.h"
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 
 // What StaleLines puts into new device storage: lines of 64 bytes of this
 // byte, one every GRAPHICS_DMA_HOST_STALE_STRIDE bytes.

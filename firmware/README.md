@@ -131,7 +131,7 @@ mixed terminal/retryable failures, stable IDs, handler selection and binding ord
 The shared-tree fixture checks terminal parse caching across cleanup retries;
 the PCI fixture checks BCM policy rejection and ECAM policy isolation.
 
-The device service uses `ddk/utils.h` for diagnostics. Enable `__TRACE` in the
+The device service uses `os/syslog.h` for diagnostics. Enable `__TRACE` in the
 relevant source file, or define it for a diagnostic build, to trace discovery,
 publication, resource setup and teardown. Warnings and errors remain enabled
 without tracing. Register polling and ordinary absent devices/properties do not
@@ -396,7 +396,7 @@ Runtime discovery does not use bundled paths, hardcoded phandles, or board
 addresses.
 
 `BusDevice_t.Type` identifies generic (`BusTypeGeneric = 0`) and PCI
-(`BusTypePci = 1`) devices. `DeviceInterrupt_t.IsPci` is derived using an explicit
+(`BusTypePci = 1`) devices. `DeviceInterrupt_t.BusKind` is derived using an explicit
 PCI comparison; segment/BDF coordinates remain bus metadata. The protocol uses
 the matching `sys.bus_type` enum and retains the former 0/1 wire encoding.
 Rebuild generated protocols, the device service, runtime and drivers together

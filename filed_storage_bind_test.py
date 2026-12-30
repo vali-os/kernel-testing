@@ -59,7 +59,7 @@ gracht_client_t* GetGrachtClient(void);
     flags += ['-fno-sanitize=alignment']
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
-               'librt/libusb/include', 'librt/libddk/include', 'librt/libds/include',
+               'librt/libusb/include', 'librt/libddk/system/include', 'librt/libds/include',
                'librt/libgracht/include')]
     binary = str(output / 'test')
 

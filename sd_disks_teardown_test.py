@@ -16,7 +16,7 @@ PUBLIC_HEADERS = ("card.h", "disks.h", "firmware.h", "host.h", "mmc_commands.h",
 # The list library is linked as it is. It is never mutated.
 LIBRARY_SOURCES = ("librt/libds/list.c",)
 # Protocols whose generated headers disks.c includes, directly or through
-# ddk/convert.h.
+# ddk/convert/device.h.
 PROTOCOLS = ("process", "file", "device", "storage", "usb", "contracts/filesystem", "contracts/usbhost",
              "contracts/storage")
 
@@ -122,15 +122,15 @@ def generate_protocols(output):
 
 def host_flags(protocols):
     # The generated protocol headers are system headers, so their own
-    # warnings do not count. ddk/convert.h, which disks.c includes, compares
+    # warnings do not count. ddk/convert/device.h, which disks.c includes, compares
     # signed and unsigned counters, hence -Wno-sign-compare.
     flags = [os.environ.get("CC", "clang"), "-std=gnu11", "-fms-extensions", "-DVALI", "-DTESTING",
              "-D_POSIX_C_SOURCE=200809L", "-DSERVICEAPI=static inline", "-DSERVICEABI=",
              "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-sign-compare",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-pthread"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/include",
-               "librt/libgracht/include", "librt/libds/include", "librt/libusb/include")]
+              ("librt/libddk/sd/include", "librt/libddk/sd", "testing/include", "librt/libos/include", "librt/libddk/system/include",
+               "librt/libddk/storage/include", "librt/libgracht/include", "librt/libds/include", "librt/libusb/include")]
     flags += ["-isystem", str(protocols), "-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -146,7 +146,7 @@ def check_headers(flags, output):
 
 
 def target_flags(compiler, arch):
-    # ddk/convert.h compares signed and unsigned counters and defines static
+    # ddk/convert/device.h compares signed and unsigned counters and defines static
     # functions that disks.c does not use, hence the two -Wno flags.
     flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
              "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",
@@ -163,7 +163,8 @@ def cross_compile(protocols, output):
         return
     includes = ["-I" + str(ROOT / path) for path in (
         "librt/libddk/sd/include", "librt/libddk/sd", "librt/libc/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include", "librt/libgracht/include", "librt/libusb/include")]
+        "librt/libddk/system/include", "librt/libddk/storage/include", "librt/libds/include",
+        "librt/libgracht/include", "librt/libusb/include")]
     includes += ["-isystem", str(protocols)]
     for arch in ("i386", "amd64", "aarch64"):
         flags = target_flags(compiler, arch)

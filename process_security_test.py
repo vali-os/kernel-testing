@@ -34,7 +34,7 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
                "-DSERVICEAPI=static inline", "-DSERVICEABI=", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
     command += ["-I" + str(ROOT / path) for path in
                 ("testing/include", "services/processd/include", "librt/libgracht/include",
-                 "librt/libos/include", "librt/libddk/include", "librt/libds/include")]
+                 "librt/libos/include", "librt/libddk/system/include", "librt/libds/include")]
     command += [str(ROOT / "testing/process_security_test.c"),
                 str(ROOT / "services/processd/startup.c"),
                 str(ROOT / "librt/libds/hashtable.c"), "-o", str(binary)]

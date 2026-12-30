@@ -9,8 +9,8 @@
 #include "cases.h"
 #include "device.h"
 #include "transfer.h"
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <os/device.h>
 
 // Sets what the device may do on the bus (DEVICEMANAGER_IOCTL_* flags). deviced

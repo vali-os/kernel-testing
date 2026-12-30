@@ -104,7 +104,7 @@ def flags():
         'boot/include',
         'librt/libc/include',
         'librt/libos/include',
-        'librt/libddk/include',
+        'librt/libddk/system/include',
         'librt/libds/include',
         'librt/libacpi/source/include',
         'librt/libfdt/include',

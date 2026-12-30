@@ -18,7 +18,7 @@
  * test_calls.h for the shape every call has.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/barrier.h>
 #include <string.h>

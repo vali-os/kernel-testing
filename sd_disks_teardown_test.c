@@ -42,7 +42,7 @@
 #include <string.h>
 #include <time.h>
 #include <ctt_storage_service_server.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/sd/disks.h>
 #include <ddk/sd/teardown.h>
 

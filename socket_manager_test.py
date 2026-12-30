@@ -157,7 +157,7 @@ def compile_test(directory, name):
              '-g', '-I' + str(directory)]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include', 'services/netd',
+               'librt/libddk/system/include', 'librt/libgracht/include', 'services/netd',
                'services/netd/sockets', 'services/netd/sockets/domains')]
     others = [str(path) for path in test['others']]
     binary = Path(directory) / name

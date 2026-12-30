@@ -1201,6 +1201,7 @@ __Reset(void)
 
     memset(&g_device, 0, sizeof(g_device));
     g_device.Base.Id = TEST_DEVICE_ID;
+    g_device.Base.Kind = DeviceDescriptionBus;
     g_device.Base.Length = sizeof(BusDevice_t);
     g_device.Type = BusTypePci;
     g_device.IoSpaces[0].Id = TEST_BAR0_ID;

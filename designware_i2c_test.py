@@ -158,13 +158,13 @@ def host_flags(output, generated):
              # The event descriptor calls are faked. Renaming them keeps the
              # host's own read, close and ioctl, which the sanitizers use.
              "-Dread=DesignwareTestRead", "-Dclose=DesignwareTestClose", "-Dioctl=DesignwareTestIoctl",
-             # ddk/convert.h, for main.c, does not hold to the last two.
+             # ddk/convert/device.h, for main.c, does not hold to the last two.
              "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare", "-Wno-unused-function",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     # The generated bindings are not held to the driver's warning rules.
     flags += ["-I" + str(shims), "-isystem", str(generated)]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libos/include", "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
+              ("librt/libos/include", "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include",
                "librt/libusb/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
@@ -229,7 +229,7 @@ def cross_compile(output, generated):
         return
     includes = ["-isystem", str(generated), "-I" + str(LIBRARY / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include", "librt/libusb/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -265,7 +265,7 @@ def reject_handler_mutations(output, generated):
     flags = [compiler, "--target=amd64-uml-vali", "-std=gnu11", "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",
              "-isystem", str(generated), "-I" + str(DRIVER), "-I" + str(LIBRARY / "include")]
     flags += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include", "librt/libds/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include", "librt/libds/include",
         "librt/libgracht/include", "librt/libusb/include")]
     source = output / "handler_mutant.c"
     for name, before, after in HANDLER_MUTATIONS:

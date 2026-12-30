@@ -255,7 +255,7 @@ def compile_flags():
     if os.name != 'nt':
         flags += ['-fsanitize=undefined', '-fno-sanitize-recover=all']
     for include in ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/memory/include', 'kernel/arch/x86/descriptors/include', 'kernel/arch/x86/interrupts/apic/include', 'kernel/arch/x86/timer', 'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include'):
         flags += ['-I', str(ROOT / include)]
     return flags

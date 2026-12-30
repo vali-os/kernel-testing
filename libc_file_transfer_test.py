@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-file-') as directory:
              '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include')]
+               'librt/libddk/system/include')]
     binary = str(Path(directory) / 'test')
     command = flags + [str(ROOT / 'testing/libc_file_transfer_test.c'), '-o', binary]
     environment = dict(os.environ)

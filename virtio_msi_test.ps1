@@ -10,7 +10,7 @@ $flags = @("--target=$Target", '-fuse-ld=lld', '-std=c11', '-fms-extensions',
     '-DMOLLENOS', '-DVALI', '-D__time64_t=int64_t', '-DNDEBUG', '-Wno-macro-redefined',
     '-ffunction-sections', '-fdata-sections', '-Wl,/opt:ref', '-llegacy_stdio_definitions')
 foreach ($include in @('librt/libddk/virtio/include', 'librt/libc/include',
-    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include')) {
+    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include')) {
     $flags += @('-I', (Join-Path $root $include))
 }
 & $Compiler @flags "$PSScriptRoot/virtio_msi_test.c" -o $output

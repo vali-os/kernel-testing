@@ -20,7 +20,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 includes=()
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
+               librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
     includes+=(-I "$root/$include")
 done
 for source in services/deviced/dependency/consumer/requests.c \

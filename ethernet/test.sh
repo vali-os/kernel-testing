@@ -12,7 +12,7 @@ flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=200809L
        -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
        -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/netadapter/include testing/include librt/libos/include librt/libgracht/include \
-               librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
+               librt/libddk/system/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done
 if [[ ${ETHERNET_DIAGNOSTICS:-0} == 1 ]]; then

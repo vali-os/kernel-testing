@@ -231,7 +231,7 @@ class Build:
         contract.generate_vali_types(self.generated)
 
         self.flags = [os.environ.get("CC", "clang")] + FLAGS + SANITIZERS[sanitizer]
-        self.vali = ["-idirafter", ROOT / "librt/libddk/include", "-idirafter", ROOT / "librt/libos/include",
+        self.vali = ["-idirafter", ROOT / "librt/libddk/system/include", "-idirafter", ROOT / "librt/libos/include",
                      "-idirafter", ROOT / "librt/libc/include"]
         self.common = ["-I", directory / "shims", "-isystem", self.generated, "-I", GRACHT / "include"]
         libraries = sources.vioarr / "libs/common/include"

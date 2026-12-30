@@ -25,7 +25,7 @@
  * system log, which syslogd prints on the serial console.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 #include <os/syslog.h>
 #include <os/time.h>

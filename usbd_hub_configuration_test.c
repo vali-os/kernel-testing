@@ -126,7 +126,7 @@ ctt_usbhost_configure_hub_result(
 // the controller driver has taken the hub configuration.
 enum USBTransferCode
 UsbExecutePacket(
-    usb_device_context_t* context,
+    UsbDeviceContext_t* context,
     uint8_t direction,
     uint8_t type,
     uint8_t valueLow,
@@ -140,7 +140,7 @@ UsbExecutePacket(
     CHECK(valueHigh == 0 && index == 0 && length == 0 && buffer == NULL);
     g_depthRequests++;
     g_depth = valueLow;
-    g_depthAddress = context->device_address;
+    g_depthAddress = context->DeviceAddress;
     return g_depthCode;
 }
 
@@ -180,8 +180,8 @@ __RegisterBehind(
     }
     device = port->Device;
     device->DeviceId = deviceId;
-    device->Base.device_address = address;
-    device->Base.speed = (uint8_t)speed;
+    device->Base.DeviceAddress = address;
+    device->Base.Speed = (uint8_t)speed;
 
     g_step = 0;
     g_abandoned = 0;
@@ -316,7 +316,7 @@ __TestNoAnswer(void)
 int
 main(void)
 {
-    UsbPortDevice_t device = { .DeviceId = 41, .Base.device_address = 5 };
+    UsbPortDevice_t device = { .DeviceId = 41, .Base.DeviceAddress = 5 };
     UsbPort_t port = { .Device = &device, .Address = 1 };
     struct UsbHub parent = { .DeviceId = 10, .ControllerDeviceId = 10 };
     int i;
@@ -340,11 +340,11 @@ main(void)
         hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 41 });
     }
     g_step = 0;
-    device.Base.device_address = 0;
+    device.Base.DeviceAddress = 0;
     CHECK(UsbCoreHubsRegisterAndConfigure(10, 41, 343, 4, 0x44) == OS_ENOENT);
     CHECK(g_step == 0 && UsbCoreHubsGet(41) == NULL);
     hashtable_remove(&g_hubs, &(struct UsbHub) { .DeviceId = 10 });
-    device.Base.device_address = 5;
+    device.Base.DeviceAddress = 5;
     __TestDepth();
     __TestNoAnswer();
     hashtable_destroy(&g_hubs);

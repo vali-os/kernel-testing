@@ -210,7 +210,7 @@ def host_flags(output, tree):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
              "-isystem", str(output), "-I" + str(tree / "brcmstb"), "-I" + str(LIBRARY / "include" if tree == MODULE.parent else tree / "common/include"), "-I" + str(COMMON / "include")]
     flags += ["-I" + str(ROOT / path) for path in
-              ("testing/include", "librt/libos/include", "librt/libddk/include",
+              ("testing/include", "librt/libos/include", "librt/libddk/system/include",
                "librt/libds/include", "librt/libgracht/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
@@ -232,7 +232,7 @@ def cross_compile(output):
         return
     includes = ["-isystem", str(output), "-I" + str(MODULE), "-I" + str(LIBRARY / "include"), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include")]
     for arch in ("i386", "amd64", "aarch64"):
         flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

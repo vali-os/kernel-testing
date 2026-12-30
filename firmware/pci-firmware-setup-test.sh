@@ -23,7 +23,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -fsanitize=address,undefined -fno-sanitize-recover=all -g)
 arm64=(-U__amd64__ -D__aarch64__)
 for include in librt/libfdt/include kernel/include boot/include librt/libc/include librt/libos/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include \
                librt/libacpi/source/include services/deviced services/deviced/include; do
     flags+=(-I "$root/$include")
 done
@@ -222,7 +222,7 @@ range_mutations = (
     ("ecam-first-bus", "entries[i].Address + ((uint64_t)entries[i].StartBusNumber << 20)", "entries[i].Address"),
     ("ecam-last-bus", "((uint64_t)entries[i].EndBusNumber + 1)", "((uint64_t)entries[i].EndBusNumber)"),
     ("ecam-first-entry-only", "    for (size_t i = 0; i < count; i++) {\n        // The address", "    for (size_t i = 0; i < 1; i++) {\n        // The address"),
-    ("ecam-not-validated", "    status = __PciValidateMcfg(table, table->Length);", "    status = OS_EOK;"),
+    ("ecam-not-validated", "    status = PciValidateMcfg(table, table->Length);", "    status = OS_EOK;"),
     ("ecam-empty-is-a-fault", "    if (status == OS_ENOENT) {\n        // The table lists no window.", "    if (0) {\n        // The table lists no window."),
     ("missing-table-is-a-fault", "    if (status == OS_ENOENT || status == OS_ENOTSUPPORTED) {", "    if (0) {"),
     ("motherboard-not-read", '    __NoteSource("motherboard devices", __ReadMotherboard());\n', ""),

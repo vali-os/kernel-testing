@@ -208,7 +208,7 @@ __Answer(
 // The 8-byte read before SET_ADDRESS. Only used below SuperSpeed.
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -218,7 +218,7 @@ UsbExecutePacket(
     _In_ void*                 buffer)
 {
     (void)direction; (void)type; (void)valueLow; (void)index;
-    CHECK(deviceContext->device_address == 0 && valueHigh == USB_DESCRIPTOR_DEVICE && length == 8);
+    CHECK(deviceContext->DeviceAddress == 0 && valueHigh == USB_DESCRIPTOR_DEVICE && length == 8);
     CHECK(g_speed < USBSPEED_SUPER);
     ((usb_device_descriptor_t*)buffer)->MaxPacketSize = 64;
     return __Answer(STEP_INITIAL_DESCRIPTOR);
@@ -226,19 +226,19 @@ UsbExecutePacket(
 
 enum USBTransferCode
 UsbSetAddress(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   address)
 {
-    CHECK(address == 5 && deviceContext->device_address == 0);
+    CHECK(address == 5 && deviceContext->DeviceAddress == 0);
     return __Answer(STEP_SET_ADDRESS);
 }
 
 enum USBTransferCode
 UsbGetDeviceDescriptor(
-    _In_ usb_device_context_t*    deviceContext,
+    _In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_device_descriptor_t* deviceDescriptor)
 {
-    CHECK(deviceContext->device_address == 5);
+    CHECK(deviceContext->DeviceAddress == 5);
     memset(deviceDescriptor, 0, sizeof(*deviceDescriptor));
     deviceDescriptor->Class = g_deviceClass;
     deviceDescriptor->ConfigurationCount = g_configurationCount;
@@ -251,7 +251,7 @@ UsbGetDeviceDescriptor(
 
 enum USBTransferCode
 UsbGetStringDescriptor(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  size_t                language,
     _In_  size_t                index,
     _Out_ mstring_t**           result)
@@ -264,7 +264,7 @@ UsbGetStringDescriptor(
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
     static usb_device_interface_setting_t setting;
@@ -272,8 +272,8 @@ UsbGetActiveConfigDescriptor(
 
     // The length of a configuration that the choice read must not be used
     // for the selected one.
-    CHECK(deviceContext->configuration_length == 0);
-    g_activePosition = deviceContext->configuration_index;
+    CHECK(deviceContext->ConfigurationLength == 0);
+    g_activePosition = deviceContext->ConfigurationIndex;
     memset(configuration, 0, sizeof(*configuration));
     memset(&setting, 0, sizeof(setting));
     configuration->base.ConfigurationValue = 1;
@@ -282,8 +282,8 @@ UsbGetActiveConfigDescriptor(
     if (g_configurationCount != 0) {
         const struct __TestConfiguration* source;
 
-        CHECK(deviceContext->configuration_index < g_configurationCount);
-        source = &g_configurations[deviceContext->configuration_index];
+        CHECK(deviceContext->ConfigurationIndex < g_configurationCount);
+        source = &g_configurations[deviceContext->ConfigurationIndex];
         configuration->base.ConfigurationValue = source->Value;
         configuration->base.NumInterfaces = source->InterfaceCount;
         setting.base.Class    = source->Class;
@@ -299,7 +299,7 @@ UsbGetActiveConfigDescriptor(
 // A read by position, which only the choice between configurations makes.
 enum USBTransferCode
 UsbGetConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ int                         configurationIndex,
     _In_ usb_device_configuration_t* configuration)
 {
@@ -307,7 +307,7 @@ UsbGetConfigDescriptor(
     static usb_device_interface_t         interface;
     const struct __TestConfiguration*     source;
 
-    CHECK(deviceContext->device_address == 5);
+    CHECK(deviceContext->DeviceAddress == 5);
     CHECK(configurationIndex >= 0 && configurationIndex < g_configurationCount);
     CHECK(g_readCount < TEST_READS_MAX);
     g_readPositions[g_readCount++] = (uint8_t)configurationIndex;
@@ -323,8 +323,8 @@ UsbGetConfigDescriptor(
     // A real read stores the length when the position is the selected one,
     // which is position 0 during the choice. usbd must clear it before it
     // reads the configuration it picked.
-    if (configurationIndex == deviceContext->configuration_index) {
-        deviceContext->configuration_length = 32;
+    if (configurationIndex == deviceContext->ConfigurationIndex) {
+        deviceContext->ConfigurationLength = 32;
     }
     memset(&setting, 0, sizeof(setting));
     configuration->base.ConfigurationValue = source->Value;
@@ -342,7 +342,7 @@ void UsbFreeConfigDescriptor(_In_ usb_device_configuration_t* configuration) { (
 
 enum USBTransferCode
 UsbSetConfiguration(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   configurationIndex)
 {
     (void)deviceContext;
@@ -350,18 +350,26 @@ UsbSetConfiguration(
     return __Answer(STEP_SET_CONFIGURATION);
 }
 
-uuid_t
+oserr_t
 DeviceRegister(
-    _In_ Device_t*    device,
-    _In_ unsigned int flags)
+    _InOut_   Device_t*    device,
+    _In_      unsigned int flags,
+    _Out_Opt_ uuid_t*      deviceIdOut)
 {
     (void)flags;
     g_calls[STEP_REGISTRATION]++;
     // The class driver gets the class in the subclass field and the position
     // of the selected configuration in the device context.
     g_registeredSubclass = device->Subclass;
-    g_registeredPosition = ((UsbDevice_t*)device)->DeviceContext.configuration_index;
-    return g_failAt == STEP_REGISTRATION ? UUID_INVALID : 100;
+    g_registeredPosition = ((UsbDevice_t*)device)->DeviceContext.ConfigurationIndex;
+    if (g_failAt == STEP_REGISTRATION) {
+        return OS_EUNKNOWN;
+    }
+    device->Id = 100;
+    if (deviceIdOut != NULL) {
+        *deviceIdOut = 100;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -381,9 +389,9 @@ DeviceUnregister(
 oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
-    CHECK(controllerId == 10 && device->port_address == 3);
+    CHECK(controllerId == 10 && device->PortAddress == 3);
     g_detaches++;
     strcat(g_removal, "D");
     return g_detachStatus;
@@ -697,7 +705,7 @@ __TestRemoval(void)
 static void
 __TestReplacedDevice(void)
 {
-    UsbPortDevice_t     device = { .Base = { .device_address = 5, .port_address = 3 } };
+    UsbPortDevice_t     device = { .Base = { .DeviceAddress = 5, .PortAddress = 3 } };
     UsbPort_t           port = { .Address = 3, .Connected = 1, .Enabled = 1, .Device = &device };
     USBPortDescriptor_t status = { .Connected = 1, .Enabled = 1, .Speed = USBSPEED_SUPER };
 

@@ -154,7 +154,7 @@ BufferPoolOffset(
 void
 UsbTransferInitialize(
     _In_ USBTransfer_t*             transfer,
-    _In_ usb_device_context_t*      device,
+    _In_ UsbDeviceContext_t*      device,
     _In_ usb_endpoint_descriptor_t* endpoint,
     _In_ enum USBTransferType       type,
     _In_ enum USBTransferDirection  direction,
@@ -184,7 +184,7 @@ __CommandEnd(
 // a status block ends each command. Every transfer of a flush has its time limit.
 oserr_t
 UsbTransferQueue(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
     _In_  uint32_t              timeoutMs,
     _Out_ enum USBTransferCode* transferResultOut,
@@ -256,7 +256,7 @@ UsbTransferQueue(
 
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -278,7 +278,7 @@ UsbExecutePacket(
 
 enum USBTransferCode
 UsbClearFeature(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -292,7 +292,7 @@ UsbClearFeature(
 
 oserr_t
 UsbEndpointReset(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               endpointAddress)
 {
     (void)deviceContext;

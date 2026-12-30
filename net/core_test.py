@@ -4148,11 +4148,11 @@ def build(name, sources, directory, sanitizers, replacements=None):
                "-g", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
                "-fsanitize=" + sanitizers, "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
                "-DSERVICEAPI=", "-DSERVICEABI=", "-DNET_CORE_TEST_HOOKS"]
-    # testing/net/include comes first, so its ddk/utils.h replaces the one of
+    # testing/net/include comes first, so its os/syslog.h replaces the one of
     # the DDK. The other DDK headers the sources use (ddk/byteorder.h) build
     # on the host as they are.
     includes = ["testing/net/include", "testing/include", "testing/net",
-                "services/netd", "services/netd/stack", "librt/libos/include", "librt/libddk/include", "librt/libds/include"]
+                "services/netd", "services/netd/stack", "librt/libos/include", "librt/libddk/system/include", "librt/libds/include"]
     if sanitizers == "thread":
         # The C library mutexes are invisible to ThreadSanitizer, so tests that
         # run under it use wrappers around pthread.

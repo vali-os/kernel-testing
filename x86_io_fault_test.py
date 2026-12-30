@@ -69,7 +69,7 @@ def compile_flags():
     for include in ('testing/include', 'kernel/include', 'kernel/arch/x86/cpu/include',
                     'kernel/arch/x86/memory/include', 'kernel/arch/x86/descriptors/include',
                     'kernel/arch/x86/exceptions',
-                    'boot/include', 'librt/libos/include', 'librt/libddk/include',
+                    'boot/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include'):
         flags += ['-I', str(ROOT / include)]
     return flags

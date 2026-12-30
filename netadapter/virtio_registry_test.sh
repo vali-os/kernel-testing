@@ -22,7 +22,7 @@ done
 # descriptors, which the shared include path replaces with stubs.
 includes=(testing/ethernet/include testing/netadapter/include testing/include
           librt/libos/include librt/libgracht/include
-          librt/libddk/include librt/libds/include)
+          librt/libddk/system/include librt/libds/include)
 flags=()
 for include in "${includes[@]}"; do
     flags+=("-I$root/$include")

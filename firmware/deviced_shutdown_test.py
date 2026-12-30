@@ -245,7 +245,7 @@ def main():
                  "-g", "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in (
             "kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-            "librt/libfdt/include", "librt/libddk/include", "librt/libds/include",
+            "librt/libfdt/include", "librt/libddk/system/include", "librt/libds/include",
             "librt/libgracht/include", "librt/libacpi/source/include", "librt/libyaml/include",
             "librt/libusb/include", "services/deviced", "services/deviced/include",
             "services/deviced/core")]

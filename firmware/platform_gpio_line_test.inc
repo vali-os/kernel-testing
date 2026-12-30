@@ -6,7 +6,7 @@
  * reg-line and lined@6800 of platform_fixtures.py (gpio_lines).
  */
 
-#include <ddk/devices/gpio-line.h>
+#include <ddk/devices/gpio_line.h>
 
 // The line of lined@6800 that the request names.
 static DeviceGpioLine_t

@@ -56,7 +56,7 @@ def main():
                       'librt/libacpi/source/include', 'librt/libfdt/include']:
         flags += ['-I' + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
-    for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+    for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
         flags += ['-isystem', str(ROOT / directory)]
     with tempfile.TemporaryDirectory(prefix='vali-firmware-tables-') as temporary:
         binary = Path(temporary) / 'firmware-tables'

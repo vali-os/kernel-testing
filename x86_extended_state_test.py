@@ -60,7 +60,7 @@ INCLUDES = ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/me
             'kernel/arch/x86/console/include', 'kernel/arch/x86/interrupts/apic/include',
             'kernel/arch/x86/interrupts/pic/include', 'kernel/arch/x86/exceptions',
             'boot/include', 'librt/libc/include',
-            'librt/libos/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+            'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
             'librt/libacpi/source/include')
 TIMEOUT = 30
 

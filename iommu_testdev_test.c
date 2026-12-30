@@ -32,8 +32,8 @@
 #include <string.h>
 #include <threads.h>
 
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <os/shm.h>
 

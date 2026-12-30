@@ -58,7 +58,7 @@ for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'l
                   'librt/libfdt/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
 FLAGS += arm64_modules.include_flags() + x86_modules.include_flags('memory')
-for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 
 # The flags and sources of each build. The first source is the test.
@@ -81,7 +81,7 @@ DEVICEIO_FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-fms-extensions', 
                   '-Wno-macro-redefined', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
                   '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
 for directory in ['kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-                  'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+                  'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
                   'librt/libacpi/source/include']:
     DEVICEIO_FLAGS += ['-I' + str(ROOT / directory)]
 

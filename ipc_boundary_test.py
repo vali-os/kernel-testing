@@ -33,7 +33,7 @@ def build_and_run(directory, sync_source, check):
     command += ["-I" + str(ROOT / path) for path in
                 ("testing/include", "kernel/include", "librt/libos/include")]
     command += ["-isystem" + str(ROOT / path) for path in
-                ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
     command += [str(ROOT / "testing/ipc_boundary_test.c"), str(ROOT / "kernel/api/memory.c"), str(sync_source)]
     command += ["-Wl,--gc-sections", "-o", str(Path(directory) / "test")]
     subprocess.run(command, check=True)

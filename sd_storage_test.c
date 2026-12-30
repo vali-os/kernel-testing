@@ -45,11 +45,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/dma.h>
-#include <ddk/utils.h>
+#include <ddk/dma/dma.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <gracht/server.h>
-#include <ddk/storage-transfer.h>
+#include <ddk/storage/transfer.h>
 #include <os/shm.h>
 #include <ctt_storage_service_server.h>
 #include <sys_storage_service_client.h>

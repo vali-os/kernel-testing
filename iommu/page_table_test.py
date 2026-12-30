@@ -51,7 +51,7 @@ def host_run(output, mutation=None):
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / "testing/iommu/page_table_test.c", output / TABLE, output / FORMAT,
                output / IOMMU / "memory.c", ROOT / "kernel/components/memory.c",
@@ -80,7 +80,7 @@ def compile_target(output):
         if arch == "aarch64":
             flags += ["-march=armv8-a", "-mno-outline-atomics"]
         for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                          "librt/libddk/include", "librt/libds/include"):
+                          "librt/libddk/system/include", "librt/libds/include"):
             flags += ["-I" + str(ROOT / directory)]
         subprocess.run(flags + ["-c", str(ROOT / TABLE), "-o", str(output / "page-table.obj")], check=True)
         # The header must compile by itself under the production target ABI.

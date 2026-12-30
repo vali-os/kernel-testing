@@ -372,6 +372,7 @@ __Platform(uuid_t parent, const char* compatibles, unsigned int length)
     PlatformDevice_t* device = calloc(1, sizeof(*device));
 
     CHECK(device != NULL);
+    device->Base.Kind = DeviceDescriptionPlatform;
     device->Base.Length = sizeof(*device);
     device->Base.ParentId = parent;
     device->Base.Identification.Description = strdup("firmware child");
@@ -427,6 +428,7 @@ __Acpi(uuid_t parent, uint32_t flags)
     AcpiDevice_t*     device = calloc(1, sizeof(*device));
 
     CHECK(device != NULL);
+    device->Base.Kind = DeviceDescriptionAcpi;
     device->Base.Length = sizeof(*device);
     device->Base.ParentId = parent;
     device->Base.Identification.Description = strdup("\\_SB_.USB3");
@@ -548,6 +550,7 @@ __RegisterMatchingBus(
     struct DmDeviceRegistration registration = { .Kind = DmDeviceDescriptionBus };
 
     CHECK(device != NULL);
+    device->Base.Kind = DeviceDescriptionBus;
     device->Base.Length = sizeof(*device);
     device->Base.VendorId = 0x1234;
     device->Base.ProductId = productId;

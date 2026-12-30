@@ -12,7 +12,7 @@ $flags = @("--target=$Target", '-fuse-ld=lld', '-std=c11', '-fms-extensions',
     '-ffunction-sections', '-fdata-sections', '-Wl,/opt:ref', '-llegacy_stdio_definitions')
 if ($AddressSanitizer) { $flags += @('-fsanitize=address', '-g') }
 foreach ($include in @('services/deviced', 'services/deviced/include', 'librt/libc/include', 'librt/libos/include',
-    'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libusb/include',
+    'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libusb/include',
     'build/windows/protocols')) {
     $flags += @('-I', (Join-Path $root $include))
 }

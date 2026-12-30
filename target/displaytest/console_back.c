@@ -17,7 +17,7 @@
  * Display board test, the console-back mode (console_back.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "console_back.h"

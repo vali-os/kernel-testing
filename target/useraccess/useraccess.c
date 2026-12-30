@@ -53,8 +53,8 @@
  *   useraccess: FAIL <count> of <count> parts   (the last line)
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <ioset.h>
 #include <os/futex.h>

@@ -22,7 +22,7 @@ flags = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'librt/libacpi/source/include']:
     flags += ['-I' + str(ROOT / directory)]
-for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 # deviced's environment.
 DEVICED_FLAGS = ['-I' + str(ROOT / 'services/deviced'), '-I' + str(ROOT / 'services/deviced/include'),

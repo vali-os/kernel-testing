@@ -5,7 +5,7 @@
  */
 #include "fake.h"
 #include "registry_send.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <stdatomic.h>
 #include <string.h>

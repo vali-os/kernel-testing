@@ -17,7 +17,7 @@
  * Display board test, the session-end mode (session_end.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 

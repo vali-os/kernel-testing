@@ -18,7 +18,7 @@
  * - See memory_host.h.
  */
 
-#include <ddk/video.h>
+#include <ddk/system/video.h>
 #include <os/grants.h>
 #include <os/memory.h>
 #include <os/shm.h>

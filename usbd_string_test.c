@@ -20,12 +20,12 @@ OSSysLogWrite(
 
 enum USBTransferCode
 UsbGetStringDescriptor(
-    _In_  usb_device_context_t* device,
+    _In_  UsbDeviceContext_t* device,
     _In_  size_t language,
     _In_  size_t index,
     _Out_ mstring_t** result)
 {
-    CHECK(device->device_address == 5 && language == USB_LANGUAGE_ENGLISH);
+    CHECK(device->DeviceAddress == 5 && language == USB_LANGUAGE_ENGLISH);
     CHECK(index != 0 && g_calls < 4);
     g_indexes[g_calls++] = index;
     if (g_failures != 0) {
@@ -41,7 +41,7 @@ main(void)
 {
     UsbPortDevice_t device = { 0 };
 
-    device.Base.device_address = 5;
+    device.Base.DeviceAddress = 5;
     CHECK(__GetDeviceIdentification(&device) == OS_EOK);
     CHECK(g_calls == 0 && device.Manufacturer == NULL && device.Product == NULL && device.Serial == NULL);
 

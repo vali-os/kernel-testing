@@ -41,7 +41,7 @@ with tempfile.TemporaryDirectory(prefix='vali-hid-common-') as directory:
             '-D__time64_t=int64_t', '-fms-extensions', '-Wno-macro-redefined',
             '-Werror=implicit-function-declaration', '-I' + str(poison)]
     base += ['-I' + str(ROOT / path) for path in
-             ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/include', 'librt/libddk/hid/include')]
+             ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/system/include', 'librt/libddk/hid/include')]
     for source in SOURCES:
         subprocess.run(base + ['-c', str(CORE / source), '-o', str(Path(directory) / (source + '.o'))],
                        check=True)

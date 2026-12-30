@@ -340,7 +340,7 @@ def build_program(build, work, arguments, log, program=PROGRAMS[DEFAULT_PROGRAM]
     if program.arguments_define is not None:
         flags.append(f'-D{program.arguments_define}="{arguments}"')
     includes = ['-I' + str(ROOT / path) for path in (
-        'librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+        'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
         'librt/libgracht/include')] + ['-I' + str(build / 'protocols')]
     objects = []
     sources = [program.directory / source for source in program.sources]

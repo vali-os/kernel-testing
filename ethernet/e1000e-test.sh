@@ -26,7 +26,7 @@ flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=200809L
        -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
        -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/ethernet/include testing/netadapter/include testing/include librt/libos/include \
-               librt/libgracht/include librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
+               librt/libgracht/include librt/libddk/system/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done
 flags+=(-isystem "$temporary" -idirafter "$root/librt/libc/include")
@@ -99,10 +99,10 @@ check_fast_handler() {
             # COFF puts an underscore in front of C symbols on i386.
             symbol=_E1000eFastInterrupt
         fi
-        for include in libc libos libddk libds libgracht; do
+        for include in libc libos libds libgracht; do
             target+=(-I "$root/librt/$include/include")
         done
-        target+=(-I "$root/librt/libddk/eth/include")
+        target+=(-I "$root/librt/libddk/system/include" -I "$root/librt/libddk/eth/include")
         "$compiler" "${target[@]}" -c "$1/interrupt.c" -o "$object"
         body=$(llvm-objdump -d -r --disassemble-symbols="$symbol" "$object" | sed "1,/<$symbol>:/d")
         size=$(printf '%s\n' "$body" | grep -cE '^ *[0-9a-f]+:.*[0-9a-f]{2}' || true)

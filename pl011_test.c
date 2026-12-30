@@ -42,11 +42,11 @@
 
 #include <ddk/devices/clock.h>
 #include <ddk/devices/device.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <gracht/server.h>
 #include <io.h>

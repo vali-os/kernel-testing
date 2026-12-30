@@ -40,7 +40,7 @@
  * in every build.
  */
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 // internet.h declares struct in_addr, which bits.h uses.
 #include <inet/internet.h>

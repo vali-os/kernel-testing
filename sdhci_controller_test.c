@@ -2754,6 +2754,7 @@ __TestPciBoard(void)
     // A device that is not on PCI.
     __Reset();
     __AddBar(0, 0x100, true);
+    g_device.Base.Kind = DeviceDescriptionBase;
     g_device.Base.Length = sizeof(Device_t);
     assert(__PrepareSlot(0, &controller) == OS_ENOTSUPPORTED);
     assert(__Count(EventIoctl) == 0);

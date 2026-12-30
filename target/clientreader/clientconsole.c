@@ -29,7 +29,7 @@
  * builds it.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/memory.h>
 #include <os/services/lookup.h>

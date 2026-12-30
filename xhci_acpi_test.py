@@ -70,7 +70,7 @@ def flags(directory):
               '-Wno-macro-redefined', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g',
               '-I' + str(directory)]
     for include in ('librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-                    'librt/libos/include', 'librt/libddk/include', 'librt/libddk/usb-hci/include', 'librt/libds/include',
+                    'librt/libos/include', 'librt/libddk/system/include', 'librt/libddk/usb-hci/include', 'librt/libds/include',
                     'librt/libgracht/include', 'librt/libacpi/source/include', 'services/deviced',
                     'services/deviced/include', 'librt/libusb/include'):
         result.append('-I' + str(ROOT / include))

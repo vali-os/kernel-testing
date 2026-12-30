@@ -38,7 +38,7 @@
 #include <arm64/iort.h>
 #include "../../kernel/arch/aarch64/firmware/acpi/tables.h"
 #include <arm64/smmu-discovery.h>
-#include <ddk/pci/mcfg.h>
+#include <pci-mcfg.h>
 #include <log.h>
 #include <dirent.h>
 #include <stdarg.h>
@@ -452,7 +452,7 @@ __ReadMcfg(void)
         printf("  MCFG  missing\n");
         return;
     }
-    status = __PciValidateMcfg((const void*)table->Bytes, table->Length);
+    status = PciValidateMcfg((const void*)table->Bytes, table->Length);
     printf("  MCFG  %s (%u)\n", status == OS_EOK ? "accepted" : "REFUSED", status);
     if (table->Length < sizeof(ACPI_TABLE_MCFG)) {
         return;

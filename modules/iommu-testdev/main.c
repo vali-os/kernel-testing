@@ -17,9 +17,9 @@
  */
 
 #include "device.h"
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/bus.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <ctt_driver_service_server.h>
 

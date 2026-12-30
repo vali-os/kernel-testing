@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ('contracts/netadapter', 'contracts/driver', 'device', 'file', 'process', 'storage',
              'contracts/filesystem', 'contracts/usbhost', 'contracts/usbhub', 'contracts/storage')
 INCLUDES = ('testing/ethernet/include', 'testing/netadapter/include', 'testing/include', 'librt/libos/include',
-            'librt/libgracht/include', 'librt/libddk/include', 'librt/libddk/eth/include', 'librt/libds/include', 'librt/libusb/include')
+            'librt/libgracht/include', 'librt/libddk/system/include', 'librt/libddk/eth/include', 'librt/libds/include', 'librt/libusb/include')
 FLAGS = ['-std=c11', '-fms-extensions', '-DVALI', '-DMOLLENOS', '-D_POSIX_C_SOURCE=200809L',
          '-DSERVICEAPI=static inline', '-DSERVICEABI=', '-Wall', '-Wextra', '-Werror',
          '-Wno-unused-function', '-Wno-unused-parameter', '-Wno-sign-compare', '-Wno-ignored-attributes',

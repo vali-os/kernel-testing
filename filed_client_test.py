@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-client-') as directory:
              '-fno-sanitize-recover=all', '-mllvm', '-asan-globals=0', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libusb/include', 'librt/libgracht/include')]
+               'librt/libddk/system/include', 'librt/libusb/include', 'librt/libgracht/include')]
     binary = str(output / 'test')
     command = flags + [str(ROOT / 'testing/filed_client_test.c'), '-o', binary]
     environment = dict(os.environ)

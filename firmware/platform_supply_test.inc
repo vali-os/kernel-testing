@@ -9,7 +9,7 @@
  */
 
 #include <ddk/devices/clock.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/supply.h>
 
 // Defined in platform_bus_test.c, after this file.
@@ -146,7 +146,7 @@ __SupplyValidation(struct PlatformEntry* powered)
     // Only the assigned driver may call, before or after preparation.
     g_ioctlPrincipal = 2;
     CHECK(DeviceSupplyManage(powered->DeviceId, "vdd") == OS_EPERMISSIONS);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EPERMISSIONS);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EPERMISSIONS);
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, &hz) == OS_EPERMISSIONS);
     CHECK(DeviceClockSetMinRate(powered->DeviceId, 0, 1000, &hz) == OS_EPERMISSIONS);
     CHECK(DeviceClockSetMinRate(powered->DeviceId, 1, 1000, &hz) == OS_EPERMISSIONS);
@@ -154,7 +154,7 @@ __SupplyValidation(struct PlatformEntry* powered)
 
     // Everything except the opt-out needs a prepared device. A supply the
     // device does not name is unknown, and so is a parent's or another node's.
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EBUSY);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EBUSY);
     CHECK(DeviceSupplyGetVoltage(powered->DeviceId, "vdd", &microvolts) == OS_EBUSY);
     CHECK(DeviceSupplySetVoltage(powered->DeviceId, "vdd", 3300000) == OS_EBUSY);
     CHECK(DeviceClockGetRate(powered->DeviceId, 0, &hz) == OS_EBUSY);
@@ -437,24 +437,24 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
 
     // vio has an active-high enable line and a start-up time.
     start = g_fakeNow;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vio", 1) == OS_EOK);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vio", true) == OS_EOK);
     CHECK(g_fakeController.Lines[13] == 1 && __ElapsedUs(&start) == 2000);
 
     // vlow is boot-on and believed on. Switching it off sets the direction of
     // its active-low line with the off level, which is high.
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", 0) == OS_EOK);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", false) == OS_EOK);
     CHECK(g_fakeController.Directions[11] == DM_GPIO_OUTPUT && g_fakeController.Lines[11] == 1);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", 1) == OS_EOK && g_fakeController.Lines[11] == 0);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vlow", true) == OS_EOK && g_fakeController.Lines[11] == 0);
 
     // A supply without an enable line cannot be switched off.
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vaux", 0) == OS_ENOTSUPPORTED);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vaux", 1) == OS_EOK);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vaux", false) == OS_ENOTSUPPORTED);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vaux", true) == OS_EOK);
 
     // Shared vdd: it stays on while either device needs it.
     CHECK(__Stage(shared, DevicePrepare) == OS_EOK);
     CHECK(__Stage(shared, DeviceStop) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__Stage(shared, DevicePrepare) == OS_EOK);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__Stage(shared, DeviceStop) == OS_EOK && g_fakeController.Lines[10] == 0);
 
     // While the GPIO driver has not answered the request that switches vdd on,
@@ -462,9 +462,9 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     g_otherSupplyBus = powered->Bus;
     g_otherSupplyUses = 0;
     g_duringDriverCall = __UseOtherSupply;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(g_otherSupplyUses == 1 && g_duringDriverCall == NULL);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EOK && g_fakeController.Lines[10] == 0);
 
     // Back on: the off-on delay since the switch-off, then the start-up time.
     // Both are waited out with only the lock of this regulator held. The GPIO
@@ -472,26 +472,26 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     start = g_fakeNow;
     g_regulatorSleepLock = &__RegulatorNamed(powered->Bus, "reg-switched")->OperationLock;
     g_regulatorSleeps = 0;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(g_regulatorSleeps == 2);
     g_regulatorSleepLock = NULL;
     CHECK(__ElapsedUs(&start) == 21000);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK);
 
     // A GPIO error reaches the driver, and the supply stays as it was.
     g_fakeController.Result = OS_EDEVFAULT;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EDEVFAULT);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EDEVFAULT);
     g_fakeController.Result = OS_EOK;
     CHECK(g_fakeController.Lines[10] == 1);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EOK && g_fakeController.Lines[10] == 0);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK && g_fakeController.Lines[10] == 1);
 
     // The clock cannot be read right after vdd went off. The first read
     // belongs to the GPIO request, the second one takes the off time. The
     // line is off, so the switch succeeds and the device's request to have
     // vdd on is gone.
     g_fakeClockFailIn = 2;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EOK && g_fakeController.Lines[10] == 0);
     CHECK(g_fakeClockFailIn == 0);
     CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 0);
 
@@ -499,17 +499,17 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     // whole off-on delay and then the start-up time, however much time passed.
     g_fakeNow.tv_sec += 1;
     start = g_fakeNow;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__ElapsedUs(&start) == 21000);
 
     // The clock cannot be read when the start-up time of vdd begins. The
     // reads are the off-on delay, the GPIO request and then the start-up
     // deadline. The line was driven on, so it goes back off, and no request
     // to have vdd on is counted.
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 0) == OS_EOK && g_fakeController.Lines[10] == 0);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", false) == OS_EOK && g_fakeController.Lines[10] == 0);
     g_fakeNow.tv_sec += 1;
     g_fakeClockFailIn = 3;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EUNKNOWN);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EUNKNOWN);
     CHECK(g_fakeClockFailIn == 0 && g_fakeController.Lines[10] == 0);
     CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OutputState == DmRegulatorOutputDrivenOff);
     CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 0);
@@ -517,7 +517,7 @@ __SupplySwitching(struct PlatformEntry* powered, struct PlatformEntry* shared)
     // The retry waits the off-on delay from that switch-off, then the whole
     // start-up time.
     start = g_fakeNow;
-    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", 1) == OS_EOK && g_fakeController.Lines[10] == 1);
+    CHECK(DeviceSupplySetState(powered->DeviceId, "vdd", true) == OS_EOK && g_fakeController.Lines[10] == 1);
     CHECK(__ElapsedUs(&start) == 21000);
     CHECK(__RegulatorNamed(powered->Bus, "reg-switched")->OnRequests == 1);
 }
@@ -729,19 +729,19 @@ __SupplyPi4(struct PlatformBus* bus)
     g_fakeController.Result = OS_ENOTSUPPORTED;
     CHECK(DeviceSupplyGetVoltage(emmc->DeviceId, "vqmmc", &microvolts) == OS_EDEVFAULT);
     CHECK(DeviceSupplySetVoltage(emmc->DeviceId, "vqmmc", 3300000) == OS_EDEVFAULT);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 0) == OS_EDEVFAULT);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EDEVFAULT);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", false) == OS_EDEVFAULT);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", true) == OS_EDEVFAULT);
     CHECK(DeviceClockGetRate(emmc->DeviceId, 0, &hz) == OS_EDEVFAULT);
     CHECK(DeviceClockSetMinRate(emmc->DeviceId, 0, 200000000, &hz) == OS_EDEVFAULT);
     CHECK(g_fakeController.GpioRequests == requests + 4);
 
     // The always-on I/O regulator sends no request and still says it cannot
     // be switched off.
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", 0) == OS_ENOTSUPPORTED);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", false) == OS_ENOTSUPPORTED);
     CHECK(g_fakeController.GpioRequests == requests + 4);
     g_fakeController.Result = OS_ETIMEOUT;
     CHECK(DeviceClockSetMinRate(emmc->DeviceId, 0, 200000000, &hz) == OS_ETIMEOUT);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_ETIMEOUT);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", true) == OS_ETIMEOUT);
     CHECK(DeviceSupplySetVoltage(emmc->DeviceId, "vqmmc", 3300000) == OS_ETIMEOUT);
     g_fakeController.Result = OS_EOK;
     CHECK(g_fakeController.Directions[4] == 0 && g_fakeController.Directions[6] == 0);
@@ -752,14 +752,14 @@ __SupplyPi4(struct PlatformBus* bus)
     CHECK(g_fakeController.Directions[4] == DM_GPIO_OUTPUT && g_fakeController.Lines[4] == 0);
     CHECK(__ElapsedUs(&start) == 5000);
     CHECK(DeviceSupplyGetVoltage(emmc->DeviceId, "vqmmc", &microvolts) == OS_EOK && microvolts == 3300000);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", 0) == OS_ENOTSUPPORTED);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vqmmc", false) == OS_ENOTSUPPORTED);
 
     // Card power: line 6 high. A power cycle has no delays in this tree.
     start = g_fakeNow;
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EOK);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", true) == OS_EOK);
     CHECK(g_fakeController.Directions[6] == DM_GPIO_OUTPUT && g_fakeController.Lines[6] == 1);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 0) == OS_EOK && g_fakeController.Lines[6] == 0);
-    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", 1) == OS_EOK && g_fakeController.Lines[6] == 1);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", false) == OS_EOK && g_fakeController.Lines[6] == 0);
+    CHECK(DeviceSupplySetState(emmc->DeviceId, "vmmc", true) == OS_EOK && g_fakeController.Lines[6] == 1);
     CHECK(__ElapsedUs(&start) == 0);
     CHECK(DeviceSupplyGetVoltage(emmc->DeviceId, "vmmc", &microvolts) == OS_EOK && microvolts == 3300000);
 

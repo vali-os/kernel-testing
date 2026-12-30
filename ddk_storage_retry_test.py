@@ -23,8 +23,8 @@ with tempfile.TemporaryDirectory(prefix='vali-ddk-storage-retry-') as directory:
                '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                '-I' + directory]
     command += ['-I' + str(ROOT / path) for path in
-                ('testing/include', 'librt/libos/include', 'librt/libddk/include',
-                 'librt/libgracht/include')]
+                ('testing/include', 'librt/libos/include', 'librt/libddk/system/include',
+                 'librt/libddk/storage/include', 'librt/libgracht/include')]
     command += ['-idirafter', str(ROOT / 'librt/libc/include')]
     binary = str(output / 'test')
     command += [str(ROOT / 'testing/ddk_storage_retry_test.c'), '-o', binary]

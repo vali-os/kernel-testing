@@ -103,7 +103,7 @@ def build(directory, sanitizer, source):
                "-fms-extensions", "-DMOLLENOS", "-DVALI", "-D__LIBDS_KERNEL__", "-DKERNELAPI=", "-DKERNELABI=",
                "-DSERVICEAPI=", "-DSERVICEABI=", "-DNDEBUG", "-Wno-macro-redefined", "-g", "-O1", "-pthread",
                *sanitizer, "-fno-sanitize-recover=all", f'-DSCHEDULER_SOURCE="{source.as_posix()}"']
-    for include in ("kernel/include", "boot/include", "librt/libos/include", "librt/libddk/include",
+    for include in ("kernel/include", "boot/include", "librt/libos/include", "librt/libddk/system/include",
                     "librt/libds/include", "librt/libgracht/include", "librt/libacpi/source/include"):
         command += ["-I", str(ROOT / include)]
     # The host's own headers come first, as the test uses pthreads.

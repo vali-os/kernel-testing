@@ -71,8 +71,9 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-vfs-move-') as directory:
     flags += ['-fno-sanitize=alignment']
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
-               'librt/libusb/include', 'librt/libddk/include', 'librt/libds/include',
-               'librt/libgracht/include')]
+               'librt/libusb/include', 'librt/libddk/system/include',
+               'librt/libddk/fs/include', 'librt/libddk/storage/include',
+               'librt/libds/include', 'librt/libgracht/include')]
     flags += ['-I' + str(output / 'libc-internal')]
     binary = str(output / 'test')
 

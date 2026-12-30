@@ -1,4 +1,4 @@
-// A fake of the GPIO line request (ddk/devices/gpio-line.h) and of the job
+// A fake of the GPIO line request (ddk/devices/gpio_line.h) and of the job
 // sleep, for the Ethernet driver tests that run the real reset pulse
 // (librt/libddk/eth/firmware-reset.c). Each call is recorded in order, so
 // a test can check the order of the line levels against the waits.
@@ -6,7 +6,7 @@
 #ifndef __TESTING_ETHERNET_RESET_FAKE_H__
 #define __TESTING_ETHERNET_RESET_FAKE_H__
 
-#include <ddk/devices/gpio-line.h>
+#include <ddk/devices/gpio_line.h>
 
 enum ResetFakeCall {
     // DeviceGpioLineSetOutput. Value is the level.

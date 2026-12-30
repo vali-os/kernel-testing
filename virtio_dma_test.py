@@ -10,7 +10,7 @@ parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
 with tempfile.TemporaryDirectory(prefix='virtio-dma-') as directory:
     includes = ['testing/netadapter/include', 'testing/include', 'testing', 'librt/libddk/virtio/include',
-                'librt/libos/include', 'librt/libgracht/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libusb/include',
+                'librt/libos/include', 'librt/libgracht/include', 'librt/libddk/system/include', 'librt/libds/include', 'librt/libusb/include',
                 ]
     for service in ("device", "storage", "process", "file", "contracts/filesystem", "contracts/usbhost", "contracts/driver", "contracts/storage"):
         subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),

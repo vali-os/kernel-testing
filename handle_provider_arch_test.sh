@@ -7,7 +7,7 @@ trap 'rm -rf "$output"' EXIT
 compiler=${VALI_CLANG:-/usr/local/valicc/bin/clang}
 includes=()
 for include in kernel/include boot/include librt/libc/include librt/libos/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include \
                librt/libfdt/include librt/libacpi/source/include; do
     includes+=(-I "$root/$include")
 done

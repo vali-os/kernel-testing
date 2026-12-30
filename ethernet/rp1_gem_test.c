@@ -12,7 +12,7 @@
 #include "../../modules/eth/rp1-gem/rp1-gem.h"
 #include <ddk/devices/clock.h>
 #include <ddk/devices/platform.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/time.h>
 #include <stdbool.h>
 
@@ -374,7 +374,7 @@ oserr_t
 DeviceFirmwareNodeFlag(
     _In_  const DeviceFirmwareNode_t* node,
     _In_  const char*                 name,
-    _Out_ uint32_t*                   present)
+    _Out_ bool*                       present)
 {
     uint32_t       length;
     const uint8_t* value = DeviceFirmwareNodeProperty(node, name, &length);
@@ -999,6 +999,7 @@ __ResetFixture(void)
     __ResetModel();
     memset(&g_device, 0, sizeof(g_device));
     g_device.Base.Id = 7;
+    g_device.Base.Kind = DeviceDescriptionPlatform;
     g_device.Base.Length = sizeof(PlatformDevice_t);
     g_device.Version = PLATFORM_DEVICE_VERSION;
     g_device.CompatibleLength = sizeof(compatibles);

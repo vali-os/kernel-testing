@@ -57,7 +57,7 @@ def build(directory, replacements=None):
         command += ["-iquote", str((ROOT / source).parent)]
     command += ["-I" + str(ROOT / include) for include in
                 ("testing/net/include", "testing/include", "testing/net", "services/netd", "services/netd/stack",
-                 "librt/libos/include", "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+                 "librt/libos/include", "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include")]
     command.append(str(ROOT / "testing/net/netconfig_test.c"))
     command += [str(replacements.get(source, ROOT / source)) for source in (SERVICE, FORMAT)]
     command += ["-o", str(executable)]
@@ -78,7 +78,7 @@ def build_watcher(directory, replacements=None):
     command += ["-iquote", str((ROOT / QUERY).parent)]
     command += ["-I" + str(ROOT / include) for include in
                 ("testing/net/include", "testing/include", "testing/net", "services/netd/stack", "librt/libos/include",
-                 "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+                 "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include")]
     # Only internal/_utils.h comes from here. Every other header of libc is the host's.
     command += ["-idirafter", str(ROOT / "librt/libc/include")]
     command += [str(ROOT / "testing/net/interface_query_test.c"), "-o", str(executable)]

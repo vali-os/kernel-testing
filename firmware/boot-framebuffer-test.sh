@@ -21,7 +21,7 @@ flags=(-std=c11 -fms-extensions '-DSERVICEAPI=static inline' -DSERVICEABI= -D__t
        -DVALI -Wno-macro-redefined -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined
        -fno-sanitize-recover=all -g)
-for include in librt/libfdt/include librt/libc/include librt/libos/include librt/libddk/include librt/libds/include \
+for include in librt/libfdt/include librt/libc/include librt/libos/include librt/libddk/system/include librt/libds/include \
                librt/libgracht/include services/deviced services/deviced/include; do
     flags+=(-I "$root/$include")
 done

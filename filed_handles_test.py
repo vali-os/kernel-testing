@@ -30,7 +30,7 @@ struct test_tls* __tls_current(void);
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
-               'librt/libusb/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+               'librt/libusb/include', 'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include')]
     binary = str(output / 'test')
     sources = [str(ROOT / p) for p in ('testing/filed_handles_test.c', 'librt/libds/hashtable.c')]
     command = flags + sources + ['-o', binary]

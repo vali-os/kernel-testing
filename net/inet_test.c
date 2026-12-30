@@ -25,7 +25,7 @@
 #include "base/packet/storage.h"
 #include "protocols/tcp/tcp-private.h"
 #include "runtime/protocols.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ds/ds.h>
 #include <os/futex.h>
 #include <pthread.h>

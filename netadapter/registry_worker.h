@@ -23,7 +23,7 @@
 #ifndef __NET_TEST_REGISTRY_WORKER_H__
 #define __NET_TEST_REGISTRY_WORKER_H__
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdlib.h>
 #include <threads.h>
 #include <time.h>

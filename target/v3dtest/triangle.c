@@ -48,7 +48,7 @@
  * The release then lets go of every object in reverse order of creation.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 

@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix='vali-null-stdio-') as directory:
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libc/stdio/core')]
+               'librt/libddk/system/include', 'librt/libc/stdio/core')]
     sources = ['stdio/core/iod_bitmap.c', 'stdio/core/file_stream.c',
                'io/close.c', 'io/write.c', 'io/read.c', 'io/dup.c', 'io/chsize.c',
                'io/isatty.c', 'io/marktty.c', 'io/ioctl.c', 'stdio/fseek.c', 'stdio/ftell.c', 'stdio/rewind.c', 'stdio/fgetpos.c',

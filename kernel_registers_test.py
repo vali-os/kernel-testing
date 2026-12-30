@@ -395,7 +395,7 @@ def check_build(directory):
 
 
 MARK = 'DDK_IRQ_HANDLER'
-MARK_HEADER = 'librt/libddk/include/ddk/interrupts/interrupt.h'
+MARK_HEADER = 'librt/libddk/system/include/ddk/interrupts/interrupt.h'
 
 
 def source_handlers(directory):

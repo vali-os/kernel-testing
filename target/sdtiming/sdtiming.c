@@ -124,9 +124,9 @@
  */
 
 #define __need_minmax
-#include <ddk/service.h>
-#include <ddk/storage-transfer.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <ddk/storage/transfer.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>
 #include <os/grants.h>

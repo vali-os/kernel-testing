@@ -10,7 +10,7 @@ flags=(--target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static
        -O2 -fms-extensions -DMOLLENOS -D_INTEGRAL_MAX_BITS=64
        -DLIBC_KERNEL -D__LIBDS_KERNEL__)
 for include in kernel/include boot/include librt/libc/include librt/libos/include \
-               librt/libddk/include librt/libds/include; do
+               librt/libddk/system/include librt/libds/include; do
     flags+=(-I "$root/$include")
 done
 while IFS= read -r flag; do

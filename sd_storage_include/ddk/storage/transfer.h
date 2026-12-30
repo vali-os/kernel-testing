@@ -14,7 +14,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  *
- * Test stand-in for librt/libddk/include/ddk/storage-transfer.h, used by
+ * Test stand-in for librt/libddk/storage/include/ddk/storage/transfer.h, used by
  * sd_storage_test.c. The real StorageAttachTransfer is a static inline
  * function that talks to the kernel. Here it is an ordinary function that
  * the test defines, so the test can record and script it. The runner puts

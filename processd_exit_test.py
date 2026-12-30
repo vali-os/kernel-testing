@@ -158,7 +158,7 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
              '-DPRIxIN="lx"', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/processd/include', 'librt/libos/include',
-               'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+               'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include')]
     sources = ['testing/processd_exit_test.c', 'services/processd/startup.c',
                'services/processd/debugger/debugger.c', 'librt/libds/hashtable.c']
     binary = output / 'test'

@@ -21,7 +21,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'kernel/arch/x86/descriptors/idt-x64.c'
 INCLUDES = ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/descriptors/include',
-            'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+            'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
             'librt/libds/include', 'librt/libacpi/source/include')
 DOUBLE_FAULT = '        case 8:  { return IDT_IST_INDEX_DBF; };\n'
 

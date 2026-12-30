@@ -226,7 +226,7 @@ MUTATIONS = [
     ('services/deviced/bus/acpi/device.c', '#include <firmware/acpi/evaluate.h>\n',
      '#include <firmware/acpi/evaluate.h>\n#include <firmware/acpi/namespace.h>\n',
      'the bus device includes the namespace header'),
-    ('services/deviced/bus/pci/discovery-acpi.c', '#include <ddk/acpi.h>\n', '#include <ddk/acpi.h>\n#include <acpi.h>\n',
+    ('services/deviced/bus/pci/discovery-acpi.c', '#include <ddk/firmware/acpi/tables.h>\n', '#include <ddk/firmware/acpi/tables.h>\n#include <acpi.h>\n',
      'the PCI code includes ACPICA'),
 ]
 

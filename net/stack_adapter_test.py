@@ -338,7 +338,7 @@ def build(directory, sanitizers, mutated=None, options=()):
     """Build the test. The directory mutated comes first in the include path."""
     includes = ["testing/net/include", "testing/include", "testing", "services/netd", "services/netd/stack",
                 "services/netd/adapters/session", "services/netd/adapters/registry", "librt/libos/include", "librt/libgracht/include",
-                "librt/libddk/include", "librt/libds/include"]
+                "librt/libddk/system/include", "librt/libds/include"]
     sources = ["testing/net/stack_adapter_test.c", "testing/net_shm_mock.c"]
     sources += [f"services/netd/stack/{directory}/{core}.c" for directory, names in STACK.items() for core in names]
     sources += RUNTIME_SOURCES

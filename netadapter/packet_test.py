@@ -176,10 +176,10 @@ with tempfile.TemporaryDirectory(prefix="net-packet-test-") as directory:
     subprocess.run(["python3", str(ROOT / "librt/libgracht/generator/parser.py"),
                     "--service", str(ROOT / "protocols/process.gr"),
                     "--out", directory, "--lang-c"], check=True)
-    # testing/netadapter/log comes first, so its ddk/utils.h replaces the one
+    # testing/netadapter/log comes first, so its os/syslog.h replaces the one
     # of the DDK and the log lines of the session core go to the log capture.
     includes = ["testing/netadapter/log", "testing/include", "testing", "services/netd/adapters/session",
-                "librt/libos/include", "librt/libgracht/include", "librt/libddk/include"]
+                "librt/libos/include", "librt/libgracht/include", "librt/libddk/system/include"]
     sources = ["testing/netadapter/packet_test.c", "testing/net_shm_mock.c", "testing/netadapter/log_capture.c"]
     sources += [f"services/netd/adapters/session/{name}.c" for name in ("session", "buffers", "leases", "batches", "rx", "tx")]
     command = [os.environ.get("CC", "clang"), "-std=c11", "-D_POSIX_C_SOURCE=200809L",

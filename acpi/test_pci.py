@@ -27,7 +27,7 @@ for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                   'services/deviced/include', 'librt/libgracht/include']:
     flags += ['-I' + str(ROOT / directory)]
 flags += arm64_modules.include_flags()
-for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
     flags += ['-isystem', str(ROOT / directory)]
 # deviced's AML code (services/deviced/firmware/acpi), built as for generic
 # AArch64.
@@ -83,7 +83,7 @@ _Static_assert(AcpiPciQueryNode == 4, "node query kind");
         command = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
                    "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-Wall", "-Werror"]
         for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                          "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
+                          "librt/libddk/system/include", "librt/libds/include", "librt/libacpi/source/include",
                           "librt/libfdt/include", "librt/libgracht/include", "services/deviced", "services/deviced/include"):
             command += ["-I" + str(ROOT / directory)]
         sources = [str(source), str(ROOT / "services/deviced/bus/pci/dma.c"),

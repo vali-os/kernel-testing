@@ -30,7 +30,7 @@ def run_host_test(name, header, sources, extra_flags=(), *, mutation=None, repla
         # SHM's private header and the DDK barriers pull these in. Their own
         # warnings are not under test.
         flags += ["-isystem" + str(ROOT / path) for path in
-                  ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                  ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
         # A separate translation unit catches accidental reliance on include order.
         header_source = output / "header.c"
         header_source.write_text("#include <" + header + ">\n")

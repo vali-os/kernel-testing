@@ -24,8 +24,8 @@
 #include <os/handle.h>
 #include <string.h>
 #ifndef NETADAPTER_FAKE_HOST_TEST
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <gracht/link/vali.h>
 #include <io.h>
 #include <internal/_utils.h>

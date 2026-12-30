@@ -51,8 +51,8 @@
  * the guest.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <errno.h>
 // internet.h declares struct in_addr, which bits.h uses.
 #include <inet/internet.h>

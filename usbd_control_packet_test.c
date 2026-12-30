@@ -132,7 +132,7 @@ UsbCoreControllerReleaseAddress(
 // The first 8 bytes of the device descriptor, read at address zero.
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -142,8 +142,8 @@ UsbExecutePacket(
     _In_ void*                 buffer)
 {
     (void)direction; (void)type; (void)valueLow; (void)index;
-    CHECK(deviceContext->device_address == 0 && valueHigh == USB_DESCRIPTOR_DEVICE && length == 8);
-    CHECK(g_speed < USBSPEED_SUPER && deviceContext->device_mps == 64);
+    CHECK(deviceContext->DeviceAddress == 0 && valueHigh == USB_DESCRIPTOR_DEVICE && length == 8);
+    CHECK(g_speed < USBSPEED_SUPER && deviceContext->DeviceMps == 64);
     g_initialReads++;
     ((usb_device_descriptor_t*)buffer)->MaxPacketSize = g_initialValue;
     return USBTRANSFERCODE_SUCCESS;
@@ -153,15 +153,15 @@ UsbExecutePacket(
 // Address Device and refuses a size that does not fit the speed.
 enum USBTransferCode
 UsbSetAddress(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   address)
 {
-    uint16_t size = deviceContext->device_mps;
+    uint16_t size = deviceContext->DeviceMps;
 
     CHECK(address == 1);
     g_addressSteps++;
     g_addressPacketSize = size;
-    if (deviceContext->speed >= USBSPEED_SUPER) {
+    if (deviceContext->Speed >= USBSPEED_SUPER) {
         if (size != 512) {
             return USBTRANSFERCODE_INVALID;
         }
@@ -173,10 +173,10 @@ UsbSetAddress(
 
 enum USBTransferCode
 UsbGetDeviceDescriptor(
-    _In_ usb_device_context_t*    deviceContext,
+    _In_ UsbDeviceContext_t*    deviceContext,
     _In_ usb_device_descriptor_t* deviceDescriptor)
 {
-    CHECK(deviceContext->device_address == 1);
+    CHECK(deviceContext->DeviceAddress == 1);
     g_fullDescriptors++;
     memset(deviceDescriptor, 0, sizeof(*deviceDescriptor));
     deviceDescriptor->Class = USB_CLASS_MSD;
@@ -186,7 +186,7 @@ UsbGetDeviceDescriptor(
 
 enum USBTransferCode
 UsbGetStringDescriptor(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  size_t                language,
     _In_  size_t                index,
     _Out_ mstring_t**           result)
@@ -199,7 +199,7 @@ UsbGetStringDescriptor(
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
     (void)deviceContext;
@@ -212,7 +212,7 @@ UsbGetActiveConfigDescriptor(
 // reads no configuration by its position.
 enum USBTransferCode
 UsbGetConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ int                         configurationIndex,
     _In_ usb_device_configuration_t* configuration)
 {
@@ -230,7 +230,7 @@ UsbFreeConfigDescriptor(
 
 enum USBTransferCode
 UsbSetConfiguration(
-    _In_ usb_device_context_t* deviceContext,
+    _In_ UsbDeviceContext_t* deviceContext,
     _In_ int                   configurationIndex)
 {
     (void)deviceContext;
@@ -238,14 +238,19 @@ UsbSetConfiguration(
     return USBTRANSFERCODE_SUCCESS;
 }
 
-uuid_t
+oserr_t
 DeviceRegister(
-    _In_ Device_t*    device,
-    _In_ unsigned int flags)
+    _InOut_   Device_t*    device,
+    _In_      unsigned int flags,
+    _Out_Opt_ uuid_t*      deviceIdOut)
 {
-    (void)device; (void)flags;
+    (void)flags;
     g_registered++;
-    return 100;
+    device->Id = 100;
+    if (deviceIdOut != NULL) {
+        *deviceIdOut = 100;
+    }
+    return OS_EOK;
 }
 
 oserr_t
@@ -260,7 +265,7 @@ DeviceUnregister(
 oserr_t
 UsbDetachDevice(
     _In_ uuid_t                controllerId,
-    _In_ usb_device_context_t* device)
+    _In_ UsbDeviceContext_t* device)
 {
     (void)device;
     CHECK(controllerId == 10);

@@ -30,7 +30,7 @@
 
 #include "cases.h"
 #include "transfer.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/shm.h>
 #include <string.h>

@@ -16,8 +16,8 @@
  * builds the image and checks the report.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/threads.h>
 #include <os/usched/job.h>
 #include <stdlib.h>

@@ -49,7 +49,7 @@ parser.add_argument('--mutation-check', action='store_true')
 args = parser.parse_args()
 with tempfile.TemporaryDirectory(prefix='filed-storage-') as directory:
     includes = ['testing/netadapter/include', 'testing/include', 'services/filed/include',
-                'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                 'librt/libgracht/include', 'build/windows/protocols']
     command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',

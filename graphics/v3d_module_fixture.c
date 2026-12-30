@@ -57,6 +57,7 @@ V3dModulePrepare(
 
     // The platform device as deviced publishes the V3D node of each board.
     fixture->Platform.Base.Id = V3D_MODULE_DEVICE_ID;
+    fixture->Platform.Base.Kind = DeviceDescriptionPlatform;
     fixture->Platform.Base.Length = sizeof(PlatformDevice_t);
     fixture->Platform.Version = PLATFORM_DEVICE_VERSION;
     V3dModuleSetCompatible(&fixture->Platform, gpu == V3dModelV71 ? "brcm,2712-v3d" : "brcm,2711-v3d");

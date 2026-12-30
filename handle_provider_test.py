@@ -56,7 +56,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "kernel", "kernel/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include")]
+                  ("testing/include", "kernel", "kernel/include", "librt/libos/include", "librt/libds/include", "librt/libddk/system/include")]
         flags += ["-iquote", str(ROOT / "kernel/handles")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         binary = str(output / "provider-test")

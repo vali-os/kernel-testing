@@ -148,7 +148,7 @@ def build(directory, sanitizer, sources):
                  "kernel/interrupts/controller/include", "kernel/interrupts/bus_handler/include",
                  "kernel/interrupts/core/include", "kernel/interrupts/group", "librt/libos/include")]
     command += ["-isystem" + str(ROOT / path) for path in
-                ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
     command += ["-idirafter", str(ROOT / "librt/libc/include")]
     command += [f'-D{macro}="{path}"' for macro, path in sources.items()]
     subprocess.run(command + [str(ROOT / "testing/interrupt_group_lock_test.c"), "-o", str(binary)], check=True)

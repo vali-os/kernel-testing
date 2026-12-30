@@ -194,12 +194,11 @@ MemoryPageSize(
     abort();
 }
 oserr_t
-DeviceIoctlEx(
-    _In_ uuid_t id,
-    _In_ int direction,
-    _In_ unsigned int offset,
-    _In_ size_t* value,
-    _In_ size_t width)
+DeviceBusReadConfig(
+    _In_  uuid_t       id,
+    _In_  unsigned int offset,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut)
 {
     abort();
 }

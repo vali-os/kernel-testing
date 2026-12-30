@@ -992,6 +992,7 @@ __ExitBusDevice(unsigned int product, uint64_t principal)
     exitDevice = &g_exitDevices[g_exitDeviceCount++];
     memset(exitDevice, 0, sizeof(*exitDevice));
     exitDevice->Principal = principal;
+    description->Base.Kind = DeviceDescriptionBus;
     description->Base.Length = sizeof(*description);
     description->Base.VendorId = 0x1234;
     description->Base.ProductId = product;
@@ -1672,6 +1673,7 @@ __TestExitOfUsbDriver(void)
     // their kind.
     __ExitFixture();
     CHECK(description != NULL);
+    description->Base.Kind = DeviceDescriptionUsb;
     description->Base.Length = sizeof(*description);
     description->Base.Identification.Description = strdup("usb test device");
     CHECK(DmDeviceCreate(&description->Base, 0, 0, &id) == OS_EOK);

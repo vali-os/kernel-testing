@@ -75,9 +75,10 @@ __TestIdentity(void)
 {
     PlatformDevice_t device = { 0 };
     PlatformDevice_t original;
-    Device_t pci = { .Length = sizeof(Device_t) };
+    Device_t pci = { .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
     const char compatibles[] = "test,specific-usb\0snps,dwc3";
 
+    device.Base.Kind = DeviceDescriptionPlatform;
     device.Base.Length = sizeof(device);
     device.Version = PLATFORM_DEVICE_VERSION;
     device.CompatibleLength = sizeof(compatibles);

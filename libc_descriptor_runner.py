@@ -48,7 +48,7 @@ def build(directory, name, test, sources, sanitizer, path=None, mutant=None, ext
              '-g', '-O1', '-pthread', '-I' + str(directory)] + SANITIZERS[sanitizer] + list(extra)
     flags += ['-I' + str(ROOT / include) for include in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include', 'librt/libc/stdio/core')]
+               'librt/libddk/system/include', 'librt/libgracht/include', 'librt/libc/stdio/core')]
     if path == CORE:
         flags.append('-DSTDIO_CORE_SOURCE="%s"' % mutant)
     files = [str(mutant if source == path else LIBC / source) for source in sources]

@@ -122,7 +122,7 @@ class Builder:
                             '-Wno-macro-redefined', '-Wno-incompatible-library-redeclaration',
                             '-I' + str(self.output / 'mutant'), '-I' + directory]
         self.vali += ['-I' + str(ROOT / path) for path in (
-            'librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/include',
+            'librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/system/include',
             'librt/libusb/include', 'librt/libgracht/include')]
         (self.output / 'mutant/internal').mkdir(parents=True)
         (self.output / 'mutant/internal/_gracht.h').write_text(sources(HEADER).read_text())

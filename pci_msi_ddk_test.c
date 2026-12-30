@@ -157,6 +157,7 @@ static DeviceInterrupt_t setup(void)
         .AddressLow = 0xfee00000,
         .Data = 0x90
     };
+    device.Base.Kind = DeviceDescriptionBus;
     device.Base.Length = sizeof(device);
     DeviceInterruptInitialize(&irq, &device.Base);
     return irq;
@@ -191,9 +192,10 @@ __TestNonPciBus(
     uint32_t          count;
 
     irq = setup();
+    device.Base.Kind = DeviceDescriptionBus;
     device.Base.Length = sizeof(device);
     DeviceInterruptInitialize(&irq, &device.Base);
-    CHECK(!irq.IsPci);
+    CHECK(irq.BusKind != DeviceInterruptBusPci);
     CHECK(irq.DeviceId == device.Base.Id);
     CHECK(irq.Line.Line == device.InterruptLine && irq.Line.Pin == device.InterruptPin);
     CHECK(irq.Line.AcpiConform == device.InterruptAcpiConform);
@@ -212,7 +214,7 @@ int main(void)
     uint32_t count;
 
     DeviceInterruptInitialize(&irq, NULL);
-    CHECK(!irq.IsPci && irq.DeviceId == UUID_INVALID);
+    CHECK(irq.BusKind != DeviceInterruptBusPci && irq.DeviceId == UUID_INVALID);
     CHECK(irq.Line.Line == INTERRUPT_NONE && irq.Line.Pin == INTERRUPT_NONE);
     CHECK(!irq.Count && !DeviceInterruptGetPciMode(&irq) && !irq.Vectors && !irq.State);
 
@@ -221,7 +223,7 @@ int main(void)
     __TestNonPciBus((BusType_t)2);
 
     irq = setup(); reserve(&irq);
-    CHECK(irq.IsPci && pciQueries == 1);
+    CHECK(irq.BusKind == DeviceInterruptBusPci && pciQueries == 1);
     CHECK(DeviceInterruptGetMessage(&irq, 0, &message) == OS_EOK);
     CHECK(message.AddressLow == 0xfee00000 && message.AddressHigh == 0 && message.Data == 0x90);
     CHECK(readConfig(NULL, 0x44, 4) == message.AddressLow);

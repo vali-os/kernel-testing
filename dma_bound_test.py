@@ -75,7 +75,7 @@ static inline void SpinlockReleaseIrq(Spinlock_t* l) { assert(atomic_exchange(&l
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "kernel", "kernel/include", "librt/libos/include")]
     flags += ["-isystem" + str(ROOT / path) for path in
-              ("librt/libds/include", "librt/libddk/include", "boot/include")]
+              ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     sources = ["testing/dma_bound_test.c", "kernel/memory/dma/manager.c",
                "kernel/memory/dma/attachment.c",

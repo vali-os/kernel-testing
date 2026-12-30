@@ -76,11 +76,7 @@ __TestCreate(void)
     CHECK(DeviceIoCreatePort(&ioSpace, 0x3F8, 8) == OS_EOK);
     CHECK(g_registered.Type == DeviceIoPortBased);
     CHECK(g_registered.Access.Port.Base == 0x3F8 && g_registered.Access.Port.Length == 8);
-
-    CHECK(DeviceIoCreatePin(&ioSpace, 3, 5) == OS_EOK);
-    CHECK(g_registered.Type == DeviceIoPinBased);
-    CHECK(g_registered.Access.Pin.Port == 3 && g_registered.Access.Pin.Pin == 5);
-    CHECK(g_registers == 3);
+    CHECK(g_registers == 2);
 
     CHECK(DeviceIoAcquire(&ioSpace) == OS_EOK && g_acquires == 1);
     CHECK(DeviceIoRelease(&ioSpace) == OS_EOK && g_releases == 1);
@@ -90,11 +86,10 @@ __TestCreate(void)
     // A missing I/O space is refused before the kernel is asked.
     CHECK(DeviceIoCreateMemory(NULL, 0x1000, 16) == OS_EINVALPARAMS);
     CHECK(DeviceIoCreatePort(NULL, 0x60, 1) == OS_EINVALPARAMS);
-    CHECK(DeviceIoCreatePin(NULL, 1, 1) == OS_EINVALPARAMS);
     CHECK(DeviceIoAcquire(NULL) == OS_EINVALPARAMS);
     CHECK(DeviceIoRelease(NULL) == OS_EINVALPARAMS);
     CHECK(DeviceIoDestroy(NULL) == OS_EINVALPARAMS);
-    CHECK(g_registers == 3 && g_acquires == 1 && g_releases == 1 && g_destroys == 1);
+    CHECK(g_registers == 2 && g_acquires == 1 && g_releases == 1 && g_destroys == 1);
 }
 
 static void

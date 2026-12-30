@@ -38,7 +38,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 #include <gracht/server.h>
 #include <os/convert/grants.h>

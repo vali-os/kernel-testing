@@ -599,6 +599,7 @@ __AcpiDevice(
     AcpiDevice_t* device = calloc(1, sizeof(*device));
 
     CHECK(device != NULL && idLength <= sizeof(device->Ids));
+    device->Base.Kind = DeviceDescriptionAcpi;
     device->Base.Length = sizeof(*device);
     device->Base.Id = 12;
     device->Version = ACPI_DEVICE_VERSION;
@@ -784,6 +785,7 @@ __TestPci(void)
 
     CHECK(device != NULL);
     __ModelReset();
+    device->Base.Kind = DeviceDescriptionBus;
     device->Base.Length = sizeof(*device);
     device->Base.Id = 12;
     device->Type = BusTypePci;
@@ -814,6 +816,7 @@ __TestRp1(void)
     g_mmio[0xC120 / 4] = 0x5533330AU;
     g_mmio[0xC140 / 4] = 1;
     g_resources.ParentPci = (struct DeviceParentPciIdentity) { 0x1de4, 1, 0 };
+    device->Base.Kind = DeviceDescriptionPlatform;
     device->Base.Length = sizeof(*device);
     device->Base.Id = 12;
     device->Version = PLATFORM_DEVICE_VERSION;

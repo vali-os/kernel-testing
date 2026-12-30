@@ -1422,8 +1422,8 @@ DeviceIoWrite(
 }
 
 // The rules of deviced (__PciIoctlDevice).
-oserr_t
-DeviceIoctlEx(
+static oserr_t
+__ModelConfigAccess(
     uuid_t       deviceId,
     int          direction,
     unsigned int offset,
@@ -1460,6 +1460,26 @@ DeviceIoctlEx(
         SetConfig16(card, offset, (uint16_t)*value);
     }
     return OS_EOK;
+}
+
+oserr_t
+DeviceBusReadConfig(
+    uuid_t       deviceId,
+    unsigned int offset,
+    size_t       width,
+    size_t*      valueOut)
+{
+    return __ModelConfigAccess(deviceId, DEVICEMANAGER_IOCTL_EXT_READ, offset, valueOut, width);
+}
+
+oserr_t
+DeviceBusWriteConfig(
+    uuid_t       deviceId,
+    unsigned int offset,
+    size_t       width,
+    size_t       value)
+{
+    return __ModelConfigAccess(deviceId, DEVICEMANAGER_IOCTL_EXT_WRITE, offset, &value, width);
 }
 
 oserr_t
@@ -1990,6 +2010,7 @@ Describe(const struct Card* card)
 
     memset(&device, 0, sizeof(device));
     device.Base.Id = card->Id;
+    device.Base.Kind = DeviceDescriptionBus;
     device.Base.Length = sizeof(device);
     device.Base.VendorId = 0x8086;
     device.Base.ProductId = card->ProductId;

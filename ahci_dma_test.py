@@ -21,7 +21,7 @@ if __name__ == "__main__":
                  "-D__time64_t=int64_t", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("modules/storage/sata", "kernel/include", "boot/include", "librt/libc/include",
-                        "librt/libos/include", "librt/libddk/include", "librt/libds/include",
+                        "librt/libos/include", "librt/libddk/system/include", "librt/libds/include",
                         "librt/libgracht/include", "librt/libusb/include", "librt/libddk/fs/include"):
             flags += ["-I", str(ROOT / include)]
         flags += ["-I", directory]

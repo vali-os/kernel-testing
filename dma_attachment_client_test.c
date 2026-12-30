@@ -18,7 +18,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include <ddk/dma/attachment.h>
+#include <ddk/dma/manager.h>
 
 static oserr_t g_status;
 static uint32_t g_calls;

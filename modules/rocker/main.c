@@ -7,13 +7,13 @@
  * network ports are needed. Register source:
  * https://github.com/qemu/qemu/blob/master/hw/net/rocker/rocker_hw.h
  */
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/types/interrupt-pci.h>
-#include <ddk/utils.h>
+#include <ddk/types/interrupt_pci.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -238,7 +238,7 @@ __Run(
                 return OS_EUNKNOWN;
             }
         }
-        status = DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_READ, 4, &command, 2);
+        status = DeviceBusReadConfig(test->Device->Base.Id, 4, 2, &command);
         if (status != OS_EOK || !(command & 0x400)) {
             return OS_EUNKNOWN;
         }

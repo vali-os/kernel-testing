@@ -8,7 +8,7 @@
 #ifndef __IOMMU_TESTDEV_CASES_H__
 #define __IOMMU_TESTDEV_CASES_H__
 
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/io.h>
 #include <os/osdefs.h>
 

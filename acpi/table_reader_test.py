@@ -53,7 +53,7 @@ FLAGS = [os.environ.get('CC', 'clang'), '-std=c11', '-DVALI', '-fms-extensions',
 for directory in ['testing/include', 'kernel/include', 'librt/libos/include', 'librt/libacpi/source/include']:
     FLAGS += ['-I' + str(ROOT / directory)]
 FLAGS += x86_modules.include_flags('cpu', 'interrupt-lock', 'apic', 'interrupts')
-for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
     FLAGS += ['-isystem', str(ROOT / directory)]
 
 # Each build: extra flags and the sources after the test.

@@ -365,7 +365,7 @@ __ControlResult(void)
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
     static usb_endpoint_descriptor_t      endpoints[2];
@@ -398,7 +398,7 @@ UsbGetActiveConfigDescriptor(
 void UsbFreeConfigDescriptor(usb_device_configuration_t* configuration) { (void)configuration; }
 
 enum USBTransferCode
-UsbExecutePacket(usb_device_context_t* context, uint8_t direction, uint8_t type, uint8_t valueLow,
+UsbExecutePacket(UsbDeviceContext_t* context, uint8_t direction, uint8_t type, uint8_t valueLow,
                  uint8_t valueHigh, uint16_t index, uint16_t length, void* buffer)
 {
     __BeginRequest();
@@ -412,14 +412,14 @@ UsbExecutePacket(usb_device_context_t* context, uint8_t direction, uint8_t type,
 }
 
 enum USBTransferCode
-UsbClearFeature(usb_device_context_t* context, uint8_t target, uint16_t index, uint16_t feature)
+UsbClearFeature(UsbDeviceContext_t* context, uint8_t target, uint16_t index, uint16_t feature)
 {
     __BeginRequest();
     return __ControlResult();
 }
 
 oserr_t
-UsbEndpointReset(usb_device_context_t* context, uint8_t endpoint)
+UsbEndpointReset(UsbDeviceContext_t* context, uint8_t endpoint)
 {
     __BeginRequest();
     if (g_gone) {
@@ -431,7 +431,7 @@ UsbEndpointReset(usb_device_context_t* context, uint8_t endpoint)
 void
 UsbTransferInitialize(
     _In_ USBTransfer_t*             transfer,
-    _In_ usb_device_context_t*      device,
+    _In_ UsbDeviceContext_t*      device,
     _In_ usb_endpoint_descriptor_t* endpoint,
     _In_ enum USBTransferType       type,
     _In_ enum USBTransferDirection  direction,
@@ -509,7 +509,7 @@ __MoveData(
 
 oserr_t
 UsbTransferQueue(
-    _In_  usb_device_context_t* deviceContext,
+    _In_  UsbDeviceContext_t* deviceContext,
     _In_  USBTransfer_t*        transfer,
     _In_  uint32_t              timeoutMs,
     _Out_ enum USBTransferCode* transferResultOut,

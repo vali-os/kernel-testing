@@ -851,6 +851,7 @@ __TestDescriptionsWithoutProviders(void)
     size_t value = 0;
 
     CHECK(bus != NULL && usb != NULL && platform != NULL);
+    bus->Base.Kind = DeviceDescriptionBus;
     bus->Base.Length = sizeof(*bus);
     bus->Type = BusTypePci;
     CHECK(DmDeviceCreate(&bus->Base, 0, 0, &id) == OS_EOK);
@@ -860,10 +861,12 @@ __TestDescriptionsWithoutProviders(void)
     CHECK(DmHandleIoctl2(700, id, 0, 0, 0, 4, &value) == OS_ENOTSUPPORTED);
     DmDeviceFindLocked(id)->DriverId = 17;
     CHECK(DmDeviceDestroy(id) == OS_EOK);
+    usb->Base.Kind = DeviceDescriptionUsb;
     usb->Base.Length = sizeof(*usb);
     CHECK(DmDeviceCreate(&usb->Base, 0, 0, &id) == OS_EOK);
     CHECK(DmDeviceFindLocked(id)->Kind == DmDeviceDescriptionUsb);
     CHECK(DmDeviceDestroy(id) == OS_EOK);
+    platform->Base.Kind = DeviceDescriptionPlatform;
     platform->Base.Length = sizeof(*platform);
     CHECK(DmDeviceCreate(&platform->Base, 0, 0, &id) == OS_EINVALPARAMS);
     free(platform);
@@ -968,6 +971,7 @@ __TestPciProvider(void)
     // consulted when choosing the function that handles the request.
     description = calloc(1, sizeof(*description));
     CHECK(description != NULL);
+    description->Base.Kind = DeviceDescriptionBus;
     description->Base.Length = sizeof(*description);
     description->Segment = 99;
     registration.Description = &description->Base;
@@ -975,6 +979,7 @@ __TestPciProvider(void)
     __AssignDriver(first.DeviceId, 700);
     description = calloc(1, sizeof(*description));
     CHECK(description != NULL);
+    description->Base.Kind = DeviceDescriptionBus;
     description->Base.Length = sizeof(*description);
     registration.Description = &description->Base;
     registration.Bus.Context = &second;
@@ -1140,6 +1145,7 @@ __CreateTranslatedFunction(PciDevice_t* device)
 
     description = calloc(1, sizeof(*description));
     CHECK(description != NULL);
+    description->Base.Kind = DeviceDescriptionBus;
     description->Base.Length = sizeof(*description);
     registration.Description = &description->Base;
     CHECK(DmDeviceCreateWithBus(&registration, 0, &device->DeviceId) == OS_EOK);

@@ -1,5 +1,5 @@
 /** Check bus type conversion and compatibility with the former uint32 PCI flag. */
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <stdio.h>
 
 #define CHECK(value) do { if (!(value)) { printf("line %d: %s\n", __LINE__, #value); exit(1); } } while (0)
@@ -38,7 +38,7 @@ __TestBusType(
     _In_ BusType_t type)
 {
     BusDevice_t device = {
-        .Base = {.Id = 42, .ParentId = 7, .Length = sizeof(BusDevice_t)},
+        .Base = {.Id = 42, .ParentId = 7, .Kind = DeviceDescriptionBus, .Length = sizeof(BusDevice_t)},
         .Type = type,
         .InterruptLine = -1,
         .InterruptPin = 2,

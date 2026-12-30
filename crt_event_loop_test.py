@@ -85,7 +85,7 @@ def build(output, kind, replaced=None, replacement=None):
                "-DMOLLENOS", "-Wno-macro-redefined", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                "-fsanitize=address,undefined", "-fno-sanitize=function", "-fno-sanitize-recover=all", "-g", "-I" + str(output)]
     command += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include", "librt/libgracht/runtime",
         "librt/libgracht/runtime/link/vali-ipc")]
     command += options

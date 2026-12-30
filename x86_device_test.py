@@ -121,7 +121,7 @@ def build(output, architecture):
     for directory in ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include",
                       "kernel/arch/x86/memory/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     binary = output / f"x86-device-{architecture}"
     sources = [ROOT / "testing/x86_device_test.c", output / DEVICE,

@@ -18,7 +18,7 @@
  * the test can know and what it checks.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/memory.h>
 #include <string.h>
 

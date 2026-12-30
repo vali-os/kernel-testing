@@ -26,11 +26,11 @@
 #include <string.h>
 #include <ctt_driver_service_server.h>
 #include <sys_device_service_client.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/resources.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ioset.h>
 #include <os/usched/job.h>
 #include <ddk/eth/netadapter.h>

@@ -412,12 +412,12 @@ __RegisterDevice(
             .description = (char*)"Communications device", .manufacturer = (char*)"QEMU",
             .product = (char*)"usb-net", .revision = (char*)"1", .serial = (char*)"1"
         },
-        .controller_device_id = 12,
-        .controller_driver_id = 13,
-        .port_address = 4,
-        .device_address = 1,
-        .configuration_index = 1,
-        .device_mps = 64,
+        .ControllerDeviceId = 12,
+        .ControllerDriverId = 13,
+        .PortAddress = 4,
+        .DeviceAddress = 1,
+        .ConfigurationIndex = 1,
+        .DeviceMps = 64,
         .speed = (uint8_t)speed
     };
     ctt_driver_register_device_invocation(&message, &description);
@@ -838,8 +838,8 @@ __TestRun(void)
     CHECK(g_host.In.Description.MaxBurst == 0);
     CHECK(g_host.Out.Description.EndpointAddress == 0x02 && g_host.Out.Description.MaxPacketSize == 64);
     CHECK(g_host.Out.Description.PoolHandle == TEST_TX_HANDLE && g_host.Out.Description.SlotCount == TEST_TX_SLOTS);
-    CHECK(g_host.In.Context.controller_driver_id == 13 && g_host.In.Context.controller_device_id == 12);
-    CHECK(g_host.In.Context.device_address == 1 && g_host.In.Context.speed == USBSPEED_FULL);
+    CHECK(g_host.In.Context.ControllerDriverId == 13 && g_host.In.Context.ControllerDeviceId == 12);
+    CHECK(g_host.In.Context.DeviceAddress == 1 && g_host.In.Context.speed == USBSPEED_FULL);
 
     // Receive slots that are posted before the start wait in the driver.
     __PostReceive(0, 16);

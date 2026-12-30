@@ -1,5 +1,5 @@
 """The evaluation of an object of a device for its driver in acpi_bus_test.py
-(OSIOCTLREQUEST_ACPI_EVALUATE, ddk/devices/acpi-evaluate.h, stage S6a of the
+(OSIOCTLREQUEST_ACPI_EVALUATE, ddk/devices/acpi_evaluate.h, stage S6a of the
 deviced work that reversed I7 and I11 of docs/acpi-input-design.md on
 2026-12-21).
 

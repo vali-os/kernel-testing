@@ -26,7 +26,7 @@ HARNESS = ROOT / 'testing/x86_page_fault_test.c'
 SOURCE = ROOT / 'kernel/arch/x86/exceptions/exceptions.c'
 INCLUDES = ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/memory/include',
             'kernel/arch/x86/exceptions', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-            'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include')
+            'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include')
 TIMEOUT = 60
 
 RESERVED = 'if ((context->ErrorCode & PAGE_FAULT_PRESENT) && (context->ErrorCode & PAGE_FAULT_RESERVED)) {'

@@ -83,10 +83,10 @@
 #include <ddk/devices/acpi.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <ddk/interrupts/bus.h>
 #include <ddk/io.h>
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <os/types/acpi_pci.h>
 #include <os/syslog.h>
 #include <assert.h>

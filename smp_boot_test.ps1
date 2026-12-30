@@ -14,7 +14,7 @@ $flags = @("--target=$Target", '-fuse-ld=lld', '-std=gnu11', '-fms-extensions',
     '-ffunction-sections', '-fdata-sections', '-Wl,/opt:ref', '-llegacy_stdio_definitions')
 if ($AddressSanitizer) { $flags += @('-fsanitize=address', '-g') }
 foreach ($include in @('kernel/include', 'boot/include', 'librt/libc/include',
-    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libacpi/source/include')) {
     $flags += @('-I', (Join-Path $root $include))
 }

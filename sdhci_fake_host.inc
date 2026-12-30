@@ -37,7 +37,7 @@
  *   accesses only, and its accesses are recorded as EventConfigRead and
  *   EventConfigWrite.
  * - DeviceSetStage, DeviceGetResources, DeviceIoAcquire/DeviceIoRelease and
- *   DeviceIoctlEx for a PCI bus device.
+ *   DeviceBusReadConfig for a PCI bus device.
  * - DMAOpen, DMAAllocate, the DMABuffer accessors, DMAFree and DMAClose.
  * - The DeviceInterrupt calls, which keep the resource table the kernel
  *   would give the fast handler.
@@ -60,11 +60,11 @@
 #include <time.h>
 
 #include <ddk/devices/bus.h>
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/devices/resources.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/cond.h>
 #include <os/usched/job.h>
 #include <os/usched/mutex.h>
@@ -751,21 +751,19 @@ DeviceGetResources(
 }
 
 oserr_t
-DeviceIoctlEx(
-    _In_    uuid_t       deviceId,
-    _In_    int          direction,
-    _In_    unsigned int offset,
-    _InOut_ size_t*      value,
-    _In_    size_t       width)
+DeviceBusReadConfig(
+    _In_  uuid_t       deviceId,
+    _In_  unsigned int offset,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut)
 {
     assert(deviceId == DEVICE_ID);
-    assert(direction == (int)DEVICEMANAGER_IOCTL_EXT_READ);
     __Record(EventIoctl, offset, (uint32_t)width, 0);
     assert(offset == SDHCI_PCI_SLOT_INFO && width == 1);
     if (g_failPoint == FailIoctl) {
         return OS_EPROTOCOL;
     }
-    *value = g_slotInformation;
+    *valueOut = g_slotInformation;
     return OS_EOK;
 }
 
@@ -958,13 +956,14 @@ DeviceInterruptInitialize(
     _In_  Device_t*          device)
 {
     // The device is the PCI bus device of these fakes, or a platform device
-    // of a test that uses the same device ID. IsPci is set the way libddk
+    // of a test that uses the same device ID. BusKind is set the way libddk
     // sets it, from the bus type of a bus device.
     assert(device->Id == DEVICE_ID);
     memset(interrupt, 0, sizeof(*interrupt));
     interrupt->DeviceId = device->Id;
     if (device->Length == sizeof(BusDevice_t)) {
-        interrupt->IsPci = ((const BusDevice_t*)device)->Type == BusTypePci;
+        interrupt->BusKind = (((const BusDevice_t*)device)->Type == BusTypePci) ?
+            DeviceInterruptBusPci : DeviceInterruptBusGeneric;
     }
     (void)__InterruptCall(InterruptCallInitialize);
 }
@@ -975,7 +974,7 @@ DeviceInterruptSelectSource(
     _In_    uint32_t           index)
 {
     // libddk refuses a source selection for a PCI device.
-    assert(!interrupt->IsPci);
+    assert(interrupt->BusKind != DeviceInterruptBusPci);
     interrupt->SourceIndex = index;
     __Record(EventInterrupt, (uint32_t)InterruptCallSelectSource, 0, index);
     return g_failInterruptCall == InterruptCallSelectSource ? OS_EDEVFAULT : OS_EOK;
@@ -1263,6 +1262,7 @@ __Reset(void)
 
     memset(&g_device, 0, sizeof(g_device));
     g_device.Base.Id = DEVICE_ID;
+    g_device.Base.Kind = DeviceDescriptionBus;
     g_device.Base.Length = sizeof(BusDevice_t);
     g_device.Type = BusTypePci;
     for (bar = 0; bar < 6; bar++) {

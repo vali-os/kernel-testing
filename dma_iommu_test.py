@@ -32,7 +32,7 @@ def compile_targets(output):
     compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
     includes = ["-I" + str(ROOT / path) for path in (
         "kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include")]
+        "librt/libddk/system/include", "librt/libds/include")]
     header = output / "backend_header.c"
     header.write_text('#include "' + str(ROOT / "kernel/memory/dma/space/private.h") + '"\n'
                       '_Static_assert(sizeof(struct DMAAddressSpace) % '

@@ -17,12 +17,12 @@
  * lines of this driver, and deviced's line that the child no longer waits.
  */
 
-#include <ddk/convert.h>
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/convert/device.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/bus.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/job.h>
 #include <stdlib.h>
 #include <ctt_driver_service_server.h>

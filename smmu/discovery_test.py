@@ -40,7 +40,7 @@ def host_run(output, replacement=None, mutation=None):
                       "librt/libacpi/source/include", "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [str(replacement[1]) if replacement and source == replacement[0]
                else str(ROOT / source) for source in SOURCES]
@@ -62,7 +62,7 @@ def compile_targets(output):
              "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT",
              "-DVALI_ARM64_SMMU"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
+                      "librt/libddk/system/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()

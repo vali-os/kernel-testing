@@ -23,10 +23,10 @@
 #include <ctt_gpio_service_server.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/resources.h>
 #include <ddk/io.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>
 
@@ -199,7 +199,6 @@ DeviceIoWrite(DeviceIo_t* io, size_t offset, size_t value, size_t length)
 
 // Any other kind of device I/O is not the driver's to do.
 oserr_t DeviceIoCreatePort(DeviceIo_t* io, uint16_t port, size_t length) { (void)io; (void)port; (void)length; assert(0); return OS_EUNKNOWN; }
-oserr_t DeviceIoCreatePin(DeviceIo_t* io, uint16_t port, uint8_t pin) { (void)io; (void)port; (void)pin; assert(0); return OS_EUNKNOWN; }
 oserr_t DeviceIoMap(uuid_t id, size_t offset, size_t length, void** out) { (void)id; (void)offset; (void)length; (void)out; assert(0); return OS_EUNKNOWN; }
 
 /////////////////////////////////////////////////////////////////////////////

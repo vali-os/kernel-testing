@@ -84,7 +84,7 @@ firmware. Never commit such a file.
 
 The evaluation of an object of a device for its driver
 (OSIOCTLREQUEST_ACPI_EVALUATE, firmware/acpi/evaluate.c, the libddk calls of
-ddk/devices/acpi-evaluate.h) is in acpi_bus_evaluate.py.
+ddk/devices/acpi_evaluate.h) is in acpi_bus_evaluate.py.
 
 Set CC to the compiler. --mutation-check builds changed copies of the deviced
 sources and fails if a scenario does not catch each change.

@@ -153,7 +153,7 @@ def flags():
               '-fsanitize=undefined', '-fno-sanitize=function', '-fno-sanitize-recover=all',
               '-I', str(ROOT / 'kernel/threads')]
     for include in ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-                    'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+                    'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include'):
         result += ['-I', str(ROOT / include)]
     return result

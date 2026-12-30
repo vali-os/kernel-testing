@@ -401,7 +401,7 @@ unpublished-record cleanup, retryable busy unmap, and release of the update
 guard. It also asserts diagnostic content and severity, quiet expected queries,
 and trace gating. These are host-model checks, not hardware DMA/cache tests.
 
-The DDK context lifecycle uses `ddk/utils.h`; enable `__TRACE` for open/close,
+The DDK context lifecycle uses `os/syslog.h`; enable `__TRACE` for open/close,
 lease and retained-context details. Provider queries, kernel open/close and
 lease releases report their own failure status. A failed kernel open still
 returns its original status if releasing the provider lease also fails; the
@@ -1018,7 +1018,7 @@ the composed message in its result. MSI-X remains available only through the
 kernel interrupt group interfaces.
 
 The device protocol transports `BusDevice.Type` as `sys.bus_type`, with
-`GENERIC = 0` and `PCI = 1`. `DeviceInterruptInitialize` derives its `IsPci`
+`GENERIC = 0` and `PCI = 1`. `DeviceInterruptInitialize` derives its `BusKind`
 predicate by comparing the type with `BusTypePci`; other nonzero bus types must
 not enable PCI MSI. These two values retain the former `uint32 is_pci` wire
 encoding. `device_bus_test.c` checks byte-for-byte compatibility, conversion in

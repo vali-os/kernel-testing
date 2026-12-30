@@ -154,7 +154,7 @@ BufferPoolFree(
 
 enum USBTransferCode
 UsbGetActiveConfigDescriptor(
-    _In_ usb_device_context_t*       deviceContext,
+    _In_ UsbDeviceContext_t*       deviceContext,
     _In_ usb_device_configuration_t* configuration)
 {
     (void)deviceContext;

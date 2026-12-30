@@ -17,7 +17,7 @@
  * Display board test, the modes mode (modes.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "modes.h"
 

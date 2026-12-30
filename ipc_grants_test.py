@@ -30,7 +30,7 @@ def main():
         flags += ["-I" + str(ROOT / path) for path in
                   ("testing/include", "kernel/include", "librt/libos/include")]
         flags += ["-isystem" + str(ROOT / path) for path in
-                  ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                  ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
         binary = str(output / "ipc-grants")
         sources = ("testing/ipc_grants_test.c", "kernel/ipc.c", "kernel/memory/shm/shm.c",
                    "kernel/memory/shm/backing.c", "kernel/memory/shm/mapping.c", "kernel/memory/shm/ipc.c",

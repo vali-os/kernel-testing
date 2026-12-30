@@ -46,7 +46,7 @@ def build(directory, source=None):
                '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     command += ['-I' + str(ROOT / path) for path in
                 ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-                 'librt/libddk/include', 'services/deviced/include', 'services/deviced/core')]
+                 'librt/libddk/system/include', 'services/deviced/include', 'services/deviced/core')]
     if source is not None:
         command.append(f'-DMATCH_SOURCE="{source}"')
     command += [str(ROOT / 'testing/device_match_test.c'), '-o', str(binary)]

@@ -22,7 +22,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
 # kernel's headers under kernel/include/firmware/acpi.
 for include in services/deviced services/deviced/include \
                kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include \
                librt/libacpi/source/include librt/libyaml/include librt/libusb/include; do
     flags+=(-I "$root/$include")
 done

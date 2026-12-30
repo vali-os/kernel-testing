@@ -19,7 +19,7 @@
 
 #include <aio.h>
 #include <ctt_serial_service_client.h>
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <internal/_utils.h>

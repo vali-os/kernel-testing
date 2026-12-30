@@ -10,7 +10,7 @@
 #include "routing/output/output.h"
 #include "routing/output/output-private.h"
 #include "base/packet/checksum.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <unistd.h>
 
 #define SECOND       1000000000ULL

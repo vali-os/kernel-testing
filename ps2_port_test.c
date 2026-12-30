@@ -386,10 +386,19 @@ DeviceGetResources(uuid_t device, struct DeviceResources* resources)
     return OS_ENOTSUPPORTED;
 }
 
-uuid_t
-DeviceRegister(Device_t* device, unsigned int flags)
+oserr_t
+DeviceRegister(
+    _InOut_   Device_t*    device,
+    _In_      unsigned int flags,
+    _Out_Opt_ uuid_t*      deviceIdOut)
 {
-    return TEST_PORT_ID_BASE + g_registered++;
+    uuid_t id = TEST_PORT_ID_BASE + g_registered++;
+    (void)flags;
+    device->Id = id;
+    if (deviceIdOut != NULL) {
+        *deviceIdOut = id;
+    }
+    return OS_EOK;
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +431,7 @@ __Run(void)
 
     CHECK(controller != NULL && OnLoad() == OS_EOK);
     controller->Base.Id = TEST_CONTROLLER_ID;
+    controller->Base.Kind = DeviceDescriptionBus;
     controller->Base.Length = sizeof(BusDevice_t);
     __RegisterDevice(&controller->Base);
     CHECK(g_registered <= 1 + g_case.Mouse);

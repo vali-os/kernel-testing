@@ -21,7 +21,7 @@
  * the result lines.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <internal/_utils.h>
 #include <os/services/process.h>

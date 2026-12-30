@@ -27,7 +27,7 @@ oserr_t Syscall_IPCSend(IPCMessage_t**, int, OSTimestamp_t*, OSAsyncContext_t*);
     flags += ["-I" + str(ROOT / path) for path in
               ("testing/include", "kernel/include", "librt/libos/include")]
     flags += ["-isystem" + str(ROOT / path) for path in
-              ("librt/libds/include", "librt/libddk/include", "boot/include")]
+              ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
     sources = ("testing/ipc_security_test.c", "kernel/ipc.c", "librt/libos/ipc.c",
                "kernel/memory/shm/shm.c", "kernel/memory/shm/backing.c",
                "kernel/memory/shm/mapping.c", "kernel/memory/shm/ipc.c",

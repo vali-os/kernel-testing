@@ -18,7 +18,7 @@
  * The program side of the SMEP self-test. See program-access.h.
  */
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/mollenos.h>
 #include <threads.h>
 #include <time.h>

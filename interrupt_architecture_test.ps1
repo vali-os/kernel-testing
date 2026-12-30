@@ -10,7 +10,7 @@ foreach ($include in @('kernel/include', 'kernel/interrupts/resources/include', 
     'kernel/arch/x86/firmware/mp/include', 'kernel/arch/x86/interrupts/include',
     'kernel/arch/x86/interrupts/lock/include', 'kernel/arch/x86/interrupts/apic/include',
     'kernel/arch/x86/interrupts/pic/include', 'kernel/arch/x86/timer', 'boot/include', 'librt/libc/include',
-    'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+    'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
     'librt/libgracht/include', 'librt/libfdt/include', 'librt/libacpi/source/include',
     'services/deviced', 'services/deviced/include', 'build/windows/protocols', 'librt/libusb/include')) {
     $includes += @('-I', (Join-Path $root $include))

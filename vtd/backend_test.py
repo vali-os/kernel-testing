@@ -664,7 +664,7 @@ def build(output):
               "-I" + str(ROOT / VTD / "include")]
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / VTD / name for name in BACKEND_SOURCES]
     sources += [output / TESTS / name for name in TEST_SOURCES]
@@ -703,7 +703,7 @@ def compile_target(output):
                       "kernel/arch/x86/memory/include", "kernel/arch/x86/iommu/vtd/include",
                       "boot/include",
                       "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include"):
+                      "librt/libddk/system/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
     for name in BACKEND_SOURCES:
         subprocess.run(flags + ["-c", str(ROOT / VTD / name), "-o", str(output / (name + ".obj"))],

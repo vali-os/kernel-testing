@@ -25,11 +25,11 @@
  * Register definitions: https://www.qemu.org/docs/master/specs/edu.html
  */
 #include <ctt_driver_service_server.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/devices/bus.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/interrupts/pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <event.h>
 #include <io.h>

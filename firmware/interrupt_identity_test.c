@@ -18,9 +18,10 @@ main(void)
     device.Base.Id = 42;
     device.InterruptPin = 2;
     device.InterruptAcpiConform = INTERRUPT_ACPICONFORM_PRESENT;
+    device.Base.Kind = DeviceDescriptionBus;
     device.Base.Length = sizeof(device);
     DeviceInterruptInitialize(&interrupt, &device.Base);
-    CHECK(interrupt.IsPci);
+    CHECK(interrupt.BusKind == DeviceInterruptBusPci);
     CHECK(interrupt.DeviceId == 42 && interrupt.Line.Line == INTERRUPT_NONE);
     CHECK(interrupt.Line.Pin == 2);
     CHECK(interrupt.Line.AcpiConform == INTERRUPT_ACPICONFORM_PRESENT);
@@ -29,11 +30,12 @@ main(void)
     device.InterruptLine = 64;
     CHECK(interrupt.Line.Line == INTERRUPT_NONE);
     device.Type = BusTypeGeneric;
+    device.Base.Kind = DeviceDescriptionBus;
     device.Base.Length = sizeof(device);
     DeviceInterruptInitialize(&interrupt, &device.Base);
-    CHECK(!interrupt.IsPci && interrupt.DeviceId == 42);
+    CHECK(interrupt.BusKind != DeviceInterruptBusPci && interrupt.DeviceId == 42);
     DeviceInterruptInitialize(&interrupt, NULL);
-    CHECK(!interrupt.IsPci);
+    CHECK(interrupt.BusKind != DeviceInterruptBusPci);
     CHECK(interrupt.DeviceId == UUID_INVALID);
     CHECK(interrupt.Line.Line == INTERRUPT_NONE && interrupt.Line.Pin == INTERRUPT_NONE);
     CHECK(interrupt.Vectors == NULL && interrupt.State == NULL);

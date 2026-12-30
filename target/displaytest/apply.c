@@ -17,7 +17,7 @@
  * Display board test, how a state is applied (apply.h).
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 #include "apply.h"
 

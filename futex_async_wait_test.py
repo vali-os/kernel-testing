@@ -84,12 +84,12 @@ def build_and_run(case=None, mutation=None, replaced=None, mutant=None):
     with tempfile.TemporaryDirectory(prefix="vali-futex-async-wait-") as directory:
         output = Path(directory)
         user = includes("-I", "testing/include", "librt/libos/include", "librt/libos/uthreads")
-        user += includes("-isystem", "librt/libds/include", "librt/libddk/include")
+        user += includes("-isystem", "librt/libds/include", "librt/libddk/system/include")
         user += ["-idirafter", str(ROOT / "librt/libc/include"), "-DTIME_MONOTONIC=3", "-DIOSETSYN=0x8", "-Derrno_t=int"]
         # The headers of Vali expect the types of time.h, and the test sets the clock.
         user += ["-include", "time.h", "-Dtimespec_get=TestGetTime"]
         kernel = includes("-I", "testing/include", "kernel/include", "librt/libos/include")
-        kernel += includes("-isystem", "librt/libds/include", "librt/libddk/include", "boot/include")
+        kernel += includes("-isystem", "librt/libds/include", "librt/libddk/system/include", "boot/include")
         # kernel/api/sync.c includes a header of libc that it needs nothing from.
         (output / "internal").mkdir()
         (output / "internal/_utils.h").write_text("/* Nothing is needed here. */\n")

@@ -139,7 +139,7 @@ def build(directory, name, source):
     # deviced first: its firmware/acpi headers have the names of the kernel's.
     for include in ('services/deviced', 'services/deviced/include', 'services/deviced/core', 'kernel/include',
                     'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libfdt/include',
-                    'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include',
+                    'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include',
                     'librt/libacpi/source/include', 'librt/libyaml/include'):
         flags.append('-I' + str(ROOT / include))
     sources = ('testing/driver_manifest_test.c', 'librt/libddk/system/core/capabilities.c', 'librt/libds/list.c')

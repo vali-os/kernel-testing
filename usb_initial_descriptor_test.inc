@@ -195,7 +195,7 @@ gracht_client_abandon(
 static void
 __TestInitialDescriptor(void)
 {
-    usb_device_context_t device = { .device_mps = 64 };
+    UsbDeviceContext_t device = { .DeviceMps = 64 };
     uint8_t output[8];
     enum USBTransferCode result;
     unsigned int i;

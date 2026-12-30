@@ -17,7 +17,7 @@
  * V3D board test: client views. See test_views.h.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/convert/grants.h>
 #include <os/shm.h>
 #include <string.h>

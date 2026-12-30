@@ -62,8 +62,8 @@
  *   pagetouch: FAIL <count> of <count> parts   (the last line)
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/handle.h>
 #include <os/memory.h>
 #include <os/shm.h>

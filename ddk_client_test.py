@@ -44,13 +44,13 @@ TESTS = (
     )),
     ("ddk_device_test", "librt/libddk/system/devices/device.c", "DDK_DEVICE_SOURCE", (
         ("registration result read after a failed send",
-         '        ERROR("DeviceRegister: send failed: %i", status);\n        return UUID_INVALID;\n', ""),
+         '        ERROR("DeviceRegister: send failed: %i", status);\n        return OS_EPROTOCOL;\n', ""),
         ("registration result read after a failed wait",
-         '        ERROR("DeviceRegister: wait failed: %i", status);\n        return UUID_INVALID;\n', ""),
+         '        ERROR("DeviceRegister: wait failed: %i", status);\n        return OS_EPROTOCOL;\n', ""),
         ("registration id used after a failed decode",
-         '        ERROR("DeviceRegister: decode failed: %i", status);\n        return UUID_INVALID;\n', ""),
+         '        ERROR("DeviceRegister: decode failed: %i", status);\n        return OS_EPROTOCOL;\n', ""),
         ("rejected registration returns an id",
-         '        WARNING("DeviceRegister: registration rejected: %u", oserr);\n        return UUID_INVALID;\n',
+         '        WARNING("DeviceRegister: registration rejected: %u", oserr);\n        return oserr;\n',
          '        WARNING("DeviceRegister: registration rejected: %u", oserr);\n'),
         ("removal result read after a failed wait",
          '        return oserr;\n    }\n\n    status = sys_device_unregister_result',
@@ -110,7 +110,7 @@ def main():
                  "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include",
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include",
                    "librt/libds/include", "librt/libgracht/include", "librt/libusb/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         environment = dict(os.environ)

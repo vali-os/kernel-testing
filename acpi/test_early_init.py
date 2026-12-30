@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='vali-acpi-hook-') as temporary:
     for directory in ['testing/include', 'kernel/include', 'librt/libos/include',
                       'librt/libacpi/source/include']:
         flags += ['-I' + str(ROOT / directory)]
-    for directory in ['librt/libds/include', 'librt/libddk/include', 'boot/include']:
+    for directory in ['librt/libds/include', 'librt/libddk/system/include', 'boot/include']:
         flags += ['-isystem', str(ROOT / directory)]
     for name, hook, extra in [('shared', None, []),
                               ('x86', x86_modules.source('firmware-acpi', 'acpi.c'), []),

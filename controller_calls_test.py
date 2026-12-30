@@ -73,7 +73,7 @@ with tempfile.TemporaryDirectory(prefix='vali-controller-calls-') as directory:
     # deviced first: its firmware/acpi headers have the names of the kernel's.
     command += ['-I' + str(ROOT / path) for path in
                 ('services/deviced', 'services/deviced/include', 'kernel/include', 'boot/include',
-                 'librt/libc/include', 'librt/libos/include', 'librt/libfdt/include', 'librt/libddk/include',
+                 'librt/libc/include', 'librt/libos/include', 'librt/libfdt/include', 'librt/libddk/system/include',
                  'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include')]
     command += [str(ROOT / 'testing/controller_calls_test.c'), '-o', binary]
     subprocess.run(command, check=True)

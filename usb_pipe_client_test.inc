@@ -121,9 +121,9 @@ ctt_usbhost_close_pipe_result(
 static void
 __TestPipeClient(void)
 {
-    usb_device_context_t device = {
-        .controller_device_id = 12, .controller_driver_id = 40, .hub_address = 2, .port_address = 4,
-        .device_address = 6, .speed = USBSPEED_SUPER
+    UsbDeviceContext_t device = {
+        .ControllerDeviceId = 12, .ControllerDriverId = 40, .HubAddress = 2, .PortAddress = 4,
+        .DeviceAddress = 6, .Speed = USBSPEED_SUPER
     };
     UsbPipeDescription_t description = {
         .EndpointAddress = 0x81, .MaxPacketSize = 1024, .MaxBurst = 3, .PoolHandle = 7,

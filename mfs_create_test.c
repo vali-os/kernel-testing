@@ -30,7 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <ddk/fs/common.h>
 #include <os/shm.h>
 #include <os/types/file.h>

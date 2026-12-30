@@ -41,7 +41,7 @@ PAGING = x86_modules.source('memory', 'include/x86/paging64.h')
 PAGING32 = x86_modules.source('memory', 'include/x86/paging32.h')
 INCLUDES = ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/memory/include',
             'boot/include', 'librt/libc/include', 'librt/libos/include',
-            'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include')
+            'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include')
 TIMEOUT = 60
 
 # The added lines of the second build: (file, text, text with the line). Each text is there once.

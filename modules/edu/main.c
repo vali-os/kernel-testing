@@ -23,10 +23,10 @@
  */
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
-#include <ddk/convert.h>
-#include <ddk/dma.h>
+#include <ddk/convert/device.h>
+#include <ddk/dma/dma.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -215,8 +215,8 @@ __CheckDeviceSideOn(struct EduTest *test, const char *claim, const char *step)
     size_t control = 0;
     oserr_t status;
 
-    status = DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_READ,
-                           EDU_MSI_CAPABILITY + EDU_MSI_CONTROL, &control, 2);
+    status = DeviceBusReadConfig(test->Device->Base.Id,
+                                 EDU_MSI_CAPABILITY + EDU_MSI_CONTROL, 2, &control);
     if (status != OS_EOK || !(control & EDU_MSI_CONTROL_ENABLE)) {
         ERROR("EDU MSI %s: %s: MSI is not enabled on the device: status=%u control=%x", claim, step,
               status, (unsigned)control);
@@ -566,16 +566,15 @@ __Run(struct EduTest *test)
             return status;
         }
         command = 0;
-        status =
-            DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_READ, 4, &command, 2);
+        status = DeviceBusReadConfig(test->Device->Base.Id, 4, 2, &command);
         if (status != OS_EOK || !(command & 0x400)) {
             return OS_EUNKNOWN;
         }
         // A raw write during reservation must be rejected without touching MSI.
         // The write goes past the standard header (EDU_MSI_CAPABILITY), as
         // deviced refuses any raw write into the header with OS_EPERMISSIONS.
-        if (DeviceIoctlEx(test->Device->Base.Id, DEVICEMANAGER_IOCTL_EXT_WRITE, EDU_MSI_CAPABILITY,
-                          &command, 2) != OS_EBUSY) {
+        if (DeviceBusWriteConfig(test->Device->Base.Id, EDU_MSI_CAPABILITY,
+                                 2, command) != OS_EBUSY) {
             return OS_EUNKNOWN;
         }
         status = __SetTestHandler(test);
@@ -633,12 +632,11 @@ __Run(struct EduTest *test)
         if (status != OS_EOK) {
             return status;
         }
-        status = DeviceIoctlEx(
+        status = DeviceBusReadConfig(
             test->Device->Base.Id,
-            DEVICEMANAGER_IOCTL_EXT_READ,
             4,
-            &command,
-            2
+            2,
+            &command
         );
         if (status != OS_EOK || !(command & 0x400)) {
             ERROR("EDU MSI bus-disable state lost during Release");

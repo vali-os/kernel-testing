@@ -22,7 +22,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -D__time64_t=int64_t -DNDEBUG -DVALI -Wno-macro-redefined -Wno-unused-command-line-argument
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libddk/sd/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libddk/sd/include librt/libds/include librt/libgracht/include \
                librt/libacpi/source/include services/deviced services/deviced/include; do
     flags+=(-I "$root/$include")
 done

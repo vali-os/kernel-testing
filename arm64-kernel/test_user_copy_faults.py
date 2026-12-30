@@ -34,7 +34,7 @@ COPY = 'kernel/memory/space/usercopy.c'
 MACROS = {HANDLER: 'EXCEPTIONS_SOURCE', COPY: 'USER_COPY_SOURCE', FAULT: 'ARM64_COPY_SOURCE'}
 COMPILER = os.environ.get('ARM64_CLANG', '/usr/local/valicc/bin/clang')
 INCLUDES = ('librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-            'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include',
+            'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include', 'librt/libacpi/source/include',
             'kernel/memory/space')
 RANGES = ('MayFill', 'MustNotFill')
 TIMEOUT = 60

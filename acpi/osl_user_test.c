@@ -17,7 +17,7 @@
 #include <acpi.h>
 #include <accommon.h>
 #include <acvaliu.h>
-#include <ddk/firmware.h>
+#include <ddk/firmware/firmware.h>
 #include <ddk/io.h>
 #include <os/syslog.h>
 #include <firmware/acpi/tables.h>

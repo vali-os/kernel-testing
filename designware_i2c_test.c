@@ -20,12 +20,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
 #include <ddk/interrupts/pci.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <gracht/server.h>
 #include <io.h>
@@ -1650,6 +1650,7 @@ __RegisterDevice(void* argument)
 
     (void)argument;
     device->Base.Id = DEVICE_ID;
+    device->Base.Kind = DeviceDescriptionBus;
     device->Base.Length = sizeof(BusDevice_t);
     device->IoSpaces[0].Id = RANGE_ID;
     device->Type = BusTypePci;

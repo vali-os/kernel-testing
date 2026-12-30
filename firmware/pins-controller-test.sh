@@ -76,7 +76,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 includes=()
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include \
                services/deviced services/deviced/include; do
     includes+=(-I "$root/$include")
 done
@@ -85,7 +85,7 @@ build_and_run() {
     local inc_root="$1"
     local local_flags=("${flags[@]}")
     for include in kernel/include boot/include librt/libos/include librt/libfdt/include \
-                   librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
+                   librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
         local_flags+=(-I "$root/$include")
     done
     local_flags+=(-idirafter "$root/librt/libc/include")
@@ -175,7 +175,7 @@ flags = ["-std=c11", "-fms-extensions", "-DKERNELAPI=", "-DKERNELABI=",
          "-fdata-sections", "-Wl,--gc-sections", "-fsanitize=address,undefined", "-g"]
 base_includes = []
 for inc in ("kernel/include", "boot/include", "librt/libos/include",
-            "librt/libfdt/include", "librt/libddk/include", "librt/libds/include",
+            "librt/libfdt/include", "librt/libddk/system/include", "librt/libds/include",
             "librt/libgracht/include", "librt/libacpi/source/include"):
     base_includes += ["-I", str(root / inc)]
 base_includes += ["-idirafter", str(root / "librt/libc/include")]

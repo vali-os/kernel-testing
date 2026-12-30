@@ -160,31 +160,32 @@ __Reset(
 static void
 __TestRegister(void)
 {
-    Device_t device = { .Id = 5, .Length = sizeof(Device_t) };
+    Device_t device = { .Id = 5, .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
+    uuid_t   registeredId = UUID_INVALID;
     int      step;
 
     // A description that cannot be converted is refused before anything is sent.
     __Reset(STEP_NONE, OS_EOK);
     device.Length = 0;
-    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER) == UUID_INVALID);
-    CHECK(g_step == 0 && device.Id == 5 && g_errors == 1);
+    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER, &registeredId) == OS_EINVALPARAMS);
+    CHECK(g_step == 0 && device.Id == 5 && registeredId == UUID_INVALID && g_errors == 1);
     device.Length = sizeof(Device_t);
 
     // A failed step ends the request. g_step shows that no later step ran.
     for (step = STEP_SEND; step <= STEP_DECODE; step++) {
         __Reset(step, OS_EOK);
-        CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER) == UUID_INVALID);
-        CHECK(g_step == step && device.Id == 5 && g_errors == 1 && g_warnings == 0);
+        CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER, &registeredId) == OS_EPROTOCOL);
+        CHECK(g_step == step && device.Id == 5 && registeredId == UUID_INVALID && g_errors == 1 && g_warnings == 0);
     }
 
     // The device service answered, but refused the device.
     __Reset(STEP_NONE, OS_EEXISTS);
-    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER) == UUID_INVALID);
-    CHECK(g_step == 3 && device.Id == 5 && g_errors == 0 && g_warnings == 1);
+    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER, &registeredId) == OS_EEXISTS);
+    CHECK(g_step == 3 && device.Id == 5 && registeredId == UUID_INVALID && g_errors == 0 && g_warnings == 1);
 
     __Reset(STEP_NONE, OS_EOK);
-    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER) == 77);
-    CHECK(g_step == 3 && device.Id == 77 && g_errors == 0 && g_warnings == 0);
+    CHECK(DeviceRegister(&device, DEVICE_REGISTER_FLAG_LOADDRIVER, &registeredId) == OS_EOK);
+    CHECK(g_step == 3 && device.Id == 77 && registeredId == 77 && g_errors == 0 && g_warnings == 0);
 }
 
 static void

@@ -95,7 +95,7 @@ def main():
                    '-fdata-sections', '-Wl,--gc-sections', '-fsanitize=address,undefined',
                    '-fno-sanitize-recover=all', '-g', '-I' + directory]
         command += ['-I' + str(ROOT / path) for path in
-                    ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/include',
+                    ('librt/libc/include', 'librt/libos/include', 'librt/libds/include', 'librt/libddk/system/include',
                      'librt/libgracht/include', 'librt/libusb/include', 'modules/input/ps2',
                      'modules/input/ps2/devices')]
         binary = str(Path(directory) / 'test')

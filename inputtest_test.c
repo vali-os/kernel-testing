@@ -31,7 +31,7 @@
  */
 
 #include <ctt_input_service_client.h>
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <errno.h>
 #include <gracht/link/vali.h>
 #include <os/keycodes.h>

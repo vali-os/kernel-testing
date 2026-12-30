@@ -34,7 +34,7 @@ def host_run(output, mutant=None, mutation=None):
                       arm64_modules.module_dir("smmu")):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     if mutant is not None:
         macro = "ARM_SMMU_UNITS_SOURCE" if mutant[0] == UNITS else "ARM_SMMU_IOMMU_SOURCE"
@@ -59,7 +59,7 @@ def compile_targets(output):
              "-ffreestanding", "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a",
              "-mno-outline-atomics", "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include",
+                      "librt/libddk/system/include", "librt/libds/include", "librt/libacpi/source/include",
                       "librt/libfdt/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags()

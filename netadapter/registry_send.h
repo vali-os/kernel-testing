@@ -11,7 +11,7 @@
 #ifndef __NET_TEST_REGISTRY_SEND_H__
 #define __NET_TEST_REGISTRY_SEND_H__
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 #include "registry_worker.h"
 

@@ -50,7 +50,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ('device', 'file', 'process', 'usb', 'contracts/driver', 'contracts/filesystem', 'contracts/usbhost',
              'contracts/usbhub')
-INCLUDES = ('librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+INCLUDES = ('librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
             'librt/libgracht/include', 'librt/libusb/include')
 FLAGS = ['-std=gnu11', '-fms-extensions', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
          '-DSERVICEABI=', '-D__time64_t=int64_t', '-DNDEBUG', '-DTESTING', '-DMOLLENOS', '-DVALI',
@@ -158,7 +158,7 @@ MUTATIONS = [
      'the port description of a SuperSpeed hub is read in the USB 2 layout'),
 
     # The hub itself and its changes while it runs.
-    ('hub_port', HUBC, 'usbDevice->DeviceContext.speed >= USBSPEED_SUPER ?', 'usbDevice->DeviceContext.speed > USBSPEED_SUPER ?',
+    ('hub_port', HUBC, 'usbDevice->DeviceContext.Speed >= USBSPEED_SUPER ?', 'usbDevice->DeviceContext.Speed > USBSPEED_SUPER ?',
      'a hub at SuperSpeed is taken for a USB 2 hub'),
     ('hub_port', HUBC, '    if (descriptor.NumberOfPorts > HUB_SS_PORTS_MAX) {', '    if (false) {',
      'a SuperSpeed hub with more than 15 ports is used'),
@@ -333,7 +333,7 @@ MUTATIONS = [
     ('hub_removal', HUBC, '            g_Subscriptions[i].references++;\n',
      '', 'the second hub of a controller driver is not counted'),
     ('hub_removal', HUBC, '    if (driverId == UUID_INVALID) {\n        return;\n    }\n',
-     '    driverId = hubDevice->Base->DeviceContext.controller_driver_id;\n', 'a hub that never subscribed takes a count away'),
+     '    driverId = hubDevice->Base->DeviceContext.ControllerDriverId;\n', 'a hub that never subscribed takes a count away'),
     ('hub_removal', HUBC, '    if (foundIndex == -1) {\n        ERROR',
      '    if (false) {\n        ERROR', 'a full table is written in front of its start'),
     ('hub_removal', HUBC, '    free(hubDevice->Interrupt);\n    __FreeDescription(hubDevice->Base);\n',
@@ -406,12 +406,12 @@ MUTATIONS = [
      'a disable reads the port of a hub that leaves'),
 
     # usbd: the depth of a SuperSpeed hub.
-    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;',
+    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.Speed >= USBSPEED_SUPER;',
      'isSuperSpeed = false;', 'a SuperSpeed hub is not told its depth'),
-    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;',
+    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.Speed >= USBSPEED_SUPER;',
      'isSuperSpeed = hubDevice != NULL;', 'a USB 2 hub is sent a depth'),
-    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed >= USBSPEED_SUPER;',
-     'isSuperSpeed = hubDevice != NULL && hubDevice->Base.speed == USBSPEED_SUPER;',
+    ('usbd_hub', HUBS, 'isSuperSpeed = hubDevice != NULL && hubDevice->Base.Speed >= USBSPEED_SUPER;',
+     'isSuperSpeed = hubDevice != NULL && hubDevice->Base.Speed == USBSPEED_SUPER;',
      'a hub at 10 Gbit/s is not told its depth'),
     ('usbd_hub', HUBS, '        depth++;\n', '', 'every hub is told depth 0'),
     ('usbd_hub', HUBS, '        if (depth == USB_HUB_DEPTH_MAX) {\n            return OS_ENOTSUPPORTED;\n        }\n', '',

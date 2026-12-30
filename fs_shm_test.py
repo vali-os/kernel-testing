@@ -65,7 +65,7 @@ def main():
                  "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
         for include in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                        "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
+                        "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include",
                         "librt/libusb/include", "librt/libddk/fs/include",
                         "tools/rd/libvafs/include"):
             flags += ["-I", str(ROOT / include)]

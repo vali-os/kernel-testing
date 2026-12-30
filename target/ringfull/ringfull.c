@@ -52,8 +52,8 @@
  * the numbers below need no lock.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <errno.h>
 #include <os/services/process.h>
 #include <os/time.h>

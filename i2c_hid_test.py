@@ -246,7 +246,7 @@ def host_flags(output, generated):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(shims), "-isystem", str(generated)]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libos/include", "librt/libddk/include", "librt/libddk/hid/include", "librt/libds/include", "librt/libgracht/include")]
+              ("librt/libos/include", "librt/libddk/system/include", "librt/libddk/hid/include", "librt/libds/include", "librt/libgracht/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -282,7 +282,7 @@ def cross_compile(output, generated, mutation_check):
     mutants = handler_mutants(output) if mutation_check else []
     includes = ["-isystem", str(generated)]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include", "librt/libddk/hid/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include", "librt/libddk/hid/include",
         "librt/libds/include", "librt/libgracht/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
@@ -358,7 +358,7 @@ def core_flags():
              "-Werror=implicit-function-declaration",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include", "librt/libddk/hid/include")]
+              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/system/include", "librt/libddk/hid/include")]
     return flags
 
 

@@ -48,7 +48,7 @@ def host_run(output, mutation=None):
     for directory in ("testing/include", "kernel/include", "librt/libos/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     sources = [output / "testing/smmu/stage2_format_test.c", output / FORMAT]
     binary = output / "stage2-format-test"
@@ -69,7 +69,7 @@ def compile_target(output):
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-march=armv8-a", "-mno-outline-atomics",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include"):
+                      "librt/libddk/system/include", "librt/libds/include"):
         flags += ["-I" + str(ROOT / directory)]
     flags += arm64_modules.include_flags(root=output) + arm64_modules.include_flags()
     subprocess.run(flags + ["-c", str(ROOT / FORMAT), "-o", str(output / "stage2-format.obj")], check=True)

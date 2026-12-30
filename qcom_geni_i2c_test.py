@@ -284,7 +284,7 @@ def host_flags(output, generated):
     # The generated bindings are not held to the driver's warning rules.
     flags += ["-I" + str(shims), "-isystem", str(generated)]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libos/include", "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+              ("librt/libos/include", "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -326,7 +326,7 @@ def cross_compile(output, generated):
         return
     includes = ["-isystem", str(generated), "-I" + str(LIBRARY / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

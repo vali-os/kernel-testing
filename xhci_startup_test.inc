@@ -101,7 +101,7 @@ __TestInterruptStartup(void)
 
     // Model removal and fatal interrupt processing while interrupt enable
     // yields. Neither may be overwritten by the later run operation.
-    controller.Base.Interrupt.IsPci = 1;
+    controller.Base.Interrupt.BusKind = DeviceInterruptBusPci;
     g_startupController = &controller;
     for (g_startupInterruption = 1; g_startupInterruption <= 2; g_startupInterruption++) {
         controller.Base.State.Phase = USB_CONTROLLER_INITIALIZING;

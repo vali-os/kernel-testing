@@ -168,53 +168,59 @@ oserr_t UsbHubDisablePort(uuid_t driver, uuid_t hub, uint8_t port)
     g_zeroPort = -1;
     return OS_EOK;
 }
-enum USBTransferCode UsbExecutePacket(usb_device_context_t* device, uint8_t direction,
+enum USBTransferCode UsbExecutePacket(UsbDeviceContext_t* device, uint8_t direction,
     uint8_t type, uint8_t low, uint8_t high, uint16_t index, uint16_t length, void* data)
 {
     (void)direction; (void)type; (void)low; (void)high; (void)index;
-    CHECK(length == 8 && g_zeroPort == device->port_address);
+    CHECK(length == 8 && g_zeroPort == device->PortAddress);
     __Yield();
     // SuperSpeed devices report the exponent: 9 means 512 bytes.
-    ((usb_device_descriptor_t*)data)->MaxPacketSize = device->speed >= USBSPEED_SUPER ? 9 : 8;
+    ((usb_device_descriptor_t*)data)->MaxPacketSize = device->Speed >= USBSPEED_SUPER ? 9 : 8;
     return g_failInitial ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS;
 }
-enum USBTransferCode UsbSetAddress(usb_device_context_t* device, int address)
+enum USBTransferCode UsbSetAddress(UsbDeviceContext_t* device, int address)
 {
-    uint16_t size = device->device_mps;
-    CHECK(g_zeroPort == device->port_address && address != 0);
+    uint16_t size = device->DeviceMps;
+    CHECK(g_zeroPort == device->PortAddress && address != 0);
     __Yield();
     // A real controller refuses Address Device when the control packet size
     // does not fit the speed.
-    if (device->speed >= USBSPEED_SUPER ? size != 512 : (size != 8 && size != 16 && size != 32 && size != 64)) {
+    if (device->Speed >= USBSPEED_SUPER ? size != 512 : (size != 8 && size != 16 && size != 32 && size != 64)) {
         return USBTRANSFERCODE_INVALID;
     }
     return g_failAddress ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS;
 }
-enum USBTransferCode UsbGetDeviceDescriptor(usb_device_context_t* device, usb_device_descriptor_t* out)
+enum USBTransferCode UsbGetDeviceDescriptor(UsbDeviceContext_t* device, usb_device_descriptor_t* out)
 {
-    CHECK(device->device_address != 0 && g_zeroPort == -1);
+    CHECK(device->DeviceAddress != 0 && g_zeroPort == -1);
     __Yield();
     memset(out, 0, sizeof(*out)); out->Class = 3;
-    out->MaxPacketSize = device->speed >= USBSPEED_SUPER ? 9 : 8;
+    out->MaxPacketSize = device->Speed >= USBSPEED_SUPER ? 9 : 8;
     return USBTRANSFERCODE_SUCCESS;
 }
-enum USBTransferCode UsbGetStringDescriptor(usb_device_context_t* device, size_t language,
+enum USBTransferCode UsbGetStringDescriptor(UsbDeviceContext_t* device, size_t language,
     size_t index, mstring_t** out)
 { (void)device; (void)language; (void)index; __Yield(); *out = NULL; return USBTRANSFERCODE_SUCCESS; }
-enum USBTransferCode UsbGetActiveConfigDescriptor(usb_device_context_t* device, usb_device_configuration_t* out)
+enum USBTransferCode UsbGetActiveConfigDescriptor(UsbDeviceContext_t* device, usb_device_configuration_t* out)
 { (void)device; __Yield(); memset(out, 0, sizeof(*out)); out->base.ConfigurationValue = 1; return USBTRANSFERCODE_SUCCESS; }
 // The fake device reports no configuration count, so usbd makes no choice and
 // never reads a configuration by its position.
-enum USBTransferCode UsbGetConfigDescriptor(usb_device_context_t* device, int index, usb_device_configuration_t* out)
+enum USBTransferCode UsbGetConfigDescriptor(UsbDeviceContext_t* device, int index, usb_device_configuration_t* out)
 { (void)device; (void)index; (void)out; CHECK(0); return USBTRANSFERCODE_STALL; }
 void UsbFreeConfigDescriptor(usb_device_configuration_t* config) { (void)config; }
-enum USBTransferCode UsbSetConfiguration(usb_device_context_t* device, int config)
+enum USBTransferCode UsbSetConfiguration(UsbDeviceContext_t* device, int config)
 { (void)device; CHECK(config == 1); __Yield(); return g_failConfig ? USBTRANSFERCODE_STALL : USBTRANSFERCODE_SUCCESS; }
-uuid_t DeviceRegister(Device_t* device, unsigned int flags)
-{ (void)device; (void)flags; __Yield(); g_registered++; g_order[g_orderCount++] = 2; return g_failRegister ? UUID_INVALID : 100 + g_registered; }
+oserr_t DeviceRegister(Device_t* device, unsigned int flags, uuid_t* deviceIdOut)
+{
+    (void)flags; __Yield(); g_registered++; g_order[g_orderCount++] = 2;
+    if (g_failRegister) { return OS_EUNKNOWN; }
+    device->Id = 100 + g_registered;
+    if (deviceIdOut != NULL) { *deviceIdOut = device->Id; }
+    return OS_EOK;
+}
 oserr_t DeviceUnregister(uuid_t device, unsigned int flags)
 { (void)flags; CHECK(device >= 100); __Yield(); return OS_EOK; }
-oserr_t UsbDetachDevice(uuid_t controller, usb_device_context_t* device)
+oserr_t UsbDetachDevice(uuid_t controller, UsbDeviceContext_t* device)
 { CHECK(controller == 10 && UsbCoreControllerGet(controller) != NULL); (void)device; __Yield(); g_detaches++; g_order[g_orderCount++] = 5; return OS_EOK; }
 
 static void __stdcall __WorkerJob(void* argument)
@@ -384,8 +390,8 @@ static void __TestConcurrentEnumeration(void)
     __Run(4);
     hub = UsbCoreHubsGet(10);
     CHECK(g_waiters > 0 && g_resets == 4 && g_registered == 2);
-    CHECK(hub->Ports[0]->Device->Base.device_address == 1);
-    CHECK(hub->Ports[1]->Device->Base.device_address == 2);
+    CHECK(hub->Ports[0]->Device->Base.DeviceAddress == 1);
+    CHECK(hub->Ports[1]->Device->Base.DeviceAddress == 2);
     CHECK(g_zeroPort == -1 && !UsbCoreControllerGet(10)->EnumerationRecovery.Pending);
     __Finish();
     CHECK(g_detaches == 2);
@@ -406,7 +412,7 @@ static void __TestFailure(int stage)
     g_failInitial = g_failAddress = g_failConfig = g_failRegister = 0;
     g_failReset = g_disabledReset = 0;
     g_jobs[0].Port = 1; __Run(1);
-    CHECK(UsbCoreHubsGet(10)->Ports[1]->Device->Base.device_address == 1);
+    CHECK(UsbCoreHubsGet(10)->Ports[1]->Device->Base.DeviceAddress == 1);
     __Finish();
 }
 static void __TestFailedIsolation(void)
@@ -559,7 +565,7 @@ static void __TestSuperSpeedAddress(void)
 {
     __Init(); g_ports[0].Speed = USBSPEED_SUPER;
     __Run(1);
-    CHECK(g_registered == 1 && UsbCoreHubsGet(10)->Ports[0]->Device->Base.device_mps == 512);
+    CHECK(g_registered == 1 && UsbCoreHubsGet(10)->Ports[0]->Device->Base.DeviceMps == 512);
     __Finish();
 }
 static void __TestHubAndPortCleanup(void)

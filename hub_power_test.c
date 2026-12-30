@@ -25,7 +25,7 @@ OSSysLogWrite(
 
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t direction,
     _In_ uint8_t type,
     _In_ uint8_t valueLow,
@@ -39,7 +39,7 @@ UsbExecutePacket(
 
     CHECK(type == USBPACKET_TYPE_GET_DESC && length == 8);
     memset(buffer, 0, length);
-    if (context->speed >= USBSPEED_SUPER) {
+    if (context->Speed >= USBSPEED_SUPER) {
         CHECK(valueHigh == DESCRIPTOR_TYPE_HUB_SUPERSPEED);
         usb3->NumberOfPorts = g_ports;
         usb3->PowerOnDelay = g_delay;
@@ -113,7 +113,7 @@ __TestPowerSequence(
     _In_ uint8_t ports,
     _In_ uint8_t failPort)
 {
-    UsbDevice_t device = { .DeviceContext.speed = speed };
+    UsbDevice_t device = { .DeviceContext.Speed = speed };
     HubDevice_t hub = { .Base = &device };
 
     g_delay = delay;

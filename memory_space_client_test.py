@@ -25,7 +25,7 @@ oserr_t Syscall_CreateMemorySpaceMapping(uuid_t, struct MemoryMappingParameters*
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
-                  ("testing/include", "librt/libos/include", "librt/libddk/include")]
+                  ("testing/include", "librt/libos/include", "librt/libddk/system/include")]
         binary = output / "test"
         sources = ("testing/memory_space_client_test.c", "librt/libos/memory_space.c")
         subprocess.run(flags + [str(ROOT / path) for path in sources] +

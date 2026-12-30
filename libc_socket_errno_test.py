@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory(prefix='vali-libc-socket-') as directory:
              '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libc/stdio/core')]
+               'librt/libddk/system/include', 'librt/libc/stdio/core')]
     sources = ['stdio/core/iod_bitmap.c', 'io/close.c', 'os/ipc.c',
                'inet/socket.c', 'inet/socketpair.c'] + ['inet/' + name for name in INET]
     binary = str(Path(directory) / 'test')

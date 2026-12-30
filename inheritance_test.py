@@ -16,7 +16,7 @@ with tempfile.TemporaryDirectory(prefix="vali-inheritance-") as directory:
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-mllvm", "-asan-globals=0",
              "-g", "-I" + directory]
     flags += ["-I" + str(ROOT / path) for path in
-              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/include",
+              ("librt/libc/include", "librt/libos/include", "librt/libds/include", "librt/libddk/system/include",
                "librt/libgracht/include", "services/processd/include")]
     environment = dict(os.environ)
     environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"

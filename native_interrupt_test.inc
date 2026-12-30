@@ -1,4 +1,4 @@
-#include <ddk/types/interrupt-source.h>
+#include <ddk/types/interrupt_source.h>
 #include <os/types/interrupt_group.h>
 #include <os/types/interrupt_controller.h>
 #include <ddk/interrupts/bus.h>
@@ -300,7 +300,7 @@ static void __TestNativeInterrupts(void)
         .ControllerID = 78
     };
     InterruptGroupResult_t result;
-    Device_t device = { .Id = 42, .Length = sizeof(Device_t) };
+    Device_t device = { .Id = 42, .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
     DeviceInterrupt_t interrupt;
     uuid_t id = 0xdead;
     uint32_t count;

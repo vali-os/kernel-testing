@@ -292,7 +292,7 @@ __TwoConfigDevice(
 static void
 __TestConfigurationRead(void)
 {
-    usb_device_context_t       device = { .device_mps = 64 };
+    UsbDeviceContext_t       device = { .DeviceMps = 64 };
     usb_device_configuration_t configuration;
     enum USBTransferCode       result;
     uint8_t*                   bytes;
@@ -312,16 +312,16 @@ __TestConfigurationRead(void)
     CHECK(g_twoConfigDevice.PacketCount == 2);
     CHECK(g_twoConfigDevice.Packets[0].ValueLo == 1 && g_twoConfigDevice.Packets[0].Length == 9);
     CHECK(g_twoConfigDevice.Packets[1].ValueLo == 1 && g_twoConfigDevice.Packets[1].Length == 80);
-    CHECK(device.configuration_length == 0);
+    CHECK(device.ConfigurationLength == 0);
     free(bytes);
 
     // Position 1 selected: the first read stores the length, the second one
     // needs no header.
-    device.configuration_index = 1;
+    device.ConfigurationIndex = 1;
     g_twoConfigDevice.PacketCount = 0;
     result = UsbGetConfigDescriptorBytes(&device, 1, &bytes, &length);
     CHECK(result == USBTRANSFERCODE_SUCCESS && g_twoConfigDevice.PacketCount == 2);
-    CHECK(device.configuration_length == sizeof(g_ecmConfig));
+    CHECK(device.ConfigurationLength == sizeof(g_ecmConfig));
     free(bytes);
     result = UsbGetConfigDescriptorBytes(&device, 1, &bytes, &length);
     CHECK(result == USBTRANSFERCODE_SUCCESS && g_twoConfigDevice.PacketCount == 3);
@@ -337,7 +337,7 @@ __TestConfigurationRead(void)
     CHECK(g_twoConfigDevice.PacketCount == 2);
     CHECK(g_twoConfigDevice.Packets[0].ValueLo == 0 && g_twoConfigDevice.Packets[0].Length == 9);
     CHECK(g_twoConfigDevice.Packets[1].ValueLo == 0 && g_twoConfigDevice.Packets[1].Length == 32);
-    CHECK(device.configuration_length == sizeof(g_ecmConfig));
+    CHECK(device.ConfigurationLength == sizeof(g_ecmConfig));
     free(bytes);
 
     // The parsed forms: the selected configuration is ECM, position 0 is RNDIS.
@@ -358,11 +358,11 @@ __TestConfigurationRead(void)
 
     // A header with a total length below its own 9 bytes, or of another
     // descriptor type, ends the read after the header.
-    device.configuration_length = 0;
+    device.ConfigurationLength = 0;
     g_twoConfigDevice.TotalLengthOverride = 4;
     result = UsbGetConfigDescriptorBytes(&device, 1, &bytes, &length);
     CHECK(result == USBTRANSFERCODE_INVALID && bytes == NULL && length == 0);
-    CHECK(g_twoConfigDevice.PacketCount == 1 && device.configuration_length == 0);
+    CHECK(g_twoConfigDevice.PacketCount == 1 && device.ConfigurationLength == 0);
     g_twoConfigDevice.TotalLengthOverride = 0;
     g_twoConfigDevice.TypeOverride = USB_DESCRIPTOR_DEVICE;
     result = UsbGetConfigDescriptorBytes(&device, 1, &bytes, &length);
@@ -373,14 +373,14 @@ __TestConfigurationRead(void)
     // parser ends at the first zero length.
     g_twoConfigDevice.TotalLengthOverride = 200;
     CHECK(UsbGetActiveConfigDescriptor(&device, &configuration) == USBTRANSFERCODE_SUCCESS);
-    CHECK(device.configuration_length == 200);
+    CHECK(device.ConfigurationLength == 200);
     CHECK(configuration.interfaces[1].settings[1].endpoints[1].Address == 0x02);
     UsbFreeConfigDescriptor(&configuration);
     g_twoConfigDevice.TotalLengthOverride = 0;
 
     // A failed read gives no bytes.
     g_usbResult = CTT_USB_TRANSFER_STATUS_STALL;
-    device.configuration_length = 0;
+    device.ConfigurationLength = 0;
     result = UsbGetConfigDescriptorBytes(&device, 1, &bytes, &length);
     CHECK(result == USBTRANSFERCODE_STALL && bytes == NULL && length == 0);
     CHECK(UsbGetActiveConfigDescriptor(&device, &configuration) == USBTRANSFERCODE_STALL);

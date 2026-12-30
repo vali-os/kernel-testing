@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 HARNESS = 'testing/x86_gate_test.c'
 TABLE = {64: 'kernel/arch/x86/descriptors/idt-x64.c', 32: 'kernel/arch/x86/descriptors/idt-x32.c'}
 INCLUDES = ('kernel/include', 'kernel/arch/x86/cpu/include', 'kernel/arch/x86/descriptors/include',
-            'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+            'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
             'librt/libds/include', 'librt/libacpi/source/include')
 TIMEOUT = 60
 

@@ -9,7 +9,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= -DSERVICEAPI= -DSERVIC
     -ffunction-sections -fdata-sections -Wl,--gc-sections
     -fsanitize=address,undefined -fno-sanitize-recover=all -g)
 for include in services/deviced services/deviced/include kernel/include boot/include librt/libc/include librt/libos/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include \
                librt/libacpi/source/include; do
     flags+=(-I "$root/$include")
 done

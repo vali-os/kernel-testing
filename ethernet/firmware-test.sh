@@ -22,7 +22,7 @@ reader_flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=s
               -D__time64_t=int64_t -DNDEBUG -DVALI -Wno-macro-redefined -Wno-unused-command-line-argument
               -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include \
                services/deviced services/deviced/include librt; do
     reader_flags+=(-I "$root/$include")
 done
@@ -37,7 +37,7 @@ driver_flags=(-std=c11 -fms-extensions -DVALI -DMOLLENOS -D_POSIX_C_SOURCE=20080
               -Wno-unused-function -Wno-unused-parameter -Wno-sign-compare -Wno-ignored-attributes
               -ffunction-sections -fdata-sections -fsanitize=address,undefined -g)
 for include in testing/netadapter/include testing/include librt/libos/include librt/libgracht/include \
-               librt/libddk/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
+               librt/libddk/system/include librt/libddk/eth/include librt/libds/include librt/libusb/include; do
     driver_flags+=(-I "$root/$include")
 done
 driver_flags+=(-isystem "$temporary" -idirafter "$root/librt/libc/include")

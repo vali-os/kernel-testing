@@ -33,7 +33,7 @@
 #include <string.h>
 
 #include <ddk/devices/controller.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <dependency/consumer/consumer.h>
 #include <dependency/controller/calls.h>
 #include <dependency/controller/controller.h>

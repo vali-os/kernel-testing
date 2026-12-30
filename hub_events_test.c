@@ -71,7 +71,7 @@ usched_job_join(
 
 enum USBTransferCode
 UsbClearFeature(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -83,7 +83,7 @@ UsbClearFeature(
 
 oserr_t
 UsbEndpointReset(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               endpoint)
 {
     CHECK(!g_inCallback && g_recovery++ == 1 && endpoint == 1);
@@ -92,7 +92,7 @@ UsbEndpointReset(
 
 oserr_t
 UsbTransferResetPeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     CHECK(!g_inCallback && g_recovery++ == 2 && transferId == 23);

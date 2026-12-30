@@ -239,7 +239,7 @@ DeviceInterruptSelectSource(
     _InOut_ DeviceInterrupt_t* interrupt,
     _In_    uint32_t           index)
 {
-    CHECK(interrupt->State == NULL && !interrupt->IsPci);
+    CHECK(interrupt->State == NULL && interrupt->BusKind != DeviceInterruptBusPci);
     interrupt->SourceIndex = index;
     return OS_EOK;
 }
@@ -339,6 +339,7 @@ __AcpiDevice(
 
     CHECK(device != NULL);
     device->Base.Id = id;
+    device->Base.Kind = DeviceDescriptionAcpi;
     device->Base.Length = sizeof(*device);
     device->Version = ACPI_DEVICE_VERSION;
     device->Status = 0x0F;

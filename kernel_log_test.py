@@ -174,7 +174,7 @@ def compile_command(binary, sanitizer):
                '-Wno-unknown-warning-option', '-g', f'-fsanitize={sanitizer}',
                '-fno-sanitize-recover=all', '-pthread', '-fuse-ld=lld']
     for include in ('kernel/include', 'kernel/components', 'boot/include',
-                    'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+                    'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include'):
         command += ['-I', str(ROOT / include)]
     command += [str(ROOT / 'testing/kernel_log_test.c'), '-o', str(binary)]

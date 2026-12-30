@@ -221,7 +221,7 @@ def main():
                         "--out", directory, "--lang-c"], check=True)
         includes = ["testing/netadapter/include", "testing/include", "testing", "services/netd/adapters/session",
                     "services/netd", "modules/virtio/net", "librt/libddk/virtio/include", "librt/libddk/eth/include", "librt/libddk/eth",
-                    "librt/libos/include", "librt/libgracht/include", "librt/libddk/include", "librt/libds/include"]
+                    "librt/libos/include", "librt/libgracht/include", "librt/libddk/system/include", "librt/libds/include"]
         sources = ["testing/netadapter/virtio_test.c", "testing/net_shm_mock.c"]
         if not args.sessions_only:
             sources += [f"services/netd/adapters/session/{name}.c" for name in

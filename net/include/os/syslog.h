@@ -1,13 +1,13 @@
 /**
- * Host-test replacement for ddk/utils.h. The production header pulls in target
+ * Host-test replacement for os/syslog.h. The production header pulls in target
  * logging and thread-local storage that do not exist on the host. These macros
  * keep every argument in use, so the compiler still checks the format strings,
  * and print only when NET_TEST_VERBOSE is set in the environment. ERROR lines
  * are counted, so a test can check that a path logs none.
  */
 
-#ifndef __NET_TEST_DDK_UTILS_H__
-#define __NET_TEST_DDK_UTILS_H__
+#ifndef __OS_SYSLOG_H__
+#define __OS_SYSLOG_H__
 
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -42,11 +42,13 @@ NetTestLog(
     fputc('\n', stderr);
 }
 
+#define NOTICE(...)  NetTestLog("NOTICE", __VA_ARGS__)
 #define TRACE(...)   NetTestLog("TRACE", __VA_ARGS__)
 #define DEBUG(...)   NetTestLog("DEBUG", __VA_ARGS__)
 #define WARNING(...) NetTestLog("WARN", __VA_ARGS__)
+#define WARNING_IF(cond, ...) do { if ((cond)) { NetTestLog("WARN", __VA_ARGS__); } } while (0)
 // The tests check log lines, not how often a once-only warning repeats.
 #define WARNING_ONCE(id, ...) NetTestLog("WARN", __VA_ARGS__)
 #define ERROR(...)   (atomic_fetch_add(&NetTestErrorLines, 1), NetTestLog("ERROR", __VA_ARGS__))
 
-#endif //!__NET_TEST_DDK_UTILS_H__
+#endif //!__OS_SYSLOG_H__

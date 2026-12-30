@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory(prefix='vali-served-setup-') as directory:
              '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/served/include', 'librt/libos/include',
-               'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+               'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include')]
     binary = str(output / 'test')
 
     # setup.c is built with exit renamed to __TestExit, after stdlib.h has

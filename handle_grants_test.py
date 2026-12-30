@@ -46,7 +46,7 @@ def main():
         flags += ["-I" + str(ROOT / path) for path in
                   ("testing/include", "kernel/include", "librt/libos/include")]
         flags += ["-isystem" + str(ROOT / path) for path in
-                  ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                  ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         binary = str(output / "handle-grants")
         sources = ("testing/handle_grants_test.c", "librt/libds/hashtable.c",

@@ -191,7 +191,7 @@ __HubRequest(
 // requests.
 enum USBTransferCode
 UsbExecutePacket(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               direction,
     _In_ uint8_t               type,
     _In_ uint8_t               valueLow,
@@ -205,7 +205,7 @@ UsbExecutePacket(
     // The hub descriptor, of the type that fits the speed of the hub. Its
     // third byte is the number of ports in both layouts.
     if (type == USBPACKET_TYPE_GET_DESC) {
-        CHECK(length == 8 && valueHigh == (context->speed >= USBSPEED_SUPER ?
+        CHECK(length == 8 && valueHigh == (context->Speed >= USBSPEED_SUPER ?
               DESCRIPTOR_TYPE_HUB_SUPERSPEED : DESCRIPTOR_TYPE_HUB));
         memset(buffer, 0, length);
         ((uint8_t*)buffer)[2] = g_port.DescriptorPorts;
@@ -260,7 +260,7 @@ UsbExecutePacket(
 
 enum USBTransferCode
 UsbSetFeature(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uint8_t               target,
     _In_ uint16_t              index,
     _In_ uint16_t              feature)
@@ -332,7 +332,7 @@ static int           g_unregistered;
 
 oserr_t
 UsbTransferDequeuePeriodic(
-    _In_ usb_device_context_t* context,
+    _In_ UsbDeviceContext_t* context,
     _In_ uuid_t                transferId)
 {
     (void)context;
@@ -427,7 +427,7 @@ __Setup(
     g_warnings = 0;
     g_errors = 0;
     g_usbDevice.Base.Id = TEST_HUB_ID;
-    g_usbDevice.DeviceContext.speed = kind == HUB_KIND_SUPERSPEED ? USBSPEED_SUPER : USBSPEED_HIGH;
+    g_usbDevice.DeviceContext.Speed = kind == HUB_KIND_SUPERSPEED ? USBSPEED_SUPER : USBSPEED_HIGH;
     g_hub.Base = &g_usbDevice;
     g_hub.Kind = kind;
     g_hub.PortCount = TEST_PORTS;
@@ -557,7 +557,7 @@ __TestKind(void)
     for (i = 0; i < sizeof(speeds) / sizeof(speeds[0]); i++) {
         device = calloc(1, sizeof(UsbDevice_t));
         CHECK(device != NULL);
-        device->DeviceContext.speed = (uint8_t)speeds[i];
+        device->DeviceContext.Speed = (uint8_t)speeds[i];
         hub = HubDeviceCreate(device);
         CHECK(hub != NULL);
         CHECK(hub->Kind == (speeds[i] >= USBSPEED_SUPER ? HUB_KIND_SUPERSPEED : HUB_KIND_USB2));
@@ -1034,7 +1034,7 @@ __TestContract(void)
     device = calloc(1, sizeof(UsbDevice_t));
     CHECK(device != NULL);
     device->Base.Id = TEST_HUB_ID;
-    device->DeviceContext.speed = USBSPEED_SUPER;
+    device->DeviceContext.Speed = USBSPEED_SUPER;
     hub = HubDeviceCreate(device);
     CHECK(hub != NULL && hub->Kind == HUB_KIND_SUPERSPEED);
     hub->PortCount = TEST_PORTS;

@@ -10,7 +10,7 @@
 #include <ddk/devices/clock.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/controller.h>
-#include <ddk/devices/display.h>
+#include <ddk/devices/display_firmware.h>
 
 // Display stop requests the fake firmware driver received.
 static unsigned int g_fakeStopDisplays;

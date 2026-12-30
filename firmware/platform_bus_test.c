@@ -1165,7 +1165,7 @@ __CheckBcm2712Gpio(struct PlatformBus* bus)
     CHECK(gio->Firmware.Interrupts[0].Controller != 0);
     CHECK(gio->Firmware.Interrupts[0].Number == 0);
     CHECK(gio->Firmware.Interrupts[0].Type == 4);
-    CHECK(gio->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+    CHECK(gio->Firmware.Pending == (PLATFORM_DEVICE_PENDING_PREPARE |
         PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
     CHECK(gio->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(gio->DeviceId));
     CHECK(gioAon->Consumer.Binding == DmConsumerBindingAllowed && DmDeviceIsBindable(gioAon->DeviceId));
@@ -1326,7 +1326,7 @@ __Exercise(struct PlatformBus* bus, int synthetic)
         CHECK(entry->Firmware.InterruptCount == 2);
         CHECK(entry->Firmware.Interrupts[0].Number == 72);
         CHECK(entry->Firmware.Interrupts[1].Number == 73);
-        CHECK(entry->Firmware.Pending == (PLATFORM_DEVICE_PENDING_ACTIVATION |
+        CHECK(entry->Firmware.Pending == (PLATFORM_DEVICE_PENDING_PREPARE |
             PLATFORM_DEVICE_PENDING_DMA | PLATFORM_DEVICE_PENDING_INTERRUPTS));
         CHECK(__FindCompatible(bus, "test,excluded") == NULL);
         CHECK(__FindCompatible(bus, "arm,pl011") == NULL);

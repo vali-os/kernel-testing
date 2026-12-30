@@ -1,7 +1,7 @@
 #include "../services/processd/include/discover.h"
 #include "../services/deviced/include/drivers.h"
 #include "../services/deviced/core/configparser.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <internal/_syscalls.h>
 #include <errno.h>
 #include <stdarg.h>

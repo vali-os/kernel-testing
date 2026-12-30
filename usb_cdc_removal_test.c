@@ -170,8 +170,8 @@ __SetupJob(void)
     struct sys_device     description = {
         .content_type = SYS_DEVICE_CONTENT_USB,
         .content.usb = {
-            .id = TEST_DEVICE_ID, .controller_device_id = 12, .controller_driver_id = 13,
-            .port_address = 4, .device_address = 1, .configuration_index = 1, .speed = USBSPEED_FULL
+            .id = TEST_DEVICE_ID, .ControllerDeviceId = 12, .ControllerDriverId = 13,
+            .PortAddress = 4, .DeviceAddress = 1, .ConfigurationIndex = 1, .speed = USBSPEED_FULL
         }
     };
 

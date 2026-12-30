@@ -1,7 +1,7 @@
 /** Host DMA model: translated segments, independent bounce storage and failures. */
 #ifndef TEST_VIRTIO_DMA_MODEL_H
 #define TEST_VIRTIO_DMA_MODEL_H
-#include <ddk/dma.h>
+#include <ddk/dma/dma.h>
 #include <os/shm.h>
 #include <stdlib.h>
 #include <string.h>

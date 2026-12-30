@@ -64,7 +64,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in (
             "testing/include", "kernel", "kernel/include", "librt/libos/include",
-            "librt/libds/include", "librt/libddk/include")]
+            "librt/libds/include", "librt/libddk/system/include")]
         flags += ["-idirafter", str(ROOT / "librt/libc/include")]
         sources = [str(ROOT / path) for path in (
             "testing/dma_attachment_test.c", "kernel/memory/dma/domain.c", "kernel/memory/dma/connection.c",
@@ -205,7 +205,7 @@ static inline void MutexUnlock(Mutex_t* m) { assert(m->held); m->held=0; }
         compiler = os.environ.get("VALI_CLANG", "/usr/local/valicc/bin/clang")
         includes = ["-I" + str(ROOT / path) for path in (
             "kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-            "librt/libddk/include", "librt/libds/include", "librt/libgracht/include",
+            "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include",
             "librt/libfdt/include", "librt/libacpi/source/include")]
         for arch in ("i386", "amd64", "aarch64"):
             target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

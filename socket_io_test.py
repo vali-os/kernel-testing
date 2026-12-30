@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='vali-socket-io-') as directory:
              '-fno-sanitize-recover=all', '-mllvm', '-asan-globals=0', '-g', '-pthread', '-I' + directory]
     flags += ['-I' + str(ROOT / path) for path in
               ('librt/libc/include', 'librt/libos/include', 'librt/libds/include',
-               'librt/libddk/include', 'librt/libgracht/include', 'services/netd')]
+               'librt/libddk/system/include', 'librt/libgracht/include', 'services/netd')]
     binary = str(output / 'socket-io')
     command = flags + [str(ROOT / 'testing/socket_io_test.c'),
                        str(ROOT / 'librt/libds/streambuffer.c'),

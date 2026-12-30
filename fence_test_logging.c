@@ -1,5 +1,5 @@
 /** Copyright 2026, Philip Meulengracht. SPDX-License-Identifier: GPL-3.0-or-later */
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <assert.h>
 #include <stdarg.h>
 #include <stdatomic.h>

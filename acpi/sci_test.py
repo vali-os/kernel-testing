@@ -29,7 +29,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = 'services/deviced/firmware/acpi/sci-registers.c'
 TEST = 'testing/acpi/sci_test.c'
-INCLUDES = ['testing/include', 'librt/libos/include', 'librt/libddk/include', 'services/deviced',
+INCLUDES = ['testing/include', 'librt/libos/include', 'librt/libddk/system/include', 'services/deviced',
             'services/deviced/include']
 SCENARIOS = ['enable', 'disable', 'pending', 'give-back', 'power-button', 'two-blocks', 'shared',
              'fine-enable', 'fine-disable', 'fine-give-back', 'fine-pm1']

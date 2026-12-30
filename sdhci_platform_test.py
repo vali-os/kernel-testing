@@ -40,7 +40,7 @@ MUTATIONS = (
      "    if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {\n"
      "        platform->Signal = SDHCIPlatformSignal3V3;",
      "    if (__HasSupply(platform, SD_FIRMWARE_SUPPLY_VMMC)) {\n"
-     "        (void)DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, 1);\n"
+     "        (void)DeviceSupplySetState(platform->Device->Id, SDHCI_PLATFORM_SUPPLY_VMMC, true);\n"
      "    }\n"
      "    if (!__HasSupply(platform, SD_FIRMWARE_SUPPLY_VQMMC)) {\n"
      "        platform->Signal = SDHCIPlatformSignal3V3;"),
@@ -225,7 +225,7 @@ def host_flags():
              "-Wall", "-Wextra", "-Werror",
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g"]
     flags += ["-I" + str(ROOT / path) for path in
-              ("modules/storage", "librt/libddk/sd/include", "testing/include", "librt/libos/include", "librt/libddk/include")]
+              ("modules/storage", "librt/libddk/sd/include", "testing/include", "librt/libos/include", "librt/libddk/system/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
 
@@ -256,7 +256,7 @@ def cross_compile(output):
         return
     includes = ["-I" + str(ROOT / path) for path in (
         "modules/storage", "librt/libddk/sd/include", "librt/libc/include", "librt/libos/include",
-        "librt/libddk/include", "librt/libds/include")]
+        "librt/libddk/system/include", "librt/libds/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",
                         "-fms-extensions", "-ffreestanding", "-nostdlibinc", "-O2",

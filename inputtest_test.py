@@ -175,7 +175,7 @@ def build_and_run_once(program, protocols, work, options):
     binary = work / 'inputtest-host'
     command = [os.environ.get('CC', 'clang')] + FLAGS + options + ['-isystem', str(protocols), '-I' + str(program)]
     command += ['-I' + str(ROOT / path) for path in (
-        'librt/libos/include', 'librt/libddk/include', 'librt/libds/include', 'librt/libgracht/include')]
+        'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include', 'librt/libgracht/include')]
     # Only internal/_utils.h comes from here. Every other header of libc is the host's.
     command += ['-idirafter', str(ROOT / 'librt/libc/include')]
     command += [str(program / source) for source in PROGRAM.sources]

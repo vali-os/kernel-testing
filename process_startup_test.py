@@ -66,7 +66,7 @@ oserr_t Syscall_GetMemorySpaceForThread(uuid_t, uuid_t*);
                  "-I" + directory]
         flags += ["-I" + str(ROOT / path) for path in
                   ("testing/include", "services/processd/include", "librt/libos/include",
-                   "librt/libddk/include", "librt/libds/include", "librt/libgracht/include")]
+                   "librt/libddk/system/include", "librt/libds/include", "librt/libgracht/include")]
         environment = dict(os.environ)
         environment["ASAN_OPTIONS"] = environment.get("ASAN_OPTIONS", "") + ":detect_leaks=0"
         cases = {

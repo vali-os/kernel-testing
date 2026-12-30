@@ -9,7 +9,7 @@
 #include <time.h>
 typedef int errno_t;
 #include <internal/_syscalls.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 
 // The numbers of the system calls this fixture answers, taken from the
 // generated wrappers in <internal/_syscalls.h>, so the dispatch follows

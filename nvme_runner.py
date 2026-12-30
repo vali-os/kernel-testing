@@ -55,7 +55,8 @@ def run(prefix, test_source, mutations, mutation_check, extra_sources=(), protoc
                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
         command += ['-I' + str(ROOT / path) for path in includes] + ['-I' + str(NVME)]
         command += ['-I' + str(ROOT / path) for path in
-                    ('testing/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                    ('testing/include', 'librt/libos/include', 'librt/libddk/system/include',
+                     'librt/libddk/storage/include', 'librt/libds/include',
                      'librt/libgracht/include')]
         if protocols:
             command += ['-isystem', str(generate_protocols(output))]

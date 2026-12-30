@@ -23,9 +23,9 @@
  */
 #include <ddk/interrupts/pci.h>
 #include <ddk/devices/bus.h>
-#include <ddk/convert.h>
+#include <ddk/convert/device.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/device.h>
 #include <stdatomic.h>
 #include <stdlib.h>

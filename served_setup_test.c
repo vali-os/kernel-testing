@@ -14,7 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <served/install.h>
 #include <served/server.h>
 #include <served/setup.h>

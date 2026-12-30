@@ -21,10 +21,7 @@
  */
 
 #include "net_test.h"
-#include <ddk/utils.h>
-
-// The host version of ddk/utils.h has no NOTICE.
-#define NOTICE(...) NetTestLog("NOTICE", __VA_ARGS__)
+#include <os/syslog.h>
 
 #include "interface_query.c"
 #include "netdriverend.c"

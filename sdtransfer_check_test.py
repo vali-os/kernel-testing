@@ -332,7 +332,7 @@ def cross_compile(output):
         print('Vali compiler not found, cross-compilation skipped:', compiler, flush=True)
         return
     includes = ['-I' + str(ROOT / path) for path in (
-        'librt/libc/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+        'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
         'librt/libgracht/include')]
     for arch in ('i386', 'amd64', 'aarch64'):
         flags = [compiler, f'--target={arch}-uml-vali', '-fms-extensions', '-ffreestanding', '-nostdlibinc', '-O2',

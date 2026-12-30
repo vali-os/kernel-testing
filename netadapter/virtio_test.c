@@ -12,7 +12,7 @@
  */
 #include "virtio-net.h"
 #include "../../librt/libddk/eth/netadapter-private.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 #include "fake.h"
 #include <string.h>

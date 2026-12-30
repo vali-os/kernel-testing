@@ -31,7 +31,7 @@ def run(mutation_check):
                  "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g", "-no-pie"]
         for path in ("testing/include", "kernel/include", "kernel/arch/x86/cpu/include",
                      "kernel/arch/x86/memory/include", "librt/libos/include",
-                     "librt/libddk/include", "boot/include", "librt/libds/include"):
+                     "librt/libddk/system/include", "boot/include", "librt/libds/include"):
             flags += ["-I", str(ROOT / path)]
         environment = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}
 

@@ -176,18 +176,16 @@ __DeviceStatus(void)
 }
 
 oserr_t
-DeviceIoctlEx(
-    _In_ uuid_t       id,
-    _In_ int          direction,
-    _In_ unsigned int offset,
-    _In_ size_t*      value,
-    _In_ size_t       width)
+DeviceBusReadConfig(
+    _In_  uuid_t       id,
+    _In_  unsigned int offset,
+    _In_  size_t       width,
+    _Out_ size_t*      valueOut)
 {
     CHECK(id == TEST_DEVICE_ID);
-    CHECK(direction == DEVICEMANAGER_IOCTL_EXT_READ);
     CHECK(offset + width <= sizeof(g_config));
-    *value = 0;
-    memcpy(value, &g_config[offset], width);
+    *valueOut = 0;
+    memcpy(valueOut, &g_config[offset], width);
     return OS_EOK;
 }
 

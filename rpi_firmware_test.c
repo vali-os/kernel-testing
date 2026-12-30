@@ -56,11 +56,11 @@
 #include <ctt_firmware_service_server.h>
 #include <ctt_gpio_service_server.h>
 #include <ddk/devices/controller.h>
-#include <ddk/devices/firmware-node.h>
-#include <ddk/dma.h>
+#include <ddk/devices/firmware_node.h>
+#include <ddk/dma/dma.h>
 #include <ddk/devices/resources.h>
 #include <ddk/time.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/job.h>
 #include <os/usched/cond.h>
 #include <os/usched/mutex.h>

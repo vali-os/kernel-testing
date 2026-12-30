@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
         (ROOT / 'librt/libc/include/internal/_utils.h').read_text())
     includes = ['testing/netadapter/include', 'testing/include', 'modules/storage/sata',
                 'librt/libos/include', 'librt/libgracht/include',
-                'librt/libddk/include', 'librt/libds/include', 'librt/libusb/include']
+                'librt/libddk/system/include', 'librt/libds/include', 'librt/libusb/include']
     command = [os.environ.get('CC', 'clang'), '-std=c11', '-D_POSIX_C_SOURCE=200809L',
                '-DVALI', '-DTESTING', '-DSERVICEAPI=static inline', '-DSERVICEABI=',
                '-fms-extensions', '-Wall', '-Wextra', '-Werror', '-Wno-unused-function',
@@ -77,11 +77,11 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
              'USBPACKET_TYPE_GET_DESC, 0, USB_DESCRIPTOR_CONFIG, configurationIndex,\n'
              '        length, bytes);'),
             ('stored length used for another configuration',
-             'if (isSelected && deviceContext->configuration_length > sizeof(usb_config_descriptor_t)) {',
-             'if (deviceContext->configuration_length > sizeof(usb_config_descriptor_t)) {'),
+             'if (isSelected && deviceContext->ConfigurationLength > sizeof(usb_config_descriptor_t)) {',
+             'if (deviceContext->ConfigurationLength > sizeof(usb_config_descriptor_t)) {'),
             ('length stored for a configuration that is not selected',
-             '    if (isSelected) {\n        deviceContext->configuration_length = length;',
-             '    if (true) {\n        deviceContext->configuration_length = length;'),
+             '    if (isSelected) {\n        deviceContext->ConfigurationLength = length;',
+             '    if (true) {\n        deviceContext->ConfigurationLength = length;'),
             ('header total length not checked',
              'header.TotalLength < sizeof(usb_config_descriptor_t)) {\n            TRACE(',
              'false) {\n            TRACE('),
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='client-shm-') as directory:
              'if (header.Type != USB_DESCRIPTOR_CONFIG ||',
              'if (false ||'),
             ('active configuration read from position 0',
-             'return UsbGetConfigDescriptor(deviceContext, deviceContext->configuration_index, configuration);',
+             'return UsbGetConfigDescriptor(deviceContext, deviceContext->ConfigurationIndex, configuration);',
              'return UsbGetConfigDescriptor(deviceContext, 0, configuration);'),
             ('position outside one byte accepted',
              'if (configurationIndex < 0 || configurationIndex > UINT8_MAX) {',

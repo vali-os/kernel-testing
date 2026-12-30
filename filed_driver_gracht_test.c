@@ -49,7 +49,7 @@ static int __TestLock(mtx_t* mutex);
 #undef mtx_lock
 #define mtx_lock pthread_mutex_lock
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <vfs/interface.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)

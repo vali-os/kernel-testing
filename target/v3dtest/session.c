@@ -24,7 +24,7 @@
  * buffers the session holds, and when the lists are written.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdio.h>
 #include <string.h>
 

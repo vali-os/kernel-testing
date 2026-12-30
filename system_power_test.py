@@ -289,7 +289,7 @@ def compile_command(binary, define, defines, hook_test, extra_sources=(), fixtur
                '-Wno-unknown-warning-option', '-g', '-fsanitize=address,undefined',
                '-fno-sanitize-recover=all', '-fuse-ld=lld']
     for include in ('kernel/include', 'kernel/components', 'boot/include',
-                    'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
+                    'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
                     'librt/libds/include', 'librt/libfdt/include', 'librt/libacpi/source/include'):
         command += ['-I', str(ROOT / include)]
     command += arm64_modules.include_flags()

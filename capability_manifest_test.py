@@ -107,7 +107,7 @@ def main():
                  "-ffunction-sections", "-fdata-sections"]
         if args.target:
             flags += [f"--target={args.target}"]
-        for include in ("librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        for include in ("librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
                         "librt/libds/include", "librt/libgracht/include", "librt/libyaml/include"):
             flags += ["-I", str(ROOT / include)]
         sources = [

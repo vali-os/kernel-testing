@@ -2318,6 +2318,7 @@ __TestDdk(void)
     bus.InterruptPin = 1;
     CHECK(DeviceInterruptDestroy(&interrupt) == OS_EOK);
     CHECK(DeviceInterruptDestroy(NULL) == OS_EINVALPARAMS);
+    bus.Base.Kind = DeviceDescriptionBus;
     bus.Base.Length = sizeof(bus);
     DeviceInterruptInitialize(&interrupt, &bus.Base);
     CHECK(interrupt.DeviceId == 123 && interrupt.Line.Line == g_testIndex);

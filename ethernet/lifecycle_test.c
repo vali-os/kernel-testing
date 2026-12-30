@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../../modules/eth/genet/genet.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "reset_fake.h"

@@ -288,7 +288,7 @@ def build(output):
     for directory in ("testing/include", "kernel/include", "librt/libos/include",
                       "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
-    for directory in ("librt/libds/include", "librt/libddk/include", "boot/include"):
+    for directory in ("librt/libds/include", "librt/libddk/system/include", "boot/include"):
         flags += ["-isystem", str(ROOT / directory)]
     binary = output / "dmar-test"
     subprocess.run(flags + [str(output / TEST), str(output / DMAR), "-o", str(binary)], check=True)
@@ -316,7 +316,7 @@ def compile_target(output):
              "-nostdlibinc", "-O2", "-Wall", "-Werror", "-mno-sse", "-Wno-address-of-packed-member",
              "-D__LIBDS_KERNEL__", "-DLIBC_KERNEL", "-D__OSCONFIG_ACPI_SUPPORT"]
     for directory in ("kernel/include", "boot/include", "librt/libc/include", "librt/libos/include",
-                      "librt/libddk/include", "librt/libds/include", "librt/libacpi/source/include"):
+                      "librt/libddk/system/include", "librt/libds/include", "librt/libacpi/source/include"):
         flags += ["-I" + str(ROOT / directory)]
     subprocess.run(flags + ["-c", str(ROOT / DMAR), "-o", str(output / "dmar.obj")], check=True)
     header = output / "header.c"

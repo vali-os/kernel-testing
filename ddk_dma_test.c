@@ -148,7 +148,7 @@ int sys_device_ioctlex(gracht_client_t* client, struct gracht_message_context* m
                       uuid_t device, int direction, unsigned int offset, size_t value, unsigned int width)
 {
     (void)client; (void)message;
-    assert(device == 7 && direction == DEVICEMANAGER_IOCTL_EXT_READ && offset == 0x40 && value == 55 && width == 4);
+    assert(device == 7 && direction == DEVICEMANAGER_IOCTL_EXT_READ && offset == 0x40 && value == 0 && width == 4);
     return g_rpcFailure == 1 ? -1 : 0;
 }
 int sys_device_ioctlex_result(gracht_client_t* client, struct gracht_message_context* message,
@@ -163,14 +163,14 @@ static void __TestRawIoctlFailures(void)
 {
     size_t value = 55;
     for (g_rpcFailure = 1; g_rpcFailure <= 3; g_rpcFailure++) {
-        assert(DeviceIoctlEx(7, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, &value, 4) == OS_EPROTOCOL);
+        assert(DeviceBusReadConfig(7, 0x40, 4, &value) == OS_EPROTOCOL);
         assert(value == 55);
     }
     g_rpcFailure = 0;
     g_bindStatus = OS_EPERMISSIONS;
-    assert(DeviceIoctlEx(7, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, &value, 4) == OS_EPERMISSIONS && value == 55);
+    assert(DeviceBusReadConfig(7, 0x40, 4, &value) == OS_EPERMISSIONS && value == 55);
     g_bindStatus = OS_EOK;
-    assert(DeviceIoctlEx(7, DEVICEMANAGER_IOCTL_EXT_READ, 0x40, &value, 4) == OS_EOK && value == 77);
+    assert(DeviceBusReadConfig(7, 0x40, 4, &value) == OS_EOK && value == 77);
 }
 #ifdef MOLLENOS
 static int g_contextLocked;

@@ -8,7 +8,7 @@
  * the same file.
  */
 
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 
 // Counted by the allocation fakes in platform_bus_test.c.
 static int          g_liveAllocations;
@@ -131,9 +131,10 @@ __FirmwareNodeRead(struct PlatformEntry* described, struct PlatformEntry* huge)
     CHECK(DeviceFirmwareNodeProperty(&node, "compatible", NULL) != NULL);
     CHECK(DeviceFirmwareNodeProperty(&node, "missing", &length) == NULL);
 
-    CHECK(DeviceFirmwareNodeFlag(&node, "flag", &value) == OS_EOK && value == 1);
-    CHECK(DeviceFirmwareNodeFlag(&node, "missing", &value) == OS_EOK && value == 0);
-    CHECK(DeviceFirmwareNodeFlag(&node, "number", &value) == OS_EINVALPARAMS && value == 0);
+    bool flag = false;
+    CHECK(DeviceFirmwareNodeFlag(&node, "flag", &flag) == OS_EOK && flag);
+    CHECK(DeviceFirmwareNodeFlag(&node, "missing", &flag) == OS_EOK && !flag);
+    CHECK(DeviceFirmwareNodeFlag(&node, "number", &flag) == OS_EINVALPARAMS && !flag);
     CHECK(DeviceFirmwareNodeU32(&node, "number", &value) == OS_EOK && value == 7);
     CHECK(DeviceFirmwareNodeU32(&node, "missing", &value) == OS_ENOENT && value == 7);
     CHECK(DeviceFirmwareNodeU32(&node, "reg", &value) == OS_EINVALPARAMS && value == 7);
@@ -298,7 +299,10 @@ __FirmwareNodeParse(void)
     CHECK(DeviceFirmwareNodeParse(builder.Data, builder.Length, &node) == OS_EPROTOCOL);
     builder.Data[offset + 16 + 8] = 'b';
     CHECK(DeviceFirmwareNodeParse(builder.Data, builder.Length, &node) == OS_EOK);
-    CHECK(DeviceFirmwareNodeFlag(&node, "b", &value) == OS_EOK && value == 1);
+    {
+        bool flag = false;
+        CHECK(DeviceFirmwareNodeFlag(&node, "b", &flag) == OS_EOK && flag);
+    }
     memset(&node, 0xa5, sizeof(node));
     CHECK(!memcmp(&node, &saved, sizeof(node)));
 }

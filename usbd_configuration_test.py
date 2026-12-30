@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROTOCOLS = ('device', 'file', 'process', 'usb', 'contracts/driver', 'contracts/filesystem',
              'contracts/usbhost')
 INCLUDES = ('librt/libfdt/include', 'kernel/include', 'boot/include', 'librt/libc/include',
-            'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+            'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
             'librt/libgracht/include', 'librt/libacpi/source/include', 'services/deviced',
             'services/deviced/include', 'librt/libusb/include')
 FLAGS = ['-std=gnu11', '-fms-extensions', '-DKERNELAPI=', '-DKERNELABI=', '-DSERVICEAPI=static inline',
@@ -68,13 +68,13 @@ MUTATIONS = [
      'return summaryCount > 0 ? summaries[0].Index : 0;',
      'return 1;'),
     ('the chosen position is not stored', 'devices.c',
-     'device->Base.configuration_index = __ChooseConfiguration(device);',
+     'device->Base.ConfigurationIndex = __ChooseConfiguration(device);',
      '(void)__ChooseConfiguration(device);'),
     ('a device with one configuration is read by position', 'devices.c',
      'if (device->ConfigurationCount > 1) {',
      'if (device->ConfigurationCount > 0) {'),
     ('the stored length of position 0 is used for the picked configuration', 'devices.c',
-     '    device->Base.configuration_length = 0;\n\n'
+     '    device->Base.ConfigurationLength = 0;\n\n'
      '    transferStatus = UsbGetActiveConfigDescriptor(',
      '    transferStatus = UsbGetActiveConfigDescriptor('),
     ('more configurations are read than the list holds', 'devices.c',
@@ -99,8 +99,8 @@ MUTATIONS = [
 
     # The removal of a device.
     ('the address is freed whatever deviced answers', 'devices.c',
-     '    if (oserr == OS_EOK && detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);\n        return;',
-     '    if (detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.device_address);\n        return;'),
+     '    if (oserr == OS_EOK && detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.DeviceAddress);\n        return;',
+     '    if (detachStatus == OS_EOK) {\n        UsbCoreControllerReleaseAddress(controller, device->Base.DeviceAddress);\n        return;'),
     ('the address is freed after a detach that proves nothing', 'devices.c',
      '    if (oserr == OS_EOK && detachStatus == OS_EOK) {', '    if (oserr == OS_EOK) {'),
     ('a detach that proves nothing counts as proof', 'devices.c',
@@ -110,7 +110,7 @@ MUTATIONS = [
     ('a kept address is not logged', 'devices.c',
      '        DEBUG("[usb] [%u:%u] the detach of device %u proved', '        TRACE("[usb] [%u:%u] the detach of device %u proved'),
     ('the address of a device without a driver is kept', 'devices.c',
-     '    } else if (device->Base.device_address != 0) {', '    } else if (false) {'),
+     '    } else if (device->Base.DeviceAddress != 0) {', '    } else if (false) {'),
     ('deviced is asked before the detach', 'devices.c',
      '    detachStatus = UsbDetachDevice(controller->Device->Id, &device->Base);\n',
      '    detachStatus = OS_EOK;\n    if (device->DeviceId != UUID_INVALID) {\n'
@@ -120,7 +120,7 @@ MUTATIONS = [
      '    if (reservedAddress != 0) {\n        UsbCoreControllerReleaseAddress(usbController, reservedAddress);',
      '    if (false) {\n        UsbCoreControllerReleaseAddress(usbController, reservedAddress);'),
     ('the address of a failed enumeration is freed twice', 'devices.c',
-     '    if (device->Base.device_address != 0) {\n        reservedAddress = 0;\n    }\n', ''),
+     '    if (device->Base.DeviceAddress != 0) {\n        reservedAddress = 0;\n    }\n', ''),
     ('every pull is a warning', 'devices.c', '    if (oserr != OS_ENOTSUPPORTED) {', '    if (true) {'),
     ('an address that stays reserved is not logged', 'devices.c', '    if (oserr != OS_ENOTSUPPORTED) {', '    if (false) {'),
 
@@ -188,8 +188,8 @@ SUBTREE_MUTATIONS = [
     ('the port stays on after the driver has ended', 'port_event.c',
      '    UsbCoreDevicesDisablePort(controller, hub, port);\n', ''),
     ('the port is disabled before the removal', 'port_event.c',
-     '    speed = port->Device->Base.speed;\n    __EmptyPort(controller, port);\n',
-     '    speed = port->Device->Base.speed;\n    UsbHubDisablePort(hub->DriverId, hubDeviceId, port->Address);\n'
+     '    speed = port->Device->Base.Speed;\n    __EmptyPort(controller, port);\n',
+     '    speed = port->Device->Base.Speed;\n    UsbHubDisablePort(hub->DriverId, hubDeviceId, port->Address);\n'
      '    __EmptyPort(controller, port);\n    return;\n'),
     ('a SuperSpeed port is disabled', 'port_event.c',
      '    if (speed >= USBSPEED_SUPER) {\n        return;\n    }\n', ''),

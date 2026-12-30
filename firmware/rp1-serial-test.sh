@@ -19,7 +19,7 @@ flags=(-std=c11 -fms-extensions -DKERNELAPI= -DKERNELABI= '-DSERVICEAPI=static i
        -ffunction-sections -fdata-sections -Wl,--gc-sections -fsanitize=address,undefined -g)
 includes=()
 for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-               librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include \
+               librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include \
                services/deviced services/deviced/include; do
     includes+=(-I "$root/$include")
 done
@@ -571,7 +571,7 @@ open(path, "w").write(text.replace(os.environ["BEFORE"], os.environ["AFTER"]))
 '
     mutant_includes=()
     for include in kernel/include boot/include librt/libc/include librt/libos/include librt/libfdt/include \
-                   librt/libddk/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
+                   librt/libddk/system/include librt/libds/include librt/libgracht/include librt/libacpi/source/include; do
         mutant_includes+=(-I "$root/$include")
     done
     mutant_includes+=(-I "$mutant/services/deviced" -I "$mutant/services/deviced/include")

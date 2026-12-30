@@ -1,4 +1,4 @@
-#include <ddk/pci/mcfg.h>
+#include <pci-mcfg.h>
 #include <os/types/pci_window.h>
 #include <assert.h>
 #include <stdio.h>
@@ -25,19 +25,19 @@ int main(void)
     struct PciAddressWindow windows[2] = {{.Space = PciAddressMemory32,
         .BusBase = 0x80000000, .PhysicalBase = 0x180000000ULL, .Length = 0x100000}};
     uint64_t translated = 0;
-    reset(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) == OS_EOK);
-    assert(__PciFindMcfg(&mcfg.Table.Header, 2, 32, 47) == &mcfg.Entries[0]);
-    assert(__PciFindMcfg(&mcfg.Table.Header, 2, 48, 63) == &mcfg.Entries[0]);
-    assert(__PciFindMcfg(&mcfg.Table.Header, 7, 32, 63) == &mcfg.Entries[1]);
-    assert(!__PciFindMcfg(&mcfg.Table.Header, 2, 31, 63));
-    assert(!__PciFindMcfg(&mcfg.Table.Header, 0, 32, 63));
-    mcfg.Table.Header.Checksum++; assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
-    reset(); mcfg.Table.Header.Length--; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)-1) != OS_EOK);
-    reset(); mcfg.Entries[1].PciSegment = 2; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
-    reset(); mcfg.Entries[1].Address = mcfg.Entries[0].Address; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
-    reset(); mcfg.Entries[0].Address++; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
-    reset(); mcfg.Entries[0].Address = UINT64_MAX & ~0xfffffULL; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) == OS_EOVERFLOW);
-    reset(); mcfg.Entries[0].StartBusNumber = 64; checksum(); assert(__PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
+    reset(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) == OS_EOK);
+    assert(PciFindMcfg(&mcfg.Table.Header, 2, 32, 47) == &mcfg.Entries[0]);
+    assert(PciFindMcfg(&mcfg.Table.Header, 2, 48, 63) == &mcfg.Entries[0]);
+    assert(PciFindMcfg(&mcfg.Table.Header, 7, 32, 63) == &mcfg.Entries[1]);
+    assert(!PciFindMcfg(&mcfg.Table.Header, 2, 31, 63));
+    assert(!PciFindMcfg(&mcfg.Table.Header, 0, 32, 63));
+    mcfg.Table.Header.Checksum++; assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
+    reset(); mcfg.Table.Header.Length--; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)-1) != OS_EOK);
+    reset(); mcfg.Entries[1].PciSegment = 2; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
+    reset(); mcfg.Entries[1].Address = mcfg.Entries[0].Address; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
+    reset(); mcfg.Entries[0].Address++; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
+    reset(); mcfg.Entries[0].Address = UINT64_MAX & ~0xfffffULL; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) == OS_EOVERFLOW);
+    reset(); mcfg.Entries[0].StartBusNumber = 64; checksum(); assert(PciValidateMcfg(&mcfg.Table.Header, sizeof(mcfg)) != OS_EOK);
     assert(__PciTranslateWindow(windows, 1, PciAddressMemory64, 0, 0x800ff000, 0x1000, &translated) == OS_EOK);
     assert(translated == 0x1800ff000ULL);
     assert(__PciTranslateWindow(windows, 1, PciAddressMemory32, 0, 0x800ff000, 0x1001, &translated) == OS_ENOENT);

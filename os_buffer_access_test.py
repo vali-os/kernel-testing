@@ -14,7 +14,7 @@ def main():
                  "-Derrno_t=int", "-DSERVICEAPI=static inline", "-DSERVICEABI=",
                  "-Wall", "-Wextra", "-Werror", "-pthread",
                  "-I" + str(ROOT / "testing/include"),
-                 "-I" + str(ROOT / "librt/libddk/include"),
+                 "-I" + str(ROOT / "librt/libddk/system/include"),
                  "-I" + str(ROOT / "librt/libos/include"),
                  "-idirafter", str(ROOT / "librt/libc/include")]
         for header in ("os/fence_pool.h", "os/buffer_access.h"):

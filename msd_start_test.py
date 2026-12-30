@@ -24,8 +24,9 @@ with tempfile.TemporaryDirectory(prefix='vali-msd-start-') as directory:
     # directory still finds msd.h. protocols comes next so a mutated bulk.c
     # finds "../msd.h" through modules/storage/msd/protocols.
     for include in ('modules/storage/msd', 'modules/storage/msd/protocols', 'kernel/include',
-                    'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/include',
-                    'librt/libds/include', 'librt/libgracht/include', 'librt/libusb/include'):
+                    'boot/include', 'librt/libc/include', 'librt/libos/include', 'librt/libddk/system/include',
+                    'librt/libddk/storage/include', 'librt/libds/include', 'librt/libgracht/include',
+                    'librt/libusb/include'):
         command += ['-I', str(ROOT / include)]
     command += ['-I', directory]
     binary = str(output / 'test')

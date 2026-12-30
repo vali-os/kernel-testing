@@ -46,7 +46,7 @@
 #include "sdhci_fake_host.inc"
 #include <ddk/devices/clock.h>
 #include <ddk/devices/platform.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/supply.h>
 #include <os/device.h>
 #include "sdhci/variants/bcm2711.h"
@@ -364,7 +364,7 @@ oserr_t
 DeviceSupplySetState(
     _In_ uuid_t      device,
     _In_ const char* name,
-    _In_ int         on)
+    _In_ bool        on)
 {
     uint32_t supply = __SupplyId(name);
 
@@ -477,6 +477,7 @@ __ConfigureBoard(
 
     memset(&g_platformDevice, 0, sizeof(g_platformDevice));
     g_platformDevice.Base.Id = DEVICE_ID;
+    g_platformDevice.Base.Kind = DeviceDescriptionPlatform;
     g_platformDevice.Base.Length = sizeof(PlatformDevice_t);
     g_platformDevice.Version = PLATFORM_DEVICE_VERSION;
     __SetCompatibles(compatible, sizeof(compatible));

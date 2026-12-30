@@ -104,11 +104,11 @@
 #include <string.h>
 #include <time.h>
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/controller.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <gracht/server.h>
 #include <io.h>

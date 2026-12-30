@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='vali-nvme-queue-') as directory:
                '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
                '-I' + str(NVME)]
     command += ['-I' + str(ROOT / path) for path in
-                ('testing/include', 'librt/libos/include', 'librt/libddk/include', 'librt/libds/include',
+                ('testing/include', 'librt/libos/include', 'librt/libddk/system/include', 'librt/libds/include',
                  'librt/libgracht/include')]
     # nvme.h declares functions that take the storage contract's types.
     command += ['-isystem', str(nvme_runner.generate_protocols(output))]

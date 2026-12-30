@@ -202,7 +202,7 @@ def flags():
               '-D__time64_t=int64_t', '-Wall', '-Werror', '-Wno-macro-redefined', '-Wno-unused-function',
               '-fuse-ld=lld', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-g']
     for include in ('kernel/include', 'boot/include', 'librt/libc/include', 'librt/libos/include',
-                    'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include',
+                    'librt/libddk/system/include', 'librt/libds/include', 'librt/libacpi/source/include',
                     'librt/libfdt/include'):
         result += ['-I', str(ROOT / include)]
     result += arm64_modules.include_flags()

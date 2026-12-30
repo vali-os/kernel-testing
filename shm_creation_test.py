@@ -63,7 +63,7 @@ def run_test(shm_source, ipc_source=IPC, mutation=None):
         flags += ["-I" + str(ROOT / path) for path in
                   ("testing/include", "kernel/include", "librt/libos/include")]
         flags += ["-isystem" + str(ROOT / path) for path in
-                  ("librt/libds/include", "librt/libddk/include", "boot/include")]
+                  ("librt/libds/include", "librt/libddk/system/include", "boot/include")]
         # A mutant of shm.c lies in another directory than its private headers.
         flags += ["-iquote", str(ROOT / "kernel/memory/shm")]
         binary = str(output / "shm-creation")

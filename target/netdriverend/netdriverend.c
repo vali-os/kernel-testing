@@ -36,8 +36,8 @@
  * The last line is always a PASS or a FAIL line.
  */
 
-#include <ddk/service.h>
-#include <ddk/utils.h>
+#include <ddk/service/service.h>
+#include <os/syslog.h>
 #include <os/time.h>
 #include <os/usched/job.h>
 

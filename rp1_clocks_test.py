@@ -167,7 +167,7 @@ def host_flags(output, module_root):
              "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
              "-I" + str(output), "-I" + str(module_root), "-I" + str(COMMON / "include" if module_root == MODULE else module_root.parent / "common/include")]
     flags += ["-I" + str(ROOT / path) for path in
-              ("testing/include", "librt/libos/include", "librt/libddk/include",
+              ("testing/include", "librt/libos/include", "librt/libddk/system/include",
                "librt/libds/include", "librt/libgracht/include")]
     flags += ["-idirafter", str(ROOT / "librt/libc/include")]
     return flags
@@ -192,7 +192,7 @@ def cross_compile(output):
         return
     includes = ["-I" + str(output), "-I" + str(MODULE), "-I" + str(COMMON / "include")]
     includes += ["-I" + str(ROOT / path) for path in (
-        "librt/libc/include", "librt/libos/include", "librt/libddk/include",
+        "librt/libc/include", "librt/libos/include", "librt/libddk/system/include",
         "librt/libds/include", "librt/libgracht/include")]
     for arch in ("i386", "amd64", "aarch64"):
         target_flags = [compiler, "--target=" + arch + "-uml-vali", "-std=gnu11",

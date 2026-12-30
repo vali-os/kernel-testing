@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='vali-filed-vfs-teardown-') as directory
     flags += ['-fno-sanitize=alignment']
     flags += ['-I' + str(ROOT / path) for path in
               ('testing/include', 'services/filed/include', 'librt/libos/include',
-               'librt/libusb/include', 'librt/libddk/include', 'librt/libds/include',
+               'librt/libusb/include', 'librt/libddk/system/include', 'librt/libds/include',
                'librt/libgracht/include')]
     binary = str(output / 'test')
 

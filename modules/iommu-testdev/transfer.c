@@ -6,7 +6,7 @@
  */
 
 #include "transfer.h"
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/barrier.h>
 
 static oserr_t

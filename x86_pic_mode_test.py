@@ -116,7 +116,7 @@ def flags(include):
     for path in ('kernel/include',
                  'kernel/interrupts/controller/include',
                  'boot/include', 'librt/libc/include', 'librt/libos/include',
-                 'librt/libddk/include', 'librt/libds/include', 'librt/libacpi/source/include'):
+                 'librt/libddk/system/include', 'librt/libds/include', 'librt/libacpi/source/include'):
         result += ['-I', str(ROOT / path)]
     return result
 

@@ -67,12 +67,12 @@
 #include <string.h>
 #include <time.h>
 
-#include <ddk/devices/acpi-evaluate.h>
+#include <ddk/devices/acpi_evaluate.h>
 #include <ddk/devices/connections.h>
 #include <ddk/devices/resources.h>
 #include <ddk/interrupts/interrupt.h>
-#include <ddk/types/interrupt-source.h>
-#include <ddk/utils.h>
+#include <ddk/types/interrupt_source.h>
+#include <os/syslog.h>
 #include <event.h>
 #include <gracht/link/vali.h>
 #include <gracht/server.h>

@@ -41,7 +41,7 @@ static void ComposeTexture(vioarr_texture_t* texture, const vioarr_rect_t* targe
 #include "requests_host.h"
 #include "client_host.h"
 
-#include <ddk/service.h>
+#include <ddk/service/service.h>
 #include <gracht/server.h>
 #include <os/syslog.h>
 

@@ -276,7 +276,7 @@ def build(directory, name, mutated=None):
     out = Path(directory)
     includes = ["testing/netadapter", "testing/netadapter/log", "testing/include", "testing",
                 "services/netd/adapters/session", "services/netd/adapters/registry",
-                "librt/libos/include", "librt/libgracht/include", "librt/libddk/include"]
+                "librt/libos/include", "librt/libgracht/include", "librt/libddk/system/include"]
     sources = [out / "ctt_netadapter_service_client.c"] if name == "transport_test" else []
     sources += [f"testing/netadapter/{name}.c", "testing/netadapter/log_capture.c", "testing/net_shm_mock.c"]
     sources += [f"services/netd/adapters/session/{core}.c" for core in

@@ -72,7 +72,7 @@
  * configuration. The 64 by 64 target is therefore one tile.
  */
 
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <string.h>
 
 #include "render_list.h"

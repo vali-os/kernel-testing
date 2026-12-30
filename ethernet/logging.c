@@ -1,4 +1,4 @@
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <stdarg.h>
 #include <stdio.h>
 

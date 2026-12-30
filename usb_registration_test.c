@@ -377,7 +377,7 @@ __TestControllerQueries(void)
 int
 main(void)
 {
-    Device_t device = { .Id = 7, .Length = sizeof(Device_t) };
+    Device_t device = { .Id = 7, .Kind = DeviceDescriptionBase, .Length = sizeof(Device_t) };
 
     CHECK(UsbControllerRegister(&device, USBCONTROLLER_KIND_XHCI, 4) == OS_EOK);
     CHECK(g_sends == 1);

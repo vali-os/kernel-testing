@@ -76,7 +76,7 @@ oserr_t MSContextAcquireSecurity(uint64_t, MSContextSecurity_t**);
                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-g",
                    "-I" + str(output)]
         command += ["-I" + str(ROOT / path) for path in ("testing/include", "kernel/include",
-                    "librt/libos/include", "librt/libds/include", "librt/libddk/include")]
+                    "librt/libos/include", "librt/libds/include", "librt/libddk/system/include")]
         command += [str(ROOT / path) for path in ("testing/handle_lifetime_test.c",
                     "librt/libds/hashtable.c", "librt/libds/queue.c")]
         binary = str(output / "handle-test")

@@ -53,9 +53,9 @@
 #include <ctt_power_domain_service_server.h>
 #include <ctt_reset_service_server.h>
 #include <ddk/devices/controller.h>
-#include <ddk/devices/firmware-node.h>
+#include <ddk/devices/firmware_node.h>
 #include <ddk/devices/resources.h>
-#include <ddk/utils.h>
+#include <os/syslog.h>
 #include <os/usched/mutex.h>
 
 #define CHECK(x) do { if (!(x)) { printf("CHECK failed at line %d: %s\n", __LINE__, #x); fflush(stdout); exit(1); } } while (0)
