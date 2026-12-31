@@ -1553,6 +1553,58 @@ static void __TestDeviceTreeTranslatedRegistration(void)
     g_testRoutes[5] = saved;
 }
 
+static void __TestAcpiTranslatedRegistration(void)
+{
+    DmDmaAttachment_t* entry;
+    DmDmaDescription_t saved = g_testRoutes[5];
+
+    __SetTranslatedRoutes();
+    g_testRoutes[5] = (DmDmaDescription_t) {
+        .HostId = 1,
+        .RouteKind = DmDmaRouteKindTranslated,
+        .RequesterKind = DmDmaRequesterAcpi,
+        .Segment = 0,
+        .RequesterId = 0,
+        .AddressLimit = UINT64_MAX,
+        .CachePolicy = DmDmaCacheNonCoherent,
+        .RootWindowCount = 0
+    };
+    strcpy(g_testRoutes[5].AcpiPath, "\\_SB_.USB3");
+
+    assert(DmDmaRegisterDevice(5) == OS_EOK);
+    entry = __FindDmaDevice(5);
+    assert(entry != NULL && entry->RouteState == DmDmaRouteReady);
+    assert(g_domainCalls.LastCreate.Requesters[0].Kind == DMA_REQUESTER_ACPI);
+    assert(g_domainCalls.LastCreate.Requesters[0].Segment == 0);
+    assert(g_domainCalls.LastCreate.Requesters[0].Id == 0);
+    assert(g_domainCalls.LastCreate.WindowCount == 0);
+    assert(strcmp(g_domainCalls.LastCreate.AcpiPath, "\\_SB_.USB3") == 0);
+    __RemoveTestDevice(5);
+
+    // Invalid ACPI paths and nonzero Segment/RequesterId are refused before Create.
+    g_testRoutes[5].AcpiPath[0] = 'U';
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].AcpiPath[0] = '\\';
+
+    g_testRoutes[5].AcpiPath[OSFIRMWAREDMA_PATH_LENGTH - 1] = 'x';
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].AcpiPath[OSFIRMWAREDMA_PATH_LENGTH - 1] = '\0';
+
+    g_testRoutes[5].Segment = 1;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].Segment = 0;
+
+    g_testRoutes[5].RequesterId = 7;
+    assert(DmDmaRegisterDevice(5) == OS_EINVALPARAMS);
+    __RemoveTestDevice(5);
+    g_testRoutes[5].RequesterId = 0;
+
+    g_testRoutes[5] = saved;
+}
+
 // The window list of a domain request (DmDmaGatherDomainWindows). Each route
 // carries the memory windows of the root above its requester.
 static void __TestGatherDomainWindows(void)
@@ -3197,6 +3249,7 @@ int main(void)
     __TestTranslatedPaths();
     __TestTranslatedDescriptionChanges();
     __TestDeviceTreeTranslatedRegistration();
+    __TestAcpiTranslatedRegistration();
     __TestGatherDomainWindows();
     __TestBinding(&service, &driver);
     __TestForgetDriver(&service, &driver, &nextDriver);

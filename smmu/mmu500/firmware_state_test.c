@@ -248,21 +248,23 @@ static void
 __Unreadable(void)
 {
     const struct {
+        uint32_t Cr0;
         uint32_t Id0;
         uint32_t Id1;
         uint64_t Window;
     } cases[] = {
-        { 0x7C017EBAU | (1U << 8), 0x6000006FU, __WINDOW },   // EXIDS: 16-bit stream IDs
-        { 0x7C017EBAU & ~(1U << 27), 0x6000006FU, __WINDOW }, // no stream matching
-        { 0x7C017E00U, 0x6000006FU, __WINDOW },               // no slots
-        { 0U, 0x6000006FU, __WINDOW },                        // sIDR0 reads 0
-        { UINT32_MAX, 0x6000006FU, __WINDOW },                // sIDR0 reads all ones
-        { 0x7C017EBAU, UINT32_MAX, __WINDOW },                // sIDR1 reads all ones
-        { 0x7C017EBAU, 0x6000006FU, 0x800U },                 // shorter than one page
+        { 0x00240406U | (1U << 3), 0x7C017EBAU, 0x6000006FU, __WINDOW }, // EXIDENABLE without IDR0.EXIDS
+        { 0x00240406U, 0x7C017EBAU & ~(1U << 27), 0x6000006FU, __WINDOW }, // no stream matching
+        { 0x00240406U, 0x7C017E00U, 0x6000006FU, __WINDOW },               // no slots
+        { 0x00240406U, 0U, 0x6000006FU, __WINDOW },                        // sIDR0 reads 0
+        { 0x00240406U, UINT32_MAX, 0x6000006FU, __WINDOW },                // sIDR0 reads all ones
+        { 0x00240406U, 0x7C017EBAU, UINT32_MAX, __WINDOW },                // sIDR1 reads all ones
+        { 0x00240406U, 0x7C017EBAU, 0x6000006FU, 0x800U },                 // shorter than one page
     };
 
     for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         __Zenbook();
+        g_registers[0x000 / 4] = cases[i].Cr0;
         g_registers[0x020 / 4] = cases[i].Id0;
         g_registers[0x024 / 4] = cases[i].Id1;
         g_smmu500Model.RegisterLength = cases[i].Window;
@@ -271,6 +273,23 @@ __Unreadable(void)
         assert(__Check(&g_state, __USB3, UINT32_MAX, UINT32_MAX) == SMMU500StreamUnitUnreadable);
         assert(g_state.Banks[2].Kind == SMMU500FirmwareBankNotNamed);
     }
+}
+
+// 16-bit extended stream IDs (sIDR0.EXIDS + sCR0.EXIDENABLE).
+static void
+__ExtendedIds(void)
+{
+    __Zenbook();
+    g_registers[0x000 / 4] |= 1U << 3;   // EXIDENABLE
+    g_registers[0x020 / 4] |= 1U << 8;   // IDR0.EXIDS
+    // Slot 10: 16-bit SID 0x9DA0, mask 0, S2CR.EXIDVALID (bit 10) -> bank 2.
+    __Slot(10, 0x9DA0U, 0x03000402U);
+    __Read(&g_state);
+    assert(g_state.Kind == SMMU500FirmwareUnitRead);
+    assert(g_state.StreamIdFormat == SMMU500StreamIdExtended);
+    assert(__Check(&g_state, 0x9DA0U, 10, 2) == SMMU500StreamUntranslatedBank);
+    assert(__Check(&g_state, 0x1DA0U, UINT32_MAX, UINT32_MAX) == SMMU500StreamNotInSlotsRead);
+    assert(__Check(&g_state, 0x10000U, UINT32_MAX, UINT32_MAX) == SMMU500StreamIdTooWide);
 }
 
 // 64 KiB register pages: global register page 1 at 0x10000, and with 4
@@ -301,6 +320,7 @@ SMMU500FirmwareStateTests(void)
     __ZenbookState();
     __Refusals();
     __Unreadable();
+    __ExtendedIds();
     __LargePages();
     assert(!strcmp(SMMU500StreamVerdictText(SMMU500StreamTranslates), "goes to a bank with translation on"));
     assert(!strcmp(SMMU500StreamVerdictText((enum SMMU500StreamVerdict)99), "unknown"));

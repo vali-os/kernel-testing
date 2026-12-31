@@ -27,6 +27,7 @@
 #define SMMU500_MODEL_POOL_SIZE (4U * 1024U * 1024U)
 #define SMMU500_MODEL_CACHE_ENTRIES 32U
 #define SMMU500_MODEL_REGISTER_SIZE 0x200000U
+#define SMMU500_MODEL_MAX_IRQS      16U
 
 typedef struct SMMU500ModelRoute {
     bool     Present;
@@ -60,6 +61,18 @@ typedef struct SMMU500Model {
     bool     PendingSync;
     bool     IgnoreFault;
     bool     LockACR;
+    bool     InIsr;
+    bool     Lockless;
+    uint32_t FailIrqLine;
+    uint32_t IrqCount;
+    struct {
+        bool                   Active;
+        uint32_t               Line;
+        uint32_t               Flags;
+        uuid_t                 Handle;
+        InterruptHandler_t     Handler;
+        void*                  Context;
+    } Irqs[SMMU500_MODEL_MAX_IRQS];
     uint32_t RejectOffset;
     uint32_t SIDMask;
     uint32_t HeldWalks;
@@ -137,6 +150,7 @@ void SMMU500ModelContextFault(uint32_t bank, uint32_t status, uint32_t sid, uint
  * If GFSR already holds a fault, only MULTI is set (IHI 0062D.c section 3.8.1).
  */
 void SMMU500ModelGlobalFault(uint32_t status, uint32_t sid, uint64_t address, bool write);
+irqstatus_t SMMU500ModelFireIrq(uint32_t line);
 
 void SMMU500ModelPinned(void (*test)(void));
 void SMMU500UnitTests(void);

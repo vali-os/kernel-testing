@@ -34,6 +34,22 @@ static oserr_t      g_reply = OS_EUNKNOWN;
 static unsigned int g_replies;
 static int __TestReply(struct gracht_message* message, const oserr_t result);
 #define sys_power_shutdown_response __TestReply
+#ifndef SUPPLY_SOURCE
+#define SUPPLY_SOURCE "../services/powerd/supply.c"
+#endif
+#include SUPPLY_SOURCE
+int sys_power_get_battery_response(struct gracht_message* message, oserr_t result, struct sys_battery_info* info)
+{ (void)message; (void)result; (void)info; return 0; }
+int sys_power_get_ac_adapter_response(struct gracht_message* message, oserr_t result, struct sys_ac_adapter_info* info)
+{ (void)message; (void)result; (void)info; return 0; }
+int sys_power_report_battery_response(struct gracht_message* message, oserr_t result, uint32_t id)
+{ (void)message; (void)result; (void)id; return 0; }
+int sys_power_report_ac_adapter_response(struct gracht_message* message, oserr_t result, uint32_t id)
+{ (void)message; (void)result; (void)id; return 0; }
+int sys_power_event_battery_changed_all(gracht_server_t* server, const struct sys_battery_info* info)
+{ (void)server; (void)info; return 0; }
+int sys_power_event_ac_adapter_changed_all(gracht_server_t* server, const struct sys_ac_adapter_info* info)
+{ (void)server; (void)info; return 0; }
 #ifndef MAIN_SOURCE
 #define MAIN_SOURCE "../services/powerd/main.c"
 #endif

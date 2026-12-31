@@ -678,6 +678,84 @@ TestStopGoesOnAfterFailure(void)
     assert(strcmp(g_lastError, "DMAIOMMUBootUnitsStop: stopping IOMMU unit 1 failed: 6") == 0);
 }
 
+static bool
+__FakeUsesInterrupts(
+    _In_ void* unit)
+{
+    (void)unit;
+    return true;
+}
+
+static bool
+__FakeUsesPolling(
+    _In_ void* unit)
+{
+    (void)unit;
+    return false;
+}
+
+static const DMAIOMMUBootUnitOps_t g_fakeIrqOps = {
+    .Start = __FakeStart,
+    .Poll = __FakePoll,
+    .GetBackend = __FakeGetBackend,
+    .UsesInterrupts = __FakeUsesInterrupts
+};
+
+static const DMAIOMMUBootUnitOps_t g_fakePolledOps = {
+    .Start = __FakeStart,
+    .Poll = __FakePoll,
+    .GetBackend = __FakeGetBackend,
+    .UsesInterrupts = __FakeUsesPolling
+};
+
+// When all started units use interrupts, the worker waits without a deadline.
+static void
+TestIrqDrivenWorker(void)
+{
+    uint32_t index = UINT32_MAX;
+
+    __Reset();
+    assert(DMAIOMMUBootUnitsAdd(&g_fakeIrqOps, &g_fakeUnits[0], &index) == OS_EOK && index == 0);
+    g_futexExpectIrqMode = true;
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(g_workerCalls == 1 && g_errors == 0 && g_futexWaitCalls == 1);
+    assert(strcmp(g_lastDebug,
+                  "__RunWorker: the IOMMU fault worker waits for fault interrupts from the started units") == 0);
+}
+
+// Mixed mode (one IRQ unit and one polled unit) keeps the timed poll loop.
+static void
+TestMixedIrqAndPolledWorker(void)
+{
+    uint32_t index = UINT32_MAX;
+
+    __Reset();
+    assert(DMAIOMMUBootUnitsAdd(&g_fakeIrqOps, &g_fakeUnits[0], &index) == OS_EOK && index == 0);
+    assert(DMAIOMMUBootUnitsAdd(&g_fakePolledOps, &g_fakeUnits[1], &index) == OS_EOK && index == 1);
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(g_workerCalls == 1 && g_errors == 0 && g_futexWaitCalls == 2);
+    assert(strcmp(g_lastDebug,
+                  "__RunWorker: the IOMMU fault worker polls the started units") == 0);
+}
+
+// A fault notification arriving before FutexWait sets pending and avoids blocking.
+static void
+TestNotifyBeforeWait(void)
+{
+    uint32_t index = UINT32_MAX;
+
+    __Reset();
+    assert(DMAIOMMUBootUnitsAdd(&g_fakeIrqOps, &g_fakeUnits[0], &index) == OS_EOK && index == 0);
+    g_futexExpectIrqMode = true;
+    DMAIOMMUBootUnitsNotifyFault(0);
+    assert(g_futexWakeCalls == 1);
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(g_workerCalls == 1 && g_errors == 0 && g_futexWaitCalls == 1);
+}
+
 int
 main(void)
 {
@@ -693,6 +771,9 @@ main(void)
     TestStartWhenThreadFails();
     TestThreadWhenFinishFails();
     TestFaultLoopWhenSleepFails();
+    TestIrqDrivenWorker();
+    TestMixedIrqAndPolledWorker();
+    TestNotifyBeforeWait();
     TestRecordsPastTheCount();
     TestQueries();
     TestPollOnlyStartedUnits();

@@ -320,8 +320,16 @@ __TestKernelAnswers(void)
     dma = __Resolve(&node, AcpiBusDmaRefused, 1);
     CHECK(dma.Status == OS_EUNKNOWN);
 
+    __Answer(OS_EOK, ACPI_PCI_DMA_TRANSLATED, 0, LIMIT_40_BITS);
+    dma = __Resolve(&node, AcpiBusDmaTranslated, 1);
+    CHECK(dma.AddressLimit == LIMIT_40_BITS && dma.CachePolicy == DmDmaCacheNonCoherent && dma.Status == OS_EOK);
     __Answer(OS_EOK, ACPI_PCI_DMA_TRANSLATED, 1, LIMIT_40_BITS);
-    __Resolve(&node, AcpiBusDmaTranslated, 1);
+    dma = __Resolve(&node, AcpiBusDmaCoherencyConflict, 1);
+    CHECK(dma.AddressLimit == 0);
+    __Answer(OS_EOK, ACPI_PCI_DMA_TRANSLATED, 0, 0);
+    __Resolve(&node, AcpiBusDmaBadAnswer, 1);
+    __Answer(OS_EOK, ACPI_PCI_DMA_TRANSLATED, 2, LIMIT_40_BITS);
+    __Resolve(&node, AcpiBusDmaBadAnswer, 1);
 
     // Answers that make no sense.
     __Answer(OS_EOK, 0, 0, LIMIT_40_BITS);
@@ -384,6 +392,20 @@ __TestDescription(void)
     device.Dma.AddressLimit = UINT64_MAX;
     CHECK(g_acpiDeviceOperations.DescribeDma(&device, &description) == OS_EOK);
     CHECK(description.Map.Ranges[0].Length == UINT64_MAX);
+
+    // Translated route: DmDmaRouteKindTranslated / DmDmaRequesterAcpi, no ranges.
+    __Answer(OS_EOK, ACPI_PCI_DMA_TRANSLATED, 0, LIMIT_40_BITS);
+    AcpiBusDmaResolve(&node, &device.Dma);
+    memset(&description, 0xa5, sizeof(description));
+    CHECK(g_acpiDeviceOperations.DescribeDma(&device, &description) == OS_EOK);
+    CHECK(description.HostId == deviceId && description.RouteKind == DmDmaRouteKindTranslated);
+    CHECK(description.RequesterKind == DmDmaRequesterAcpi);
+    CHECK(description.AddressLimit == LIMIT_40_BITS && description.CachePolicy == DmDmaCacheNonCoherent);
+    CHECK(description.Map.Count == 0 && description.Segment == 0 && description.RequesterId == 0);
+    CHECK(description.RootWindowCount == 0 && description.OtherMemberCount == 0);
+    CHECK(!strcmp(description.AcpiPath, "\\_SB_.USB3"));
+    CHECK(AcpiBusDmaDescribe(&device.Dma, deviceId, "NO_ROOT", &description) == OS_EINVALPARAMS);
+    CHECK(AcpiBusDmaDescribe(&device.Dma, deviceId, NULL, &description) == OS_EINVALPARAMS);
 
     // No route: nothing is described.
     device.Dma.Route = AcpiBusDmaNotNamed;

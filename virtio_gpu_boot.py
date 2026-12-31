@@ -15,7 +15,6 @@ import re
 import shutil
 import signal
 import subprocess
-import time
 
 import console_picture
 import fb_display_boot
@@ -95,10 +94,20 @@ def main():
                         picture, (int(mode.group(1)), int(mode.group(2))))
             if fb_display_boot.wait_for(guest, ENDING, failed=FAILED):
                 fb_display_boot.wait_for(guest, SESSION_ENDS, failed=FAILED)
-                time.sleep(1.5)
-                picture, snap_log = guest.picture('after')
-                guest.resume()
-                pictures['after'] = ['still shows color bars'] if fb_display_boot.shows_bars(picture) else []
+                while True:
+                    picture, snap_log = guest.picture('after')
+                    guest.resume()
+                    after_problems = []
+                    ending_match = ENDING.search(snap_log)
+                    if fb_display_boot.shows_bars(picture):
+                        after_problems.append('still shows color bars')
+                    if not picture.pixels.strip(b'\x00'):
+                        after_problems.append('screen is all black')
+                    if ending_match is None or fb_display_boot.IMAGE_SHOWN.search(snap_log, ending_match.end()) is None:
+                        after_problems.append('syslogd did not report console image after ending')
+                    pictures['after'] = after_problems
+                    if not after_problems or not guest.goes_on():
+                        break
             exit_code = process.poll()
         finally:
             power_boot.stop(process)
@@ -132,8 +141,11 @@ def main():
         problems.append('displaytest failure: ' + refused[0])
     if BARS_SHOWN.search(text) is None:
         problems.append('color bars were not presented')
-    if ENDING.search(text) is None:
+    ending_match = ENDING.search(text)
+    if ending_match is None:
         problems.append('displaytest did not reach exit')
+    elif fb_display_boot.IMAGE_SHOWN.search(text, ending_match.end()) is None:
+        problems.append('syslogd got no console image on the screen after displaytest exited')
     if SESSION_ENDS.search(text) is None:
         problems.append('display session did not end after client exit')
     for name in ('during', 'after'):

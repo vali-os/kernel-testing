@@ -72,6 +72,7 @@
 // and "start <step> <outcome> <status>" per startup step, then "done". The
 // lines of the requests are described at __Requests.
 #include <firmware/acpi/acpica.h>
+#include <firmware/acpi/power.h>
 #include <firmware/acpi/devices.h>
 #include <firmware/acpi/namespace.h>
 #include <firmware/acpi/tables.h>
@@ -201,6 +202,38 @@ FirmwareMemoryUnmap(void* address, size_t length)
 #define TEST_DMA_LIMIT 0xFFFFFFFFFFULL
 
 static const char* g_dmaDirect;
+
+oserr_t
+FirmwareTableLocate(const OSFirmwareTableKey_t* key, OSFirmwareTable_t* tableOut)
+{
+    (void)key;
+    (void)tableOut;
+    return OS_ENOENT;
+}
+
+oserr_t
+FirmwareTableRead(const OSFirmwareTableKey_t* key, void* buffer, size_t size, size_t* lengthOut)
+{
+    (void)key;
+    (void)buffer;
+    (void)size;
+    if (lengthOut != NULL) {
+        *lengthOut = 0;
+    }
+    return OS_ENOENT;
+}
+
+void
+AcpiPowerReportBattery(const struct AcpiBatterySnapshot* snapshot)
+{
+    (void)snapshot;
+}
+
+void
+AcpiPowerReportAcAdapter(const struct AcpiAcAdapterSnapshot* snapshot)
+{
+    (void)snapshot;
+}
 
 oserr_t
 FirmwareDmaQuery(const OSFirmwareDmaQuery_t* query, OSFirmwareDmaRoute_t* routeOut)

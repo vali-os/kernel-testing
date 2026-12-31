@@ -210,6 +210,32 @@ void SystemTimerGetTimestamp(tick_t* tick)
     *tick = (tick_t)g_mixedTime;
 }
 
+uuid_t SMMU500TestInterruptRegister(InterruptDescriptor_t* interrupt, unsigned int flags)
+{
+    (void)interrupt;
+    (void)flags;
+    return UUID_INVALID;
+}
+
+oserr_t SMMU500TestInterruptUnregister(uuid_t handle)
+{
+    (void)handle;
+    return OS_EOK;
+}
+
+uuid_t SMMUv3TestInterruptRegister(InterruptDescriptor_t* interrupt, unsigned int flags)
+{
+    (void)interrupt;
+    (void)flags;
+    return UUID_INVALID;
+}
+
+oserr_t SMMUv3TestInterruptUnregister(uuid_t handle)
+{
+    (void)handle;
+    return OS_EOK;
+}
+
 MemorySpace_t* __wrap_GetCurrentMemorySpace(void) { return &g_mixedSpace; }
 MemorySpace_t* __wrap_GetDomainMemorySpace(void) { return &g_mixedSpace; }
 

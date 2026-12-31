@@ -282,6 +282,101 @@ static void __PinnedGlobalError(void)
     assert(g_unmaps == 0 && g_releases == 0);
 }
 
+static uint32_t g_v3FaultNotifies;
+
+static void __V3FaultNotify(void* context)
+{
+    assert(context == &g_v3FaultNotifies);
+    g_v3FaultNotifies++;
+}
+
+static void __Interrupts(void)
+{
+    ArmSMMUDescription_t description;
+    SMMUv3Unit_t*        unit = NULL;
+    DMAIOMMUFault_t      faults[1];
+    uint32_t             count = 0;
+
+    // Separate EventQ and GError SPIs.
+    SMMUv3ModelBegin(false);
+    g_v3FaultNotifies = 0;
+    description = SMMUv3ModelDescription();
+    description.V3.EventQueue = (ArmSMMUInterrupt_t) { .Line = 90, .Flags = 0 };
+    description.V3.GlobalError = (ArmSMMUInterrupt_t) { .Line = 91, .Flags = 0 };
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    assert(SMMUv3UnitConfigureInterrupts(unit, __V3FaultNotify, &g_v3FaultNotifies) == OS_EOK);
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(SMMUv3UnitUsesInterrupts(unit));
+    assert(g_smmuv3Model.IrqCount == 2U);
+    assert(g_smmuv3Model.Registers[0x54 / 4] == 5U);
+    assert(SMMUv3ModelFireIrq(90) == IRQSTATUS_HANDLED && g_v3FaultNotifies == 1U);
+    assert(SMMUv3ModelFireIrq(91) == IRQSTATUS_HANDLED && g_v3FaultNotifies == 2U);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
+    assert(g_smmuv3Model.IrqCount == 0U && g_smmuv3Model.Registers[0x54 / 4] == 0U);
+    SMMUv3ModelEnd();
+
+    // Shared EventQ + GError SPI deduplication.
+    SMMUv3ModelBegin(false);
+    g_v3FaultNotifies = 0;
+    description = SMMUv3ModelDescription();
+    description.V3.EventQueue = (ArmSMMUInterrupt_t) { .Line = 92, .Flags = 0 };
+    description.V3.GlobalError = (ArmSMMUInterrupt_t) { .Line = 92, .Flags = 0 };
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    assert(SMMUv3UnitConfigureInterrupts(unit, __V3FaultNotify, &g_v3FaultNotifies) == OS_EOK);
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(SMMUv3UnitUsesInterrupts(unit) && g_smmuv3Model.IrqCount == 1U);
+    assert(SMMUv3ModelFireIrq(92) == IRQSTATUS_HANDLED && g_v3FaultNotifies == 1U);
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK && g_smmuv3Model.IrqCount == 0U);
+    SMMUv3ModelEnd();
+
+    // Partial wiring falls back to polling.
+    SMMUv3ModelBegin(false);
+    description = SMMUv3ModelDescription();
+    description.V3.EventQueue = (ArmSMMUInterrupt_t) { .Line = 93, .Flags = 0 };
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    assert(SMMUv3UnitConfigureInterrupts(unit, __V3FaultNotify, &g_v3FaultNotifies) == OS_EOK);
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(!SMMUv3UnitUsesInterrupts(unit));
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK && g_smmuv3Model.IrqCount == 0U);
+    SMMUv3ModelEnd();
+
+    // IRQ_CTRLACK timeout falls back to polling while keeping the unit healthy.
+    SMMUv3ModelBegin(false);
+    description = SMMUv3ModelDescription();
+    description.V3.EventQueue = (ArmSMMUInterrupt_t) { .Line = 94, .Flags = 0 };
+    description.V3.GlobalError = (ArmSMMUInterrupt_t) { .Line = 95, .Flags = 0 };
+    g_smmuv3Model.HoldAckOffset = 0x54;
+    g_smmuv3Model.HoldAckValue = 5U;
+    g_smmuv3Model.TimeStep = 10000000;
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    assert(SMMUv3UnitConfigureInterrupts(unit, __V3FaultNotify, &g_v3FaultNotifies) == OS_EOK);
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(!SMMUv3UnitUsesInterrupts(unit) && g_smmuv3Model.IrqCount == 0U);
+    assert(g_smmuv3Model.Registers[0x50 / 4] == 0U);
+    g_smmuv3Model.HoldAck = false;
+    g_smmuv3Model.HoldAckOffset = 0;
+    g_smmuv3Model.TimeStep = 1000;
+    assert(SMMUv3UnitDestroy(&unit) == OS_EOK);
+    SMMUv3ModelEnd();
+
+    // GERROR.CMDQ_ERR logs CMDQ_CONS.ERR and clears IRQ_CTRL.
+    SMMUv3ModelBegin(false);
+    g_firstError[0] = '\0';
+    description = SMMUv3ModelDescription();
+    description.V3.EventQueue = (ArmSMMUInterrupt_t) { .Line = 96, .Flags = 0 };
+    description.V3.GlobalError = (ArmSMMUInterrupt_t) { .Line = 97, .Flags = 0 };
+    assert(SMMUv3UnitCreate(&description, &unit) == OS_EOK);
+    assert(SMMUv3UnitConfigureInterrupts(unit, __V3FaultNotify, &g_v3FaultNotifies) == OS_EOK);
+    assert(SMMUv3UnitStart(unit) == OS_EOK);
+    assert(SMMUv3UnitUsesInterrupts(unit));
+    g_smmuv3Model.Registers[0x9C / 4] |= 3U << 24;
+    g_smmuv3Model.Registers[0x60 / 4] = 1U;
+    assert(SMMUv3UnitPoll(unit, faults, 1, &count) == OS_ECANCELLED && count == 0);
+    assert(!SMMUv3UnitUsesInterrupts(unit));
+    assert(g_smmuv3Model.Registers[0x50 / 4] == 0U);
+    assert(strstr(g_firstError, "CMDQ_CONS.ERR 3") != NULL);
+}
+
 void SMMUv3UnitTests(void)
 {
     __ProbeRejections();
@@ -292,6 +387,7 @@ void SMMUv3UnitTests(void)
     __CleanupRetries();
     __FailedStartRetry();
     __SlowPoolAllocation();
+    SMMUv3ModelPinned(__Interrupts);
     SMMUv3ModelPinned(__PinnedGlobalError);
 }
 

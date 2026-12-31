@@ -36,7 +36,7 @@ _Static_assert(offsetof(OSDmaRequester_t, PathLength) == 13, "requester path len
 _Static_assert(offsetof(OSDmaRequester_t, Reserved) == 14, "requester reserved offset");
 _Static_assert(offsetof(OSDmaRequester_t, Path) == 16, "requester path offset");
 _Static_assert(DMA_PCI_PATH_MAX == 8, "requester path limit");
-_Static_assert(sizeof(OSDmaDomainParameters_t) == 1952, "domain request size");
+_Static_assert(sizeof(OSDmaDomainParameters_t) == 2080, "domain request size");
 _Static_assert(offsetof(OSDmaDomainParameters_t, Host) == 8, "domain host offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, RequesterCount) == 12, "domain requester count offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, DeviceCount) == 16, "domain device count offset");
@@ -45,6 +45,8 @@ _Static_assert(offsetof(OSDmaDomainParameters_t, AddressLimit) == 24, "domain li
 _Static_assert(offsetof(OSDmaDomainParameters_t, Requesters) == 32, "domain requesters offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, Devices) == 800, "domain devices offset");
 _Static_assert(offsetof(OSDmaDomainParameters_t, Windows) == 928, "domain windows offset");
+_Static_assert(offsetof(OSDmaDomainParameters_t, AcpiPath) == 1952, "domain ACPI path offset");
+_Static_assert(DMA_ACPI_PATH_MAX == 128, "ACPI path limit");
 _Static_assert(DMA_DOMAIN_MAX_WINDOWS == 32, "domain window limit");
 _Static_assert(sizeof(struct PciAddressWindow) == 32, "window size");
 _Static_assert(offsetof(struct PciAddressWindow, Attributes) == 4, "window attributes offset");

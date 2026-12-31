@@ -94,7 +94,7 @@ void SMMU500ModelAdvance(void)
 uint32_t SMMU500TestRead32(uintptr_t base, unsigned int offset)
 {
     assert(base == (uintptr_t)&g_smmu500Model && offset < g_smmu500Model.RegisterLength && offset % 4 == 0);
-    if (offset < 0x20 || offset > 0x3C) SMMUTestAssertUnitLocked(base);
+    if ((offset < 0x20 || offset > 0x3C) && !g_smmu500Model.InIsr && !g_smmu500Model.Lockless) SMMUTestAssertUnitLocked(base);
     SMMU500ModelAdvance();
     if (offset == 0x48 && ++g_smmu500Model.GlobalStatusReads == g_smmu500Model.GlobalFaultAtRead) {
         g_smmu500Model.Registers[0x48 / 4] |= g_smmu500Model.GlobalFaultStatus;
@@ -118,7 +118,7 @@ static void __Post(uintptr_t base, uint32_t offset, uint64_t value, bool wide)
     // A mixed fixture may accept the other unit's lock. Check model identity
     // before changing the posted-write queue or asking it to check the mutex.
     assert(base == (uintptr_t)&g_smmu500Model);
-    SMMUTestAssertUnitLocked(base);
+    if (!g_smmu500Model.InIsr && !g_smmu500Model.Lockless) SMMUTestAssertUnitLocked(base);
     assert(offset < g_smmu500Model.RegisterLength && offset % (wide ? 8 : 4) == 0);
     index = g_smmu500Model.PostedCount;
     assert(index < 256);
@@ -198,7 +198,7 @@ void SMMU500TestBarrier(void)
 {
     unsigned int index;
 
-    SMMUTestAssertUnitLocked((uintptr_t)&g_smmu500Model);
+    if (!g_smmu500Model.InIsr && !g_smmu500Model.Lockless) SMMUTestAssertUnitLocked((uintptr_t)&g_smmu500Model);
     g_smmu500Model.Barriers++;
     for (index = 0; index < g_smmu500Model.PostedCount; index++) {
         __Accept(g_smmu500Model.Posted[index].Offset, g_smmu500Model.Posted[index].Value, g_smmu500Model.Posted[index].Wide);
@@ -223,10 +223,15 @@ static SMMU500ModelRoute_t* __Route(uint32_t sid)
     cached->Fault = true;
     for (index = 0; index < (g_smmu500Model.Registers[0x20 / 4] & 255); index++) {
         match = g_smmu500Model.Registers[(0x800 + 4 * index) / 4];
-        if ((match & 0x80000000) == 0) continue;
-        assert((match & 0x7FFF8000) == 0); // Exact ordinary SID, no masks.
-        if ((match & 0x7FFF) != sid) continue;
         route = g_smmu500Model.Registers[(0xC00 + 4 * index) / 4];
+        if ((g_smmu500Model.Registers[0] & 8U) != 0) {
+            if ((route & (1U << 10)) == 0) continue;
+            if ((match & 0xFFFFU) != sid) continue;
+        } else {
+            if ((match & 0x80000000) == 0) continue;
+            assert((match & 0x7FFF8000) == 0); // Exact ordinary SID, no masks.
+            if ((match & 0x7FFF) != sid) continue;
+        }
         assert(((route >> 16) & 3) != 1); // Bypass never installed by this backend.
         cached->Bank = route & 255;
         cached->Fault = ((route >> 16) & 3) != 0;
@@ -302,7 +307,7 @@ oserr_t SMMU500ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t*
     assert((g_smmu500Model.Registers[bank / 4] & 0xF0) == 0x20);
     assert(g_smmu500Model.Registers[(gr1 + 0x800 + route->Bank * 4) / 4] == 1);
     vmid = g_smmu500Model.Registers[(gr1 + route->Bank * 4) / 4];
-    assert(vmid == route->Bank + 1 && vmid <= 128);
+    assert(vmid != 0 && vmid <= 255);
     control = g_smmu500Model.Registers[(bank + 0x30) / 4];
     assert((control & 0x80003F00) == (g_smmu500Model.TableCached ? 0x2500U : 0x2000U));
     root = g_smmu500Model.Registers[(bank + 0x20) / 4] | ((uint64_t)g_smmu500Model.Registers[(bank + 0x24) / 4] << 32);

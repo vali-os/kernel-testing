@@ -152,6 +152,34 @@ ArmSMMUUnitsCheckNamedComponent(const char* path)
     return OS_ENOTSUPPORTED;
 }
 
+oserr_t
+ArmSMMUUnitsGetNamedComponentRoute(const char* path, uint32_t* flagsOut)
+{
+    (void)path;
+    (void)flagsOut;
+    return OS_ENOTSUPPORTED;
+}
+
+oserr_t
+ArmSMMUUnitsResolveAcpiDevice(
+    const char*                path,
+    DMAIOMMUUnit_t**           unitOut,
+    uint32_t*                  hardwareIDs,
+    uint32_t                   capacity,
+    uint32_t*                  countOut,
+    enum SHMDeviceCachePolicy* cachePolicyOut,
+    uint64_t*                  addressLimitOut)
+{
+    (void)path;
+    (void)unitOut;
+    (void)hardwareIDs;
+    (void)capacity;
+    (void)countOut;
+    (void)cachePolicyOut;
+    (void)addressLimitOut;
+    return OS_ENOTSUPPORTED;
+}
+
 static void
 __Reset(void)
 {

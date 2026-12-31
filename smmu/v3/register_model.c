@@ -194,7 +194,10 @@ void SMMUv3TestWrite32(uintptr_t base, unsigned int offset, uint32_t value)
         __Acknowledge(0x44, value & ~(1U << 31));
         break;
     case 0x50:
-        assert(value == 0);
+        assert((value & ~5U) == 0);
+        if (value == 0 && g_smmuv3Model.PendingAck && g_smmuv3Model.PendingAckOffset == 0x54) {
+            g_smmuv3Model.PendingAck = false;
+        }
         __Acknowledge(0x54, value);
         break;
     case 0x28:

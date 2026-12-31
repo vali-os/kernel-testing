@@ -29,6 +29,7 @@
 // Stream invalidations consumed but not yet retired by a SYNC. The driver's
 // command ring holds at most 256 entries, so no more can be pending.
 #define SMMUV3_MODEL_PENDING_ENTRIES 256U
+#define SMMUV3_MODEL_MAX_IRQS        4U
 
 // Caches outlive CPU descriptor updates. Invalidations become effective only
 // at SYNC retirement, which can be held independently of command consumption.
@@ -78,6 +79,16 @@ typedef struct SMMUv3Model {
     uint32_t SyncStopAfter;
     uint32_t HeldWalks;
     uint32_t StaleError;
+    uint32_t FailIrqLine;
+    uint32_t IrqCount;
+    struct {
+        bool               Active;
+        uint32_t           Line;
+        uint32_t           Flags;
+        uuid_t             Handle;
+        InterruptHandler_t Handler;
+        void*              Context;
+    } Irqs[SMMUV3_MODEL_MAX_IRQS];
     uint32_t Writes;
     uint32_t ProducerWrites;
     uint32_t Consumed;
@@ -153,6 +164,7 @@ oserr_t SMMUv3ModelAccess(uint32_t sid, uint64_t address, bool write, uint64_t* 
 void SMMUv3ModelEventRecord(const uint64_t words[4]);
 // Queue an event with only the event number, Stream ID and word 2 set.
 void SMMUv3ModelEvent(uint32_t sid, uint32_t type, uint64_t address);
+irqstatus_t SMMUv3ModelFireIrq(uint32_t line);
 void SMMUv3ModelPinned(void (*test)(void));
 void SMMUv3UnitTests(void);
 void SMMUv3QueueTests(void);

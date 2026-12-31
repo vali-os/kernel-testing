@@ -115,7 +115,7 @@ LEASES = 'services/deviced/core/interrupt-leases.c'
 BUS_SOURCES = [BUS, BUS_LOG, BUS_DEVICE, BUS_INTERRUPTS, b3.BUS_DMA, LEASES, n3.BUS_CONNECTIONS]
 DEVICES = FIRMWARE + 'devices.c'
 RESOURCES = FIRMWARE + 'resources.c'
-DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
+DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'ec.c', 'power.c', 'pci-config.c',
                                         'pci-dma.c', 'pci-motherboard.c', 'pci-roots.c', 'pci-routing.c', 'devices.c',
                                         'resources.c', 'sci.c', 'sci-registers.c', 'sleep.c',
                                         'evaluate.c')] + BUS_SOURCES

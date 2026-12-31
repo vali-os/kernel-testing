@@ -44,6 +44,8 @@ oserr_t ThreadCreate(const char* name, ThreadEntry_t entry, void* arguments, uns
                      uuid_t* handle);
 
 #include <dma/iommu/boot-units.h>
+#include <futex.h>
+#include <stdatomic.h>
 #include "../../kernel/memory/dma/iommu/start.h"
 
 static int           g_beginCalls;
@@ -113,31 +115,108 @@ SystemTimerGetMonotonicTime(
     time->Nanoseconds = 950000000;
 }
 
+static bool          g_futexWakePending;
+static bool          g_futexNotifyBeforeWait;
+static bool          g_futexExpectIrqMode;
+static bool          g_futexFallbackSleep;
+
 oserr_t
 SchedulerSleep(
     _In_ OSTimestamp_t* deadline)
 {
-    // Only the fault loop sleeps, after Finish. Each sleep comes before a
-    // round, so two sleeps never follow each other without a round between.
+    // Only the fault loop sleeps, after Finish. In the fallback path after a
+    // FutexWait error, the round counter matches g_sleepCalls - 1 because
+    // FutexWait already consumed the round's slot.
     assert(g_threadRunning && g_finishCalls == 1);
-    assert(g_sleepCalls == g_faultRounds);
-
-    // The deadline is one poll period (100 ms) after the monotonic time.
     assert(deadline != NULL && deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
+    if (g_futexFallbackSleep) {
+        g_futexFallbackSleep = false;
+        assert(g_sleepCalls == g_faultRounds + 1);
+        return OS_EOK;
+    }
+    assert(g_sleepCalls == g_faultRounds);
     assert(g_sleepCalls < __FAULT_LOOP_ROUNDS);
 
     // The loop must run a round after every sleep, whatever it returned.
     return g_sleepResults[g_sleepCalls++];
 }
 
+static int           g_futexWakeCalls;
+static int           g_futexWaitCalls;
+static bool          g_futexNotifyBeforeWait;
+static bool          g_futexExpectIrqMode;
+
+oserr_t
+FutexWake(
+    _In_ _Atomic(int)* futex,
+    _In_ int           count,
+    _In_ int           flags)
+{
+    assert(futex != NULL && count == 1 && flags == 0);
+    g_futexWakeCalls++;
+    return OS_ENOENT;
+}
+
+oserr_t
+FutexWait(
+    _In_ OSAsyncContext_t* asyncContext,
+    _In_ _Atomic(int)*     futex,
+    _In_ int               expectedValue,
+    _In_ int               flags,
+    _In_ _Atomic(int)*     futex2,
+    _In_ int               count,
+    _In_ int               operation,
+    _In_ OSTimestamp_t*    deadline)
+{
+    assert(asyncContext == NULL && futex != NULL && flags == 0);
+    assert(futex2 == NULL && count == 0 && operation == 0);
+    assert(g_threadRunning && g_finishCalls == 1);
+    g_futexWaitCalls++;
+
+    if (atomic_load(futex) != expectedValue) {
+        return OS_EINTERRUPTED;
+    }
+
+    if (deadline == NULL) {
+        oserr_t result;
+
+        assert(g_futexExpectIrqMode);
+        if (g_futexNotifyBeforeWait) {
+            g_futexNotifyBeforeWait = false;
+            DMAIOMMUBootUnitsNotifyFault(0);
+            return OS_EOK;
+        }
+        assert(g_sleepCalls < __FAULT_LOOP_ROUNDS);
+        result = g_sleepResults[g_sleepCalls++];
+        if (result != OS_EOK && result != OS_EINTERRUPTED) {
+            g_futexFallbackSleep = true;
+        }
+        return result;
+    }
+
+    assert(!g_futexExpectIrqMode);
+    assert(g_sleepCalls == g_faultRounds);
+    assert(deadline->Seconds == 11 && deadline->Nanoseconds == 50000000);
+    assert(g_sleepCalls < __FAULT_LOOP_ROUNDS);
+    {
+        oserr_t result = g_sleepResults[g_sleepCalls++];
+
+        if (result != OS_EOK && result != OS_ETIMEOUT && result != OS_EINTERRUPTED) {
+            g_futexFallbackSleep = true;
+        }
+        return result;
+    }
+}
+
 void
 DMAIOMMUProcessFaults(void)
 {
-    // A round runs on the thread after Finish, only when a unit started, and
-    // only after a sleep.
+    // A round runs on the thread after Finish, only when a unit started.
     assert(g_threadRunning && g_finishCalls == 1);
     assert(__FakeAnyUnitIn(DMAIOMMUBootUnitStarted));
-    assert(g_sleepCalls == g_faultRounds + 1);
+    if (!g_futexExpectIrqMode) {
+        assert(g_sleepCalls == g_faultRounds + 1);
+    }
     g_faultRounds++;
     if (g_faultRounds == __FAULT_LOOP_ROUNDS) {
         longjmp(g_threadExit, 1);
@@ -190,7 +269,9 @@ __RunStartThread(void)
         assert(!__FakeAnyUnitIn(DMAIOMMUBootUnitStarted));
         assert(g_sleepCalls == 0 && g_faultRounds == 0);
     } else {
-        assert(g_sleepCalls == __FAULT_LOOP_ROUNDS && g_faultRounds == __FAULT_LOOP_ROUNDS);
+        unsigned int expectedSleeps = g_futexExpectIrqMode ? (__FAULT_LOOP_ROUNDS - 1U) : __FAULT_LOOP_ROUNDS;
+
+        assert(g_sleepCalls == expectedSleeps && g_faultRounds == __FAULT_LOOP_ROUNDS);
         g_workerCalls++;
     }
     g_threadRunning = false;
@@ -212,6 +293,11 @@ __ResetStartFakes(void)
     g_threadRunning = false;
     g_sleepCalls = 0;
     g_faultRounds = 0;
+    g_futexWakeCalls = 0;
+    g_futexWaitCalls = 0;
+    g_futexNotifyBeforeWait = false;
+    g_futexExpectIrqMode = false;
+    g_futexFallbackSleep = false;
     g_sleepResults[0] = OS_EINTERRUPTED;
     g_sleepResults[1] = OS_EOK;
 }

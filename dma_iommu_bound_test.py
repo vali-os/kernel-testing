@@ -101,7 +101,9 @@ def run_mutations(output, flags, sources, environment):
          "            requester->Id != 0 || !__PciPathIsEmpty(requester)) {",
          "if (false) {"),
         ("accept unknown requester kinds", "kernel/memory/dma/domain_create.c",
-         "requester->Kind != DMA_REQUESTER_PCI && requester->Kind != DMA_REQUESTER_DEVICE_TREE",
+         "requester->Kind != DMA_REQUESTER_PCI &&\n"
+         "        requester->Kind != DMA_REQUESTER_DEVICE_TREE &&\n"
+         "        requester->Kind != DMA_REQUESTER_ACPI",
          "false"),
         ("accept mixed requester kinds", "kernel/memory/dma/domain_create.c",
          "requester->Kind != parameters->Requesters[0].Kind", "false"),
@@ -109,7 +111,8 @@ def run_mutations(output, flags, sources, environment):
          "parameters->Requesters[0].Kind == DMA_REQUESTER_DEVICE_TREE && parameters->WindowCount != 0",
          "false"),
         ("accept device tree segment", "kernel/memory/dma/domain_create.c",
-         "if (requester->Segment != 0) {", "if (false) {"),
+         '        if (requester->Segment != 0) {\n            return "a Device Tree node cannot have a segment";',
+         '        if (false) {\n            return "a Device Tree node cannot have a segment";'),
         ("accept zero device tree phandle", "kernel/memory/dma/domain_create.c",
          "requester->Id == 0 || ", ""),
         ("accept invalid device tree phandle", "kernel/memory/dma/domain_create.c",
@@ -167,7 +170,8 @@ def run_mutations(output, flags, sources, environment):
         ("accept unused requester entries with a path", "kernel/memory/dma/domain_create.c",
          "requester->Id != 0 || !__PciPathIsEmpty(requester)) {", "requester->Id != 0) {"),
         ("accept device tree requesters with a path", "kernel/memory/dma/domain_create.c",
-         "        if (!__PciPathIsEmpty(requester)) {", "        if (false) {"),
+         '        if (!__PciPathIsEmpty(requester)) {\n            return "a Device Tree node cannot have a PCI path";',
+         '        if (false) {\n            return "a Device Tree node cannot have a PCI path";'),
         ("resolve a requester without its path", "kernel/memory/dma/domain_create.c",
          "status = ArchIommuResolvePci(requester, &route);",
          "status = ArchIommuResolvePci(&(OSDmaRequester_t) { .Kind = requester->Kind, "

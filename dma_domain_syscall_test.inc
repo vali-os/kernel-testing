@@ -122,6 +122,47 @@ ArchIommuResolveDeviceTree(
     return OS_ENOENT;
 }
 
+static DMAIOMMUSim_t*           g_fakeAcpiSim;
+static uint32_t                 g_fakeAcpiIds[DMA_MANAGER_MAX_ATTACHMENTS];
+static uint32_t                 g_fakeAcpiIdCount;
+static enum SHMDeviceCachePolicy g_fakeAcpiPolicy = SHMDeviceCacheNonCoherent;
+static uint64_t                 g_fakeAcpiLimit = 0xFFFFFFFFFFULL;
+static oserr_t                  g_fakeAcpiStatus = OS_ENOENT;
+
+oserr_t
+ArchIommuResolveAcpiDomain(
+    _In_  const char*                path,
+    _Out_ DMAIOMMUUnit_t**           unitOut,
+    _Out_ uint32_t*                  hardwareIDs,
+    _In_  uint32_t                   capacity,
+    _Out_ uint32_t*                  countOut,
+    _Out_ enum SHMDeviceCachePolicy* cachePolicyOut,
+    _Out_ uint64_t*                  addressLimitOut)
+{
+    if (path == NULL || unitOut == NULL || hardwareIDs == NULL || capacity == 0 ||
+        countOut == NULL || cachePolicyOut == NULL || addressLimitOut == NULL) {
+        return OS_EINVALPARAMS;
+    }
+    if (g_fakeAcpiStatus != OS_EOK) {
+        return g_fakeAcpiStatus;
+    }
+    if (g_fakeAcpiIdCount == 0 || g_fakeAcpiIdCount > capacity) {
+        return OS_ENOTSUPPORTED;
+    }
+    DMAIOMMUUnit_t* unit = DMAIOMMUSimUnit(g_fakeAcpiSim);
+    uint64_t        unitLimit = 0;
+
+    if (DMAIOMMUUnitGetAddressLimit(unit, &unitLimit) != OS_EOK) {
+        return OS_ENOTSUPPORTED;
+    }
+    memcpy(hardwareIDs, g_fakeAcpiIds, g_fakeAcpiIdCount * sizeof(uint32_t));
+    *unitOut = unit;
+    *countOut = g_fakeAcpiIdCount;
+    *cachePolicyOut = g_fakeAcpiPolicy;
+    *addressLimitOut = g_fakeAcpiLimit < unitLimit ? g_fakeAcpiLimit : unitLimit;
+    return OS_EOK;
+}
+
 // The memory that firmware keeps in use through one fake requester. Every entry
 // starts empty, so the other domain tests map no such memory.
 typedef struct __FakeFirmwareMemory {
@@ -423,9 +464,9 @@ __TestDomainRequesters(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim,
     behindBridge.Requesters[0].Path[1] = 0x08;
 
     // The kind, the reserved bytes and the requester ID.
-    bad = request; bad.Requesters[0].Kind = 3;
+    bad = request; bad.Requesters[0].Kind = 4;
     __ExpectListRefused(manager, handle, &bad, "requester 0 of manager");
-    __ExpectListRefused(manager, handle, &bad, "its kind is unknown: kind 3, segment 0, ID 0x108");
+    __ExpectListRefused(manager, handle, &bad, "its kind is unknown: kind 4, segment 0, ID 0x108");
     bad = request; bad.Requesters[0].Reserved[0] = 1;
     __ExpectListRefused(manager, handle, &bad, "a reserved byte is not zero");
     bad = request; bad.Requesters[0].Reserved[1] = 1;
@@ -1042,6 +1083,86 @@ __TestDeviceTreeRequesters(
 }
 
 static void
+__TestAcpiRequesters(DMAManager_t* manager, uuid_t handle, DMAIOMMUSim_t* sim, DMAIOMMUSim_t* otherSim)
+{
+    OSDmaDomainParameters_t base = { 0 };
+    OSDmaDomainParameters_t bad;
+    OSDmaDomainId_t         id = { 0 };
+    DMATranslatedDomain_t*  domain;
+
+    __ResetDomainCallFakes(sim, otherSim);
+    base.Version = DMA_ATTACHMENT_VERSION;
+    base.Host = 1;
+    base.RequesterCount = 1;
+    base.DeviceCount = 1;
+    base.AddressLimit = 0xFFFFFFFFFFULL;
+    base.Requesters[0] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_ACPI };
+    base.Devices[0] = 1800;
+    strcpy(base.AcpiPath, "\\_SB_.USB3");
+
+    // Validation rejections.
+    bad = base;
+    bad.AcpiPath[0] = 'U';
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.AcpiPath[DMA_ACPI_PATH_MAX - 1] = 'x';
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.RequesterCount = 2;
+    bad.Requesters[1] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_ACPI };
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.WindowCount = 1;
+    bad.Windows[0] = (struct PciAddressWindow) {
+        .Space = PciAddressMemory32, .BusBase = 0x1000, .PhysicalBase = 0x1000, .Length = 0x1000
+    };
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    bad = base;
+    bad.Requesters[0].Segment = 1;
+    __ExpectListRefused(manager, handle, &bad, "an ACPI device cannot have a segment");
+
+    bad = base;
+    bad.Requesters[0].Id = 5;
+    __ExpectListRefused(manager, handle, &bad, "an ACPI device cannot have a numeric requester ID");
+
+    bad = base;
+    bad.Requesters[0].RootBus = 1;
+    __ExpectListRefused(manager, handle, &bad, "an ACPI device cannot have a PCI path");
+
+    // Non-ACPI requester must keep AcpiPath zeroed.
+    bad = (OSDmaDomainParameters_t) { 0 };
+    bad.Version = DMA_ATTACHMENT_VERSION;
+    bad.Host = 1;
+    bad.RequesterCount = 1;
+    bad.DeviceCount = 1;
+    bad.AddressLimit = 0xFFFFFFFFFFULL;
+    bad.Requesters[0] = (OSDmaRequester_t) { .Kind = DMA_REQUESTER_DEVICE_TREE, .Id = 100 };
+    bad.Devices[0] = 1801;
+    bad.AcpiPath[0] = '\\';
+    assert(ScDmaDomainCreate(handle, &bad, &id) == OS_EINVALPARAMS);
+
+    // Valid multi-SID ACPI domain succeeds and connects all hardware IDs.
+    g_fakeAcpiSim = sim;
+    g_fakeAcpiIds[0] = 0x0DA0;
+    g_fakeAcpiIds[1] = 0x0DA1;
+    g_fakeAcpiIdCount = 2;
+    g_fakeAcpiPolicy = SHMDeviceCacheNonCoherent;
+    g_fakeAcpiLimit = 0xFFFFFFFFFFULL;
+    g_fakeAcpiStatus = OS_EOK;
+    assert(ScDmaDomainCreate(handle, &base, &id) == OS_EOK && id.Value != 0);
+    domain = __FindDomain(manager, id.Value);
+    assert(domain != NULL && domain->HardwareIDCount == 2);
+    assert(domain->CachePolicy == SHMDeviceCacheNonCoherent);
+    assert(ScDmaDomainDestroy(handle, &id) == OS_EOK);
+    g_fakeAcpiStatus = OS_ENOENT;
+    g_fakeAcpiIdCount = 0;
+}
+
+static void
 __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* driver)
 {
     DMAIOMMUSim_t* sim = __CreateIOMMUSim(4096);
@@ -1054,6 +1175,7 @@ __TestDomainSystemCalls(MSContextSecurity_t* service, MSContextSecurity_t* drive
     __TestDomainCreateRefusals(manager, handle, sim, otherSim);
     __TestDomainRequesters(manager, handle, sim, otherSim);
     __TestDeviceTreeRequesters(manager, handle, sim, otherSim);
+    __TestAcpiRequesters(manager, handle, sim, otherSim);
     __TestDomainWindows(manager, handle, sim, otherSim);
     __TestUnitReservedRanges(manager, handle, otherSim);
     __TestDomainLife(manager, handle, sim, otherSim);

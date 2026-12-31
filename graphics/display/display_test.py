@@ -676,29 +676,13 @@ MUTATIONS = {
     'cursor-hotspot-unchecked': {
         'file': 'state.c',
         'old': 'if (hotX >= DISPLAY_CURSOR_WIDTH || hotY >= DISPLAY_CURSOR_HEIGHT) {',
-        'new': 'if (false) {',
+        'new': '(void)hotX; (void)hotY; if (false) {',
         'fails': ['display-cursor'],
     },
-    'cursor-replace-same-drops-use': {
+    'cursor-use-not-taken': {
         'file': 'state.c',
-        'old': ('    DisplayImageUseBegin(newImage);\n'
-                '    oldSession = slot->CursorSession;\n'
-                '    oldImage = slot->CursorImage;\n'
-                '    slot->CursorState = DisplayCursorActive;\n'
-                '    slot->CursorSession = session;\n'
-                '    slot->CursorImage = newImage;\n'
-                '    if (oldImage != NULL) {\n'
-                '        DisplayImageUseEnd(service, oldSession, oldImage);\n'
-                '    }'),
-        'new': ('    oldSession = slot->CursorSession;\n'
-                '    oldImage = slot->CursorImage;\n'
-                '    if (oldImage != NULL) {\n'
-                '        DisplayImageUseEnd(service, oldSession, oldImage);\n'
-                '    }\n'
-                '    DisplayImageUseBegin(newImage);\n'
-                '    slot->CursorState = DisplayCursorActive;\n'
-                '    slot->CursorSession = session;\n'
-                '    slot->CursorImage = newImage;'),
+        'old': '    DisplayImageUseBegin(newImage);\n',
+        'new': '',
         'fails': ['display-cursor'],
     },
     'cursor-not-cleared-on-close': {

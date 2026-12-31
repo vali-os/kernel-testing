@@ -61,6 +61,8 @@ static void __Log(unsigned int* counter, char* line, const char* format, ...)
     assert(strncmp(line, "ArmSMMUUnitsDiscover:", 21) == 0 ||
            strncmp(line, "smmu: ", 6) == 0 ||
            strncmp(line, "ArmSMMUUnitsCheckNamedComponent:", 32) == 0 ||
+           strncmp(line, "ArmSMMUUnitsGetNamedComponentRoute:", 35) == 0 ||
+           strncmp(line, "ArmSMMUUnitsResolveAcpiDevice:", 30) == 0 ||
            strncmp(line, "ArchIommuResolveAcpiDevice:", 27) == 0 ||
            strncmp(line, "ArmSMMUUnitsResolvePci:", 23) == 0 ||
            strncmp(line, "ArmSMMUUnitsGetTranslatedPciLimit:", 34) == 0 ||
@@ -240,6 +242,162 @@ SMMUv3UnitGetBackend(
 
     assert(index >= 0 && index < MAX_CREATES);
     return (DMAIOMMUUnit_t*)&g_backendAnchors[index];
+}
+
+oserr_t
+SMMUv3UnitConfigureInterrupts(
+    _In_     SMMUv3Unit_t*       unit,
+    _In_Opt_ SMMUv3FaultNotifyFn notify,
+    _In_Opt_ void*               context)
+{
+    (void)unit;
+    (void)notify;
+    (void)context;
+    return OS_EOK;
+}
+
+bool
+SMMUv3UnitUsesInterrupts(
+    _In_ SMMUv3Unit_t* unit)
+{
+    (void)unit;
+    return false;
+}
+
+oserr_t
+SMMUv3UnitDestroy(
+    _InOut_ SMMUv3Unit_t** unit)
+{
+    if (unit != NULL) {
+        *unit = NULL;
+    }
+    return OS_EOK;
+}
+
+static int                g_mmu500CreateCalls;
+static uint64_t           g_mmu500CreatedBases[MAX_CREATES];
+static SMMU500Unit_t*     g_mmu500FakeUnits[MAX_CREATES];
+static int                g_mmu500BackendAnchors[MAX_CREATES];
+static enum SMMU500StartMode g_mmu500StartModes[MAX_CREATES];
+static bool               g_mmu500FailStart;
+static bool               g_mmu500UsesInterrupts;
+static int                g_mmu500StopCalls;
+static int                g_mmu500IrqConfigCalls;
+
+oserr_t
+SMMU500UnitCreate(
+    _In_    const ArmSMMUDescription_t* description,
+    _InOut_ SMMU500Unit_t**             unitOut)
+{
+    assert(description != NULL && unitOut != NULL && *unitOut == NULL);
+    assert(description->Kind == ArmSMMU500);
+    assert(g_mmu500CreateCalls < MAX_CREATES);
+    g_mmu500CreatedBases[g_mmu500CreateCalls] = description->RegisterBase;
+    *unitOut = (SMMU500Unit_t*)&g_mmu500FakeUnits[g_mmu500CreateCalls];
+    g_mmu500CreateCalls++;
+    return OS_EOK;
+}
+
+oserr_t
+SMMU500UnitSetStartMode(
+    _In_ SMMU500Unit_t*        unit,
+    _In_ enum SMMU500StartMode mode)
+{
+    ptrdiff_t index = (SMMU500Unit_t**)unit - g_mmu500FakeUnits;
+
+    assert(index >= 0 && index < MAX_CREATES);
+    g_mmu500StartModes[index] = mode;
+    return OS_EOK;
+}
+
+oserr_t
+SMMU500UnitConfigureInterrupts(
+    _In_     SMMU500Unit_t*       unit,
+    _In_Opt_ SMMU500FaultNotifyFn notify,
+    _In_Opt_ void*                context)
+{
+    (void)unit;
+    (void)notify;
+    (void)context;
+    g_mmu500IrqConfigCalls++;
+    return OS_EOK;
+}
+
+bool
+SMMU500UnitUsesInterrupts(
+    _In_ SMMU500Unit_t* unit)
+{
+    (void)unit;
+    return g_mmu500UsesInterrupts;
+}
+
+oserr_t
+SMMU500UnitStart(
+    _In_ SMMU500Unit_t* unit)
+{
+    assert(unit != NULL);
+    return g_mmu500FailStart ? OS_ETIMEOUT : OS_EOK;
+}
+
+oserr_t
+SMMU500UnitPoll(
+    _In_  SMMU500Unit_t*   unit,
+    _Out_ DMAIOMMUFault_t* faults,
+    _In_  uint32_t         capacity,
+    _Out_ uint32_t*        countOut)
+{
+    (void)unit;
+    (void)faults;
+    (void)capacity;
+    *countOut = 0;
+    return OS_EOK;
+}
+
+oserr_t
+SMMU500UnitStop(
+    _In_ SMMU500Unit_t* unit)
+{
+    (void)unit;
+    g_mmu500StopCalls++;
+    return OS_EOK;
+}
+
+DMAIOMMUUnit_t*
+SMMU500UnitGetBackend(
+    _In_ SMMU500Unit_t* unit)
+{
+    ptrdiff_t index = (SMMU500Unit_t**)unit - g_mmu500FakeUnits;
+
+    assert(index >= 0 && index < MAX_CREATES);
+    return (DMAIOMMUUnit_t*)&g_mmu500BackendAnchors[index];
+}
+
+oserr_t
+SMMU500UnitDestroy(
+    _InOut_ SMMU500Unit_t** unit)
+{
+    if (unit != NULL) {
+        *unit = NULL;
+    }
+    return OS_EOK;
+}
+
+static oserr_t              g_acpiLookupStatus = OS_ENOENT;
+static ArmSMMUDeviceRoute_t g_acpiLookupRoute;
+
+oserr_t
+ArmSMMUResolveAcpiDevice(
+    _In_  const ArmSMMUDiscovery_t* discovery,
+    _In_  const char*               absolutePath,
+    _Out_ ArmSMMUDeviceRoute_t*     routeOut)
+{
+    (void)discovery;
+    (void)absolutePath;
+    if (g_acpiLookupStatus != OS_EOK) {
+        return g_acpiLookupStatus;
+    }
+    *routeOut = g_acpiLookupRoute;
+    return OS_EOK;
 }
 
 oserr_t
@@ -1384,6 +1542,98 @@ TestNamedComponentRefusals(void)
     __Reset();
 }
 
+// Verifies allowlisted MMU-500 units (0x15000000 and 0x03DA0000) start in
+// preserve-firmware mode with interrupts configured, while unknown bases or
+// units with PCI/RMR mappings stay unstarted. Also verifies translated route
+// flags, domain resolution, failed-start refusal, and lockless Stop.
+static void
+TestAllowlistedMmu500AndTranslatedDomain(void)
+{
+    OSFirmwareDmaRoute_t route;
+    DMAIOMMUUnit_t*      backend = NULL;
+    uint32_t             hids[8];
+    uint32_t             hidCount = 0;
+    enum SHMDeviceCachePolicy policy = SHMDeviceCacheUnknown;
+    uint64_t             limit = 0;
+    uint32_t             unit;
+
+    // 0x15000000 with named component only -> added in preserve-firmware mode.
+    __Reset();
+    g_mmu500CreateCalls = 0;
+    g_mmu500IrqConfigCalls = 0;
+    g_mmu500StopCalls = 0;
+    g_mmu500FailStart = false;
+    unit = __AddUnit(ArmSMMU500, 0x15000000ULL);
+    __AddSource(true, 1, &unit);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(g_mmu500CreateCalls == 1 && g_mmu500CreatedBases[0] == 0x15000000ULL);
+    assert(g_mmu500StartModes[0] == SMMU500StartPreserveFirmware);
+    assert(g_mmu500IrqConfigCalls == 1);
+    assert(__Added() == 1);
+
+    // Route query sees ACPI_PCI_DMA_TRANSLATED while waiting.
+    memset(g_nodes, 0, sizeof(g_nodes));
+    g_nodes[0].Type = ArmIortSmmu;
+    g_nodes[1].Type = ArmIortNamedComponent;
+    g_nodes[1].AcpiPath = "\\_SB.USB3";
+    g_nodes[1].MappingCount = 1;
+    g_nodes[1].Mappings = g_nodeMappings;
+    g_nodes[1].CachePolicy = SHMDeviceCacheNonCoherent;
+    g_nodes[1].AddressLimit = 0xFFFFFFFFFFULL;
+    g_onUnitPath = "\\_SB_.USB3";
+    __NamedStreams(unit, 0xDA0, 2);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.USB3", &route) == OS_EOK);
+    assert(route.Status == OS_EOK && route.Flags == ACPI_PCI_DMA_TRANSLATED);
+
+    // Start the unit and resolve domain.
+    g_acpiLookupStatus = OS_EOK;
+    g_acpiLookupRoute = (ArmSMMUDeviceRoute_t) {
+        .UnitIndex = unit,
+        .RequesterCount = 2,
+        .Requesters = { 0xDA0, 0xDA1 },
+        .CachePolicy = SHMDeviceCacheNonCoherent,
+        .AddressLimit = 0xFFFFFFFFFFULL
+    };
+    g_unitLimit = 0xFFFFFFFFULL;
+    g_unitLimitStatus = OS_EOK;
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    assert(ArchIommuResolveAcpiDomain("\\_SB_.USB3", &backend, hids, 8, &hidCount, &policy, &limit) == OS_EOK);
+    assert(backend == (DMAIOMMUUnit_t*)&g_mmu500BackendAnchors[0]);
+    assert(hidCount == 2 && hids[0] == 0xDA0 && hids[1] == 0xDA1);
+    assert(policy == SHMDeviceCacheNonCoherent && limit == 0xFFFFFFFFULL);
+
+    // Stop calls SMMU500UnitStop.
+    DMAIOMMUBootUnitsStop();
+    assert(g_mmu500StopCalls == 1);
+
+    // 0x03DA0000 start failure refuses route.
+    __Reset();
+    g_mmu500CreateCalls = 0;
+    g_mmu500FailStart = true;
+    unit = __AddUnit(ArmSMMU500, 0x03DA0000ULL);
+    __AddSource(true, 1, &unit);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(g_mmu500CreateCalls == 1 && g_mmu500CreatedBases[0] == 0x03DA0000ULL);
+    DMAIOMMUBootUnitsStart();
+    __RunStartThread();
+    g_onUnitPath = "\\_SB_.GPU0";
+    g_nodes[1].AcpiPath = "\\_SB.GPU0";
+    __NamedStreams(unit, 0x10, 1);
+    assert(ArchIommuResolveAcpiDevice("\\_SB_.GPU0", &route) == OS_EOK);
+    assert(route.Status == OS_ENOTSUPPORTED);
+    g_mmu500FailStart = false;
+    g_acpiLookupStatus = OS_ENOENT;
+
+    // Non-allowlisted MMU-500 base stays unstarted even with named component only.
+    __Reset();
+    g_mmu500CreateCalls = 0;
+    unit = __AddUnit(ArmSMMU500, 0x16000000ULL);
+    __AddSource(true, 1, &unit);
+    assert(ArmSMMUUnitsDiscover() == OS_EOK);
+    assert(g_mmu500CreateCalls == 0 && __Added() == 0);
+}
+
 int
 main(void)
 {
@@ -1411,6 +1661,7 @@ main(void)
     TestNamedComponentDirect();
     TestNamedComponentTwoUnits();
     TestNamedComponentRefusals();
+    TestAllowlistedMmu500AndTranslatedDomain();
     printf("Arm SMMU unit tests passed\n");
     return 0;
 }

@@ -291,8 +291,8 @@ static void test_initialize_without_osc(void)
 static void test_initialize(void)
 {
     reset();
-    set_reply(0, 0, 0);
-    set_reply(1, 0, 0);
+    set_reply(0, 0, ACPI_OSC_SB_SUPPORTED);
+    set_reply(1, 0, ACPI_OSC_SB_SUPPORTED);
     AcpiInitializeOsc();
     assert(g_callCount == 2 && g_warnings == 0 && g_liveObjects == 0);
     check_call(0, ACPI_OSC_QUERY_ENABLE, ACPI_OSC_SB_SUPPORTED);

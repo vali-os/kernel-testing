@@ -45,7 +45,7 @@ static void __Reservations(void)
     assert(SMMU500HardwareIDsPrepare(first, tooMany, 9, (void**)&a) == OS_ENOTSUPPORTED && a == NULL);
     g_failHeapAfter = 0;
     assert(SMMU500HardwareIDsPrepare(first, ids, 7, (void**)&a) == OS_EOOM && a == NULL);
-    for (slot = 0; slot < 8; slot++) assert(!unit->Slots[slot].Reserved);
+    for (slot = 0; slot < 8; slot++) assert(unit->Slots[slot].State == SMMU500SlotFree);
     g_failHeapAfter = -1;
     assert(SMMU500HardwareIDsPrepare(first, ids, 7, (void**)&a) == OS_EOK);
     assert(SMMU500HardwareIDsPrepare(second, ids, 1, (void**)&b) == OS_EEXISTS && b == NULL);
@@ -97,7 +97,7 @@ static void __PartialConnect(void)
         assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_EOK);
         assert(g_smmu500Model.Writes == writes);
         for (slot = 0; slot < 3; slot++) {
-            assert(unit->Slots[slot].Reserved);
+            assert(unit->Slots[slot].State == SMMU500SlotAllocated);
             assert(g_smmu500Model.Registers[(0xC00 + slot * 4) / 4] == 0x20000);
             assert(g_smmu500Model.Registers[(0x800 + slot * 4) / 4] == 0);
         }
@@ -143,7 +143,7 @@ static void __DisconnectAndReuse(void)
     g_smmu500Model.TimeStep = 10000000;
     assert(SMMU500HardwareIDsDisconnect(first, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
     assert(connection->Phase == SMMU500ConnectionDrain && g_smmu500Model.PendingSync);
-    assert(unit->Contexts[oldBank].Space == first && unit->Slots[connection->Routes[0].Slot].Reserved);
+    assert(unit->Contexts[oldBank].Space == first && unit->Slots[connection->Routes[0].Slot].State == SMMU500SlotAllocated);
     // Software routes are blocked, but the cached old route and populated root
     // remain reachable until the held walk and global synchronization finish.
     assert(SMMU500ModelAccess(sid, 0x1000, false, &physical) == OS_EOK);
@@ -207,7 +207,7 @@ static void __PartialDisconnect(void)
     assert(connection->Phase == SMMU500ConnectionFaultRoutes);
     assert(connection->NextRoute > 0 && connection->NextRoute < connection->RouteCount);
     assert(space->ContextProgress == SMMU500ContextEnabled && g_smmu500Model.SyncWrites == writes);
-    for (slot = 0; slot < connection->RouteCount; slot++) assert(unit->Slots[slot].Reserved);
+    for (slot = 0; slot < connection->RouteCount; slot++) assert(unit->Slots[slot].State == SMMU500SlotAllocated);
     assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ETIMEOUT);
     assert(connection->Phase == SMMU500ConnectionDisable);
     assert(connection->NextRoute == connection->RouteCount);
@@ -240,7 +240,7 @@ static void __DisconnectWriteRejected(void)
     g_smmu500Model.IgnoreFault = true;
     assert(SMMU500HardwareIDsDisconnect(space, connection, DMA_IOMMU_WAIT_MAX_NS) == OS_ECANCELLED);
     assert(DMAIOMMUUnitBaseIsUnreliable(&unit->Base) && space->Connection != NULL && unit->Contexts[0].Space == space);
-    assert(unit->Slots[0].Reserved && g_unmaps == 0 && g_releases == 0);
+    assert(unit->Slots[0].State == SMMU500SlotAllocated && g_unmaps == 0 && g_releases == 0);
     DMAIOMMUUnitUnlock(unit->Base.Backend);
 }
 

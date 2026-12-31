@@ -1144,7 +1144,8 @@ __RunColorBarsEnd(
 
 static oserr_t
 __RunVirtioGpuCursor(
-    _In_ const struct __Display* display)
+    _In_ const struct __Display* display,
+    _In_ uint64_t                creationId)
 {
     struct vali_link_message           msg;
     struct ctt_displayimagedescription desc = {
@@ -1165,7 +1166,7 @@ __RunVirtioGpuCursor(
     int                                result;
 
     msg = (struct vali_link_message)VALI_MSG_INIT_HANDLE(display->Session.DriverId);
-    result = ctt_display_create_image(GetGrachtClient(), &msg.base, &display->Session.Reference, 10ULL, &desc);
+    result = ctt_display_create_image(GetGrachtClient(), &msg.base, &display->Session.Reference, creationId, &desc);
     status = DisplayClientAwait(&msg, result, "create_image");
     if (status != OS_EOK) {
         return status;
@@ -1181,7 +1182,7 @@ __RunVirtioGpuCursor(
         __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &ref);
         return status;
     }
-    pixels = handle.Payload;
+    pixels = SHMBuffer(&handle);
     for (uint32_t i = 0; i < 64U * 64U; i++) {
         pixels[i] = 0xFFFF0000U;
     }
@@ -1245,10 +1246,13 @@ __RunVirtioGpu(
     struct vali_link_message     msg = VALI_MSG_INIT_HANDLE(display->Session.DriverId);
     struct ctt_displaydeviceinfo info = { 0 };
     struct ctt_displaymode       altMode = { 0 };
+    struct __TestImage           images[2];
     struct __TestImage           altImage = { 0 };
+    uint64_t                     nextCreationId = 3ULL;
     oserr_t                      status = OS_EOK;
     int                          result;
 
+    memset(images, 0, sizeof(images));
     result = ctt_display_get_device(GetGrachtClient(), &msg.base, 0U);
     status = DisplayClientAwait(&msg, result, "get_device");
     if (status != OS_EOK) {
@@ -1261,8 +1265,22 @@ __RunVirtioGpu(
     }
     NOTICE("displaytest: device backend=%u features=0x%llx modes=%u",
            (unsigned int)info.Backend, (unsigned long long)info.Features, display->ModeCount);
+    if (info.Backend != CTT_DISPLAYBACKEND_VIRTIO_GPU) {
+        ERROR("displaytest: FAIL expected virtio-gpu backend, got %u", (unsigned int)info.Backend);
+        return;
+    }
     if ((info.Features & (1ULL << 2)) == 0ULL) {
         ERROR("displaytest: FAIL virtio-gpu missing cursor feature bit");
+        return;
+    }
+
+    status = __ShowFirstImage(display, images);
+    if (status != OS_EOK) {
+        return;
+    }
+    __PaintColorBars(&images[1]);
+    status = __FlipToSecondImage(display, images);
+    if (status != OS_EOK) {
         return;
     }
 
@@ -1272,7 +1290,7 @@ __RunVirtioGpu(
             ERROR("displaytest: FAIL get_mode(1) status=%u", status);
             return;
         }
-        status = __CreateImage(display->Session.DriverId, &display->Session.Reference, 9ULL,
+        status = __CreateImage(display->Session.DriverId, &display->Session.Reference, nextCreationId++,
                                altMode.Width, altMode.Height, &altImage);
         if (status != OS_EOK) {
             return;
@@ -1283,22 +1301,31 @@ __RunVirtioGpu(
             ERROR("displaytest: FAIL apply_state mode 1 status=%u", status);
             return;
         }
-        status = __WaitForPresented(1U, &altImage.Ref);
+        status = __WaitForPresented(3U, &altImage.Ref);
         if (status != OS_EOK) {
             ERROR("displaytest: FAIL waiting for mode 1 presented: %u", status);
             return;
         }
         NOTICE("displaytest: PASS virtio-gpu mode switch to %ux%u", altMode.Width, altMode.Height);
+
+        status = __ApplyImage(display, 0U, display->Mode.RefreshRate, &images[1]);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL apply_state mode 0 status=%u", status);
+            return;
+        }
+        status = __WaitForPresented(4U, &images[1].Ref);
+        if (status != OS_EOK) {
+            ERROR("displaytest: FAIL waiting for mode 0 presented: %u", status);
+            return;
+        }
         SHMRelease(&altImage.Handle);
         __ReleaseImage(display->Session.DriverId, &display->Session.Reference, &altImage.Ref);
     }
 
-    if (__RunVirtioGpuCursor(display) != OS_EOK) {
+    if (__RunVirtioGpuCursor(display, nextCreationId++) != OS_EOK) {
         return;
     }
-    if (__RunColorBars(display) != OS_EOK) {
-        return;
-    }
+    NOTICE("displaytest: PASS color bars active on HDMI0");
     if (usched_job_sleep_us((uint64_t)__BARS_HOLD_SECONDS * 1000000U) != 0) {
         ERROR("displaytest: FAIL virtio-gpu: sleeping while color bars are shown failed: %i", errno);
         return;

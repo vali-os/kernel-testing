@@ -107,7 +107,7 @@ FIRMWARE = 'services/deviced/firmware/acpi/'
 # devices.c is the walk of the ACPI device bus, with resources.c for the _CRS
 # of each device. namespace.c runs it on the AML thread, so both are linked
 # here too. testing/acpi/acpi_bus_test.py tests them.
-DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'pci-config.c',
+DEVICED = [FIRMWARE + name for name in ('tables.c', 'namespace.c', 'osl.c', 'events.c', 'ec.c', 'power.c', 'pci-config.c',
                                         'pci-dma.c', 'pci-motherboard.c', 'pci-roots.c', 'pci-routing.c', 'devices.c', 'resources.c',
                                         'sci.c', 'sci-registers.c', 'sleep.c', 'evaluate.c')]
 # namespace.c runs the evaluation of evaluate.c, which checks the packed

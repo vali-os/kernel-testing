@@ -62,7 +62,8 @@ def run_mutations(output, flags, sources, objects, environment):
         ('v3 reject duplicate SID', arm64_modules.source('smmu-v3', 'stream.c'),
          'if (__IsHardwareIDReserved(unit, sid)) {', 'if (false) {'),
         ('mmu500 reject duplicate SID', arm64_modules.source('smmu-mmu500', 'stream.c'),
-         'if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {', 'if (false) {'),
+         'if ((record->State == SMMU500SlotAllocated || record->State == SMMU500SlotFirmwareManaged) &&\n'
+         '                record->SID == sid) {', 'if (false) {'),
     ]
     # FC.4: a device fault record from either Poll goes through
     # DMAManagerReportFault. __TestMixedDeviceFault must reject each change.
@@ -214,16 +215,36 @@ def run_mutations(output, flags, sources, objects, environment):
         # The sleep between two rounds is in the loop of the iommu thread
         # in boot-units.c.
         ('worker sleeps for the wrong period', BOOT_UNITS,
-         'OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);',
-         'OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);'),
+         '        } else {\n'
+         '            // SchedulerSleep takes a deadline on the monotonic clock, which a\n'
+         '            // change of the wall clock does not move.\n'
+         '            SystemTimerGetMonotonicTime(&deadline);\n'
+         '            OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);\n',
+         '        } else {\n'
+         '            // SchedulerSleep takes a deadline on the monotonic clock, which a\n'
+         '            // change of the wall clock does not move.\n'
+         '            SystemTimerGetMonotonicTime(&deadline);\n'
+         '            OSTimestampAddNsec(&deadline, &deadline, 10 * DMA_IOMMU_FAULT_POLL_PERIOD_NS);\n'),
         ('worker skips the round after an early wake', BOOT_UNITS,
-         '        status = SchedulerSleep(&deadline);\n',
-         '        status = SchedulerSleep(&deadline);\n'
-         '        if (status == OS_EINTERRUPTED) {\n            continue;\n        }\n'),
+         '            OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);\n\n'
+         '            status = SchedulerSleep(&deadline);\n',
+         '            OSTimestampAddNsec(&deadline, &deadline, DMA_IOMMU_FAULT_POLL_PERIOD_NS);\n\n'
+         '            status = SchedulerSleep(&deadline);\n'
+         '            if (status == OS_EINTERRUPTED) {\n                continue;\n            }\n'),
         ('worker logs an early wake', BOOT_UNITS,
-         'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (status != OS_EOK) {'),
+         '            status = SchedulerSleep(&deadline);\n'
+         '            if (status != OS_EOK && status != OS_EINTERRUPTED) {\n'
+         '                ERROR("__RunWorker: sleeping between two rounds failed: %u", status);',
+         '            status = SchedulerSleep(&deadline);\n'
+         '            if (status != OS_EOK) {\n'
+         '                ERROR("__RunWorker: sleeping between two rounds failed: %u", status);'),
         ('worker hides a failed sleep', BOOT_UNITS,
-         'if (status != OS_EOK && status != OS_EINTERRUPTED) {', 'if (false) {'),
+         '            status = SchedulerSleep(&deadline);\n'
+         '            if (status != OS_EOK && status != OS_EINTERRUPTED) {\n'
+         '                ERROR("__RunWorker: sleeping between two rounds failed: %u", status);',
+         '            status = SchedulerSleep(&deadline);\n'
+         '            if (false) {\n'
+         '                ERROR("__RunWorker: sleeping between two rounds failed: %u", status);'),
     ]
     for name, path, before, after in mutations:
         original = (ROOT / path).read_text()

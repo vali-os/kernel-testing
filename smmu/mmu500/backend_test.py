@@ -140,8 +140,8 @@ def run_mutations(output):
          '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS\n',
          '.CompletionTimeoutNs = DMA_IOMMU_WAIT_MAX_NS,\n        .ReservedRangeCount = 1,\n'
          '        .ReservedRanges = { { 0xFEE00000ULL, 0xFEEFFFFFULL } }\n'),
-        ('reject extended SIDs', BACKEND / 'unit.c',
-         '(idr0 & SMMU500_IDR0_EXTENDED) != 0', 'false'),
+        ('reject extended VMIDs', BACKEND / 'unit.c',
+         '(idr0 & SMMU500_IDR0_EXVMIDS) != 0', 'false'),
         ('geometry from IDR1', BACKEND / 'unit.c',
          'unit->ContextBase = 1U << (unit->PageShift + pageIndex + 1U);',
          'unit->ContextBase = unit->Description.RegisterLength / 2;'),
@@ -192,15 +192,16 @@ def run_mutations(output):
         ('TCR reserved high bit clear', BACKEND / 'context.c',
          'tcr = (unit->OutputEncoding << 16) |', 'tcr = (1U << 31) | (unit->OutputEncoding << 16) |'),
         ('nonzero VMID derived from bank', BACKEND / 'context.c',
-         '        space->Bank + 1U,\n        SMMU500_CBAR_FIELDS', '        space->Bank,\n        SMMU500_CBAR_FIELDS'),
+         '        __SMMU500SpaceVMID(space),\n        SMMU500_CBAR_FIELDS',
+         '        space->Bank,\n        SMMU500_CBAR_FIELDS'),
         ('disable the context bank', BACKEND / 'context.c',
          '            bankOffset + SMMU500_CB_SCTLR,\n            0,\n            SMMU500_SCTLR_FIELDS',
          '            bankOffset + SMMU500_CB_SCTLR,\n            1,\n            SMMU500_SCTLR_FIELDS'),
         # FC.3 fault sorting. Each one changes how a status is sorted, recorded
         # or cleared, and must be caught by fault_test.c or context_test.c.
         ('global check fails the unit', BACKEND / 'fault.c',
-         '        __FailForGlobalFault(unit, &snapshot, reason);\n        return OS_ECANCELLED;',
-         '        return OS_ECANCELLED;'),
+         '        captured.Write = snapshot.Write;\n        __FailForCapturedGlobal(unit, &captured, reason);\n        SpinlockReleaseIrq(&unit->FaultLock);\n        return OS_ECANCELLED;',
+         '        captured.Write = snapshot.Write;\n        SpinlockReleaseIrq(&unit->FaultLock);\n        return OS_ECANCELLED;'),
         ('context check fails the unit', BACKEND / 'fault.c',
          '        __CheckContextFault(unit, bank);', '        (void)bank;'),
         ('unit failure clears only the bits read', BACKEND / 'fault.c',
@@ -230,8 +231,10 @@ def run_mutations(output):
         # Only the check that runs after every checked write treats ICF as a
         # unit failure. Poll still sorts it as a device fault.
         ('checked writes leave an invalid context latched', BACKEND / 'fault.c',
+         '    entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), status);\n'
          '    reason = __GlobalFailureReason(entry, status);\n    if (reason != NULL) {\n'
          '        __ReadGlobalFault(unit, status, &snapshot);',
+         '    entry = __FindDeviceFault(g_globalFaults, SIZEOF_ARRAY(g_globalFaults), status);\n'
          '    reason = (status & SMMU500_GFSR_ICF) != 0 ? "mutant" : __GlobalFailureReason(entry, status);\n'
          '    if (reason != NULL) {\n        __ReadGlobalFault(unit, status, &snapshot);'),
         ('stalled transaction fails the unit', BACKEND / 'fault.c',
@@ -264,12 +267,12 @@ def run_mutations(output):
         ('clear MULTI with a global device fault', BACKEND / 'fault.c',
          '(status & SMMU500_GFSR_W1C) | SMMU500_GFSR_MULTI);', 'status & SMMU500_GFSR_W1C);'),
         ('checks never clear a device fault', BACKEND / 'fault.c',
-         '        __FailForContextFault(unit, bank, &snapshot, reason);\n    }\n}',
-         '        __FailForContextFault(unit, bank, &snapshot, reason);\n    }\n'
-         '    __ClearStatus(unit, bankOffset + SMMU500_CB_FSR, status & SMMU500_FSR_W1C);\n}'),
+         '        __FailForContextFault(unit, bank, &snapshot, reason);\n        SMMU500FaultDisableGlobalInterrupts(unit);\n    }\n    SpinlockReleaseIrq(&unit->FaultLock);\n}',
+         '        __FailForContextFault(unit, bank, &snapshot, reason);\n        SMMU500FaultDisableGlobalInterrupts(unit);\n    }\n'
+         '    __ClearStatus(unit, bankOffset + SMMU500_CB_FSR, status & SMMU500_FSR_W1C);\n    SpinlockReleaseIrq(&unit->FaultLock);\n}'),
         ('global check never clears a device fault', BACKEND / 'fault.c',
-         '    if ((status & SMMU500_GFSR_W1C) == 0) {\n        return OS_EOK;\n    }',
-         '    if ((status & SMMU500_GFSR_W1C) == 0) {\n        return OS_EOK;\n    }\n'
+         '    if ((status & SMMU500_GFSR_W1C) == 0) {\n        SpinlockReleaseIrq(&unit->FaultLock);\n        return OS_EOK;\n    }',
+         '    if ((status & SMMU500_GFSR_W1C) == 0) {\n        SpinlockReleaseIrq(&unit->FaultLock);\n        return OS_EOK;\n    }\n'
          '    __ClearStatus(unit, SMMU500_GFSR, status & SMMU500_GFSR_ORDINARY);'),
         ('capacity bounds bank reads', BACKEND / 'fault.c',
          'bank < unit->ContextCount && count < capacity;', 'bank < unit->ContextCount && count <= capacity;'),
@@ -347,13 +350,14 @@ def run_mutations(output):
         ('validate physical output range', IOMMU_BACKEND / 'page-table.c',
          'address > unit->PhysicalLimit', 'address > unit->AddressLimit'),
         ('reserve complete SID set', BACKEND / 'stream.c',
-         'if (unit->Slots[slot].Reserved && unit->Slots[slot].SID == hardwareIDs[index]) {', 'if (false) {'),
+         'if ((record->State == SMMU500SlotAllocated || record->State == SMMU500SlotFirmwareManaged) &&\n'
+         '                record->SID == sid) {', 'if (false) {'),
         ('reject duplicate SIDs', BACKEND / 'stream.c',
-         'if (hardwareIDs[previous] == hardwareIDs[index]) {', 'if (false) {'),
+         'if (hardwareIDs[previous] == sid) {', 'if (false) {'),
         ('make exact stream match', BACKEND / 'stream.c',
          'SMMU500_SMR_VALID | sid', 'sid'),
         ('fault routes on disconnect', BACKEND / 'stream.c',
-         '        SMMU500_S2CR_FAULT,\n        SMMU500_S2CR_FAULT_FIELDS', '        0,\n        SMMU500_S2CR_FAULT_FIELDS'),
+         '        SMMU500_S2CR_FAULT,\n        s2crMask', '        0,\n        s2crMask'),
         ('resume route index after timeout', BACKEND / 'stream.c',
          'if (connection->Phase < SMMU500ConnectionFaultRoutes) {',
          'if (connection->Phase <= SMMU500ConnectionFaultRoutes) {'),
@@ -382,16 +386,16 @@ def run_mutations(output):
          '    if (bank >= state->BankCount) {\n        return SMMU500StreamBankOutOfRange;',
          '    if (false) {\n        return SMMU500StreamBankOutOfRange;'),
         ('firmware extended stream IDs read', BACKEND / 'fwstate.c',
-         '    if ((stateOut->Id0 & __IDR0_EXIDS) != 0) {', '    if (false) {'),
+         '        if ((stateOut->Id0 & __IDR0_EXIDS) == 0) {', '        if (false) {'),
         ('firmware slot limit changed', BACKEND / 'fwstate.c',
          'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS;', 'stateOut->SlotCount : SMMU500_FIRMWARE_MAX_SLOTS - 1U;'),
         ('firmware unread slots ignored', BACKEND / 'fwstate.c',
          '        if (state->SlotsRead < state->SlotCount) {', '        if (false) {'),
         ('firmware slot mask ignored', BACKEND / 'fwstate.c',
-         '((streamId ^ __SMR_ID(match)) & ~__SMR_MASK(match) & state->StreamIdMask) == 0',
-         '((streamId ^ __SMR_ID(match)) & state->StreamIdMask) == 0'),
+         '((streamId ^ slotId) & ~slotMask & state->StreamIdMask) == 0',
+         '((streamId ^ slotId) & ~(slotMask & 0U) & state->StreamIdMask) == 0'),
         ('firmware invalid slot matches', BACKEND / 'fwstate.c',
-         '        if ((match & SMMU500_SMR_VALID) == 0) {\n            continue;', '        if (false) {\n            continue;'),
+         '        if (!__SlotIsValid(state, slot)) {\n            continue;', '        if (false) {\n            continue;'),
         ('firmware wide stream ID passes', BACKEND / 'fwstate.c',
          '    if ((streamId & ~state->StreamIdMask) != 0) {', '    if (false) {'),
         ('firmware CLIENTPD ignored', BACKEND / 'fwstate.c',

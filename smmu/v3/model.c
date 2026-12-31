@@ -155,6 +155,60 @@ void SpinlockReleaseIrq(Spinlock_t* lock)
     g_lockedSpin = NULL;
 }
 
+uuid_t SMMUv3TestInterruptRegister(InterruptDescriptor_t* interrupt, unsigned int flags)
+{
+    static uuid_t nextHandle = 1;
+    unsigned int  i;
+
+    assert(interrupt != NULL && interrupt->ResourceTable.Handler != NULL);
+    assert(flags == INTERRUPT_KERNEL);
+    if (g_smmuv3Model.FailIrqLine != 0 && (uint32_t)interrupt->Line == g_smmuv3Model.FailIrqLine) {
+        return UUID_INVALID;
+    }
+    for (i = 0; i < SMMUV3_MODEL_MAX_IRQS; i++) {
+        if (!g_smmuv3Model.Irqs[i].Active) {
+            g_smmuv3Model.Irqs[i].Active = true;
+            g_smmuv3Model.Irqs[i].Line = (uint32_t)interrupt->Line;
+            g_smmuv3Model.Irqs[i].Flags = interrupt->AcpiConform;
+            g_smmuv3Model.Irqs[i].Handle = nextHandle++;
+            g_smmuv3Model.Irqs[i].Handler = interrupt->ResourceTable.Handler;
+            g_smmuv3Model.Irqs[i].Context = interrupt->Context;
+            g_smmuv3Model.IrqCount++;
+            return g_smmuv3Model.Irqs[i].Handle;
+        }
+    }
+    return UUID_INVALID;
+}
+
+oserr_t SMMUv3TestInterruptUnregister(uuid_t handle)
+{
+    unsigned int i;
+
+    for (i = 0; i < SMMUV3_MODEL_MAX_IRQS; i++) {
+        if (g_smmuv3Model.Irqs[i].Active && g_smmuv3Model.Irqs[i].Handle == handle) {
+            memset(&g_smmuv3Model.Irqs[i], 0, sizeof(g_smmuv3Model.Irqs[i]));
+            g_smmuv3Model.IrqCount--;
+            return OS_EOK;
+        }
+    }
+    return OS_ENOENT;
+}
+
+irqstatus_t SMMUv3ModelFireIrq(uint32_t line)
+{
+    irqstatus_t  result = IRQSTATUS_NOT_HANDLED;
+    unsigned int i;
+
+    for (i = 0; i < SMMUV3_MODEL_MAX_IRQS; i++) {
+        if (g_smmuv3Model.Irqs[i].Active && g_smmuv3Model.Irqs[i].Line == line) {
+            if (g_smmuv3Model.Irqs[i].Handler(NULL, g_smmuv3Model.Irqs[i].Context) == IRQSTATUS_HANDLED) {
+                result = IRQSTATUS_HANDLED;
+            }
+        }
+    }
+    return result;
+}
+
 void SystemTimerGetClockFrequency(UInteger64_t* frequency)
 {
     frequency->QuadPart = g_smmuv3Model.Clock ? 1000000000ULL : 0;
